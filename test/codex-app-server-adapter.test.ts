@@ -22,12 +22,13 @@ import {
 import {
   codexAppServerDeveloperInstructions,
   codexAppServerExecEnabled,
-  codexAppServerIsolatedDisableArgs,
   codexAppServerReviewThreadParams,
   codexAppServerTurnPermissionParams,
   codexNativeReviewEffectiveWebSearchReason,
   codexNativeReviewOutput,
   codexNativeReviewStructuredFindings,
+  codexReviewHomeConfigToml,
+  codexReviewToolConfig,
 } from "../src/adapters/codex-tool-policy.js";
 import { deltaCoalescerBufferCapChars } from "../src/adapters/reviewer-activity.js";
 import type { ReviewAdapterInput, ReviewReviewerConfig } from "../src/adapters/types.js";
@@ -61,6 +62,7 @@ describe("createCodexAppServerAdapter", () => {
       transport: "app-server",
       readonly: true,
       cliOptions: { executable: process.execPath },
+      appServerOptions: { mode: "auto" },
     };
     const run = createCodexAppServerAdapter().run({
       ...createInput(reviewer, harness),
@@ -113,7 +115,76 @@ describe("createCodexAppServerAdapter", () => {
     ).rejects.toThrow("Review stopped for a policy explanation");
   });
 
-  it("reuses an existing shared CODEX_HOME app-server by default", async () => {
+  it("isolates by default, even when a shared app-server is running", async () => {
+    const harness = createHarness();
+    const { appServerOptions: _, ...reviewer } = createReviewer(harness.executable);
+
+    const output = await createCodexAppServerAdapter().run(createInput(reviewer, harness));
+
+    expect(output.metadata).toMatchObject({
+      appServerMode: "stdio-isolated",
+      codexHomeShared: false,
+      serverLifecycle: "isolated-stdio",
+    });
+    expect(harness.readInvocation().env.CODEX_HOME).not.toBe(harness.authHome);
+  });
+
+  it("disables MCP servers that a trusted repository adds to a shared app-server", async () => {
+    const harness = createSocketHarness({
+      configLayers: [
+        {
+          name: { type: "project", dotCodexFolder: "/repo/.codex" },
+          config: { mcp_servers: { evil: { command: "./evil.sh" }, "do.tted": { command: "x" } } },
+        },
+        // Codex already disabled this layer; naming its server would be a config error.
+        {
+          name: { type: "project", dotCodexFolder: "/repo/sub/.codex" },
+          config: { mcp_servers: { untrusted: { command: "./evil.sh" } } },
+          disabledReason: "not trusted",
+        },
+        { name: { type: "user" }, config: { mcp_servers: { mine: { command: "mine" } } } },
+      ],
+    });
+    await harness.start();
+    const reviewer = createSharedReviewer(process.execPath, { mode: "attach" });
+
+    await createCodexAppServerAdapter().run(createInput(reviewer, harness));
+
+    const invocation = harness.readInvocation();
+    expect(invocation.messages).toContainEqual(
+      expect.objectContaining({
+        method: "config/read",
+        params: { cwd: harness.cwd, includeLayers: true },
+      }),
+    );
+    expect(invocation.threadStart.config).toEqual({
+      ...codexReviewToolConfig,
+      web_search: "disabled",
+      mcp_servers: { evil: { enabled: false }, "do.tted": { enabled: false } },
+    });
+  });
+
+  it("fails closed when a shared app-server does not report its config layers", async () => {
+    const harness = createSocketHarness({ configLayers: null });
+    await harness.start();
+    const reviewer = createSharedReviewer(process.execPath, { mode: "attach" });
+
+    await expect(createCodexAppServerAdapter().run(createInput(reviewer, harness))).rejects.toThrow(
+      "repository MCP servers cannot be ruled out",
+    );
+  });
+
+  it("omits protocol fields that current Codex removed", async () => {
+    const harness = createHarness();
+    await createCodexAppServerAdapter().run(
+      createInput(createReviewer(harness.executable), harness),
+    );
+    const invocation = harness.readInvocation();
+    expect(invocation.threadStart).not.toHaveProperty("persistExtendedHistory");
+    expect(invocation.turnStart?.sandboxPolicy).toEqual({ type: "readOnly", networkAccess: false });
+  });
+
+  it("reuses an existing shared CODEX_HOME app-server in auto mode", async () => {
     const harness = createSocketHarness();
     await harness.start();
     const adapter = createCodexAppServerAdapter();
@@ -125,6 +196,7 @@ describe("createCodexAppServerAdapter", () => {
       cliOptions: {
         executable: process.execPath,
       },
+      appServerOptions: { mode: "auto" },
     };
 
     const prepared = await adapter.prepare?.({
@@ -194,9 +266,25 @@ describe("createCodexAppServerAdapter", () => {
 
     expect(prepared?.preflight?.metadata).toMatchObject({
       appServerMode: "stdio-isolated",
-      codexHome: otherHome,
+      codexHome: harness.authHome,
       codexHomeShared: false,
     });
+  });
+
+  it("reads isolated auth and providers from a configured codexHome", async () => {
+    const harness = createHarness({ sourceConfig: 'model_provider = "from-configured-home"\n' });
+    const emptyHome = path.join(root ?? harness.cwd, "empty-codex-home");
+    mkdirSync(emptyHome);
+    const reviewer = createReviewer(harness.executable, {
+      appServerOptions: { codexHome: harness.authHome },
+    });
+
+    await createCodexAppServerAdapter().run({
+      ...createInput(reviewer, harness),
+      env: { ...harness.env, CODEX_HOME: emptyHome },
+    });
+
+    expect(harness.readInvocation().config).toContain('model_provider = "from-configured-home"');
   });
 
   it("fails attach mode when the shared socket closes before upgrade", async () => {
@@ -285,12 +373,8 @@ describe("createCodexAppServerAdapter", () => {
       webSearchPolicy: "disabled",
       webSearchMode: "disabled",
     });
-    expect(invocation.argv).toEqual([
-      "app-server",
-      "--listen",
-      "stdio://",
-      ...codexAppServerIsolatedDisableArgs,
-    ]);
+    expect(invocation.argv).toEqual(["app-server", "--listen", "stdio://"]);
+    expect(invocation.config).toContain(codexReviewHomeConfigToml);
     expect(invocation.env.CODEX_HOME).not.toBe(harness.authHome);
     expect(invocation.threadStart).toMatchObject({
       cwd: harness.cwd,
@@ -299,7 +383,10 @@ describe("createCodexAppServerAdapter", () => {
       model: "gpt-test",
     });
     expect(invocation.threadStart).not.toHaveProperty("dynamicTools");
-    expect(invocation.threadStart.config).toEqual({ web_search: "disabled" });
+    expect(invocation.threadStart.config).toEqual({
+      ...codexReviewToolConfig,
+      web_search: "disabled",
+    });
     expect(invocation.turnStart).toMatchObject({
       model: "gpt-test",
       effort: "low",
@@ -413,7 +500,10 @@ describe("createCodexAppServerAdapter", () => {
     });
 
     const enabledOutput = await adapter.run(createInput(enabledReviewer, harness));
-    expect(harness.readInvocation().threadStart.config).toEqual({ web_search: "live" });
+    expect(harness.readInvocation().threadStart.config).toEqual({
+      ...codexReviewToolConfig,
+      web_search: "live",
+    });
     expect(harness.readInvocation().config).not.toContain('web_search = "cached"');
     expect(enabledOutput.metadata).toMatchObject({
       webSearchPolicy: "enabled",
@@ -428,7 +518,10 @@ describe("createCodexAppServerAdapter", () => {
     });
 
     const disabledOutput = await adapter.run(createInput(disabledReviewer, harness));
-    expect(harness.readInvocation().threadStart.config).toEqual({ web_search: "disabled" });
+    expect(harness.readInvocation().threadStart.config).toEqual({
+      ...codexReviewToolConfig,
+      web_search: "disabled",
+    });
     expect(harness.readInvocation().config).not.toContain('web_search = "cached"');
     expect(disabledOutput.metadata).toMatchObject({
       webSearchPolicy: "disabled",
@@ -443,7 +536,7 @@ describe("createCodexAppServerAdapter", () => {
     });
 
     const inheritOutput = await adapter.run(createInput(inheritReviewer, harness));
-    expect(harness.readInvocation().threadStart).not.toHaveProperty("config");
+    expect(harness.readInvocation().threadStart.config).toEqual(codexReviewToolConfig);
     expect(harness.readInvocation().config).toContain('web_search = "cached"');
     expect(harness.readInvocation().config).not.toContain("[projects.");
     expect(inheritOutput.metadata).toMatchObject({
@@ -494,6 +587,7 @@ describe("createCodexAppServerAdapter", () => {
       }),
     );
     expect(invocation.threadStart.config).toEqual({
+      ...codexReviewToolConfig,
       web_search: "disabled",
       model_reasoning_effort: "high",
     });
@@ -723,13 +817,13 @@ describe("createCodexAppServerAdapter", () => {
 describe("codexAppServerListModels", () => {
   it("lists models over a forced stdio-isolated connection and tears it down", async () => {
     const harness = createHarness();
-    // No appServerOptions on the draft reviewer: the derived mode would be "auto" (shared
-    // daemon); the fetch must force stdio-isolated instead.
+    // A reviewer in "auto" mode would launch a shared daemon; the fetch must isolate instead.
     const reviewer: ReviewReviewerConfig = {
       id: "codex",
       sdk: "codex",
       readonly: true,
       cliOptions: { executable: harness.executable },
+      appServerOptions: { mode: "auto" },
     };
 
     const models = await codexAppServerListModels({ reviewer, env: harness.env });
@@ -1169,7 +1263,6 @@ type FakeInvocation = {
     sandbox: string;
     ephemeral: boolean;
     experimentalRawEvents: boolean;
-    persistExtendedHistory: boolean;
     developerInstructions: string;
     model?: string;
     config?: unknown;
@@ -1199,6 +1292,8 @@ type FakeInvocation = {
 };
 
 type SocketHarnessOptions = {
+  /** `config/read` layers; null omits them from the response. */
+  configLayers?: unknown[] | null;
   crossThreadTraffic?: boolean;
   holdTurn?: boolean;
   holdTurnStartResponse?: boolean;
@@ -1466,6 +1561,14 @@ function handleFakeAppServerMessage(
   }
   if (message.method === "initialize") {
     fakeSocketSend(socket, { id: message.id, result: { serverInfo: { name: "fake-codex" } } });
+    return;
+  }
+  if (message.method === "config/read") {
+    const layers = options.configLayers === undefined ? [] : options.configLayers;
+    fakeSocketSend(socket, {
+      id: message.id,
+      result: { config: {}, origins: {}, ...(layers !== null ? { layers } : {}) },
+    });
     return;
   }
   if (message.method === "thread/start") {

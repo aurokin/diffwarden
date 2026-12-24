@@ -63,7 +63,10 @@ export function stringCliOption(reviewer: ReviewReviewerConfig, key: string): st
 
 export function codexGlobalArgs(reviewer: ReviewReviewerConfig): string[] {
   const args: string[] = [];
-  pushModel(args, reviewer);
+  // Codex selects its provider through config (see codex-home.ts), never a model prefix.
+  if (reviewer.model !== undefined) {
+    args.push("--model", reviewer.model);
+  }
   const webSearch = codexWebSearchMode(codexCliWebSearchPolicy(reviewer));
   if (webSearch !== undefined) {
     args.push("-c", `web_search="${webSearch}"`);

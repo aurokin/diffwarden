@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   antigravityCliReviewDeniedPermissions,
   antigravityCliReviewMcpConfigFileName,
@@ -71,7 +71,13 @@ import { reviewResultJsonSchema } from "../src/core/schema.js";
 
 let tempDirs: string[] = [];
 
+beforeEach(() => {
+  // Codex invocations read the source CODEX_HOME; never the developer's own.
+  vi.stubEnv("CODEX_HOME", createTempDir());
+});
+
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const directory of tempDirs) {
     rmSync(directory, { force: true, recursive: true });
   }
@@ -126,6 +132,20 @@ describe("cliSpecs", () => {
     const invocation = await cliSpecs.codex.buildInvocation(createInput(reviewer), tempDir);
 
     expect(invocation.args.join(" ")).not.toContain("web_search=");
+  });
+
+  it("selects a Codex provider through config instead of a model prefix", async () => {
+    const invocation = await cliSpecs.codex.buildInvocation(
+      createInput(createReviewer("codex", { provider: "mock", model: "gpt-test" })),
+      createTempDir(),
+    );
+
+    expect(invocation.args.slice(0, 2)).toEqual(["--model", "gpt-test"]);
+    expect(invocation.args.join(" ")).not.toContain("mock");
+    const codexHome = invocation.env?.CODEX_HOME ?? "";
+    expect(readFileSync(path.join(codexHome, "config.toml"), "utf8")).toContain(
+      'model_provider = "mock"',
+    );
   });
 
   it("builds Cursor text CLI invocations", async () => {

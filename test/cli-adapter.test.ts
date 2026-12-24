@@ -959,6 +959,24 @@ describe("createCliAdapter", () => {
     expect(chunks.map((chunk) => chunk.text).join("")).toBe("antigravity text");
   });
 
+  it("runs Codex CLI in a temporary CODEX_HOME and reports the plain model", async () => {
+    const harness = createHarness("codex");
+    const reviewer = createReviewer("codex", harness.executable, {
+      provider: "mock",
+      model: "gpt-test",
+    });
+
+    const output = await createCliAdapter("codex").run(createInput(reviewer, harness));
+
+    const codexHome = harness.readInvocation().env.CODEX_HOME ?? "";
+    expect(codexHome).toContain("codex-home-");
+    expect(existsSync(codexHome)).toBe(false);
+    expect(output.metadata).toMatchObject({
+      requestedModel: "gpt-test",
+      resolvedModel: "gpt-test",
+    });
+  });
+
   it("prefers provider-observed CLI metadata over deterministic request metadata", async () => {
     const harness = createHarness("codex");
     const adapter = createCliAdapter("codex");
@@ -2569,6 +2587,7 @@ function createHarness(engine: CliEngine) {
     executable,
     env: {
       PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
+      CODEX_HOME: path.join(root, "source-codex-home"),
       DIFFWARDEN_FAKE_CLI: engine,
       DIFFWARDEN_INVOCATION_PATH: invocationPath,
     },
@@ -2856,6 +2875,7 @@ fs.writeFileSync(invocationPath, JSON.stringify({
       CLAUDE_CODE_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN,
       AGY_CLI_DISABLE_AUTO_UPDATE: process.env.AGY_CLI_DISABLE_AUTO_UPDATE,
       APPDATA: process.env.APPDATA,
+      CODEX_HOME: process.env.CODEX_HOME,
       COPILOT_ALLOW_ALL: process.env.COPILOT_ALLOW_ALL,
       copilot_allow_all: process.env.copilot_allow_all,
       COPILOT_AUTO_UPDATE: process.env.COPILOT_AUTO_UPDATE,

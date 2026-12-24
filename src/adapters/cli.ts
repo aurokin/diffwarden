@@ -1192,7 +1192,7 @@ function cliSelectionMetadata(
   engine: CliEngine,
   reviewer: ReviewReviewerConfig,
 ): Record<string, string> {
-  const model = providerQualifiedModel(reviewer);
+  const model = engine === "codex" ? reviewer.model : providerQualifiedModel(reviewer);
   const effort = cliEffortResolution(engine, reviewer);
 
   return {

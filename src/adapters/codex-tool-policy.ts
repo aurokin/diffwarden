@@ -24,12 +24,10 @@ export const codexAppServerReviewThreadParams = {
   ...codexAppServerThreadPermissionParams,
   ephemeral: true,
   experimentalRawEvents: false,
-  persistExtendedHistory: false,
 } as const;
 
 export const codexAppServerTurnSandboxPolicy = {
   type: "readOnly",
-  access: { type: "fullAccess" },
   networkAccess: false,
 } as const;
 
@@ -38,18 +36,48 @@ export const codexAppServerTurnPermissionParams = {
   sandboxPolicy: codexAppServerTurnSandboxPolicy,
 } as const;
 
-export const codexAppServerIsolatedDisabledFeatures = [
-  "plugins",
-  "apps",
-  "computer_use",
-  "browser_use",
-  "in_app_browser",
-  "image_generation",
-  "multi_agent",
-] as const;
+/**
+ * Tools a one-shot reviewer must not have, as Codex config keys. Verified against the model
+ * request on codex-cli 0.177.3 and 0.180.0. `agents.enabled` is what removes the
+ * collaboration tools and the "primary agent in a team" message; disabling the multi_agent
+ * features alone does not. A config that enables multi_agent_v2 overrides `agents.enabled`,
+ * so that feature must be off as well.
+ */
+export const codexReviewToolConfig = {
+  "agents.enabled": false,
+  "tools.experimental_request_user_input.enabled": false,
+  "features.goals": false,
+  "features.hooks": false,
+  "features.multi_agent": false,
+  "features.multi_agent_v2": false,
+  "features.skill_mcp_dependency_install": false,
+  "features.sleep_tool": false,
+} as const;
 
-export const codexAppServerIsolatedDisableArgs: readonly string[] =
-  codexAppServerIsolatedDisabledFeatures.flatMap((feature) => ["--disable", feature]);
+/**
+ * Full policy for homes Diffwarden creates. It lives in config.toml because Codex ignores
+ * unknown keys there, while `--disable` and `-c` fail the run once a feature is retired.
+ */
+export const codexReviewHomeConfig = {
+  approval_policy: "never",
+  sandbox_mode: "read-only",
+  ...codexReviewToolConfig,
+  "features.apps": false,
+  "features.browser_use": false,
+  "features.computer_use": false,
+  "features.image_generation": false,
+  "features.in_app_browser": false,
+  "features.plugins": false,
+} as const;
+
+export const codexReviewHomeConfigToml = Object.entries(codexReviewHomeConfig)
+  .map(([key, value]) => `${key} = ${JSON.stringify(value)}`)
+  .join("\n");
+
+/** `-c` form of the same policy, for runs that must keep the user's CODEX_HOME. */
+export const codexReviewConfigOverrides: readonly string[] = Object.entries(
+  codexReviewHomeConfig,
+).map(([key, value]) => `${key}=${JSON.stringify(value)}`);
 
 export const codexNativeReviewOutput = "rendered-text";
 export const codexNativeReviewStructuredFindings = false;

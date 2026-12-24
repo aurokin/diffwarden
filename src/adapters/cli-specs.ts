@@ -40,6 +40,8 @@ import {
   extractGrokStreamResultStdout,
 } from "./cli-stream.js";
 import type { CliEngine, CliSpec } from "./cli-types.js";
+import { prepareCodexCliHome } from "./codex-home.js";
+import { codexCliWebSearchPolicy } from "./codex-options.js";
 import {
   codexCliCwdArg,
   codexCliOutputLastMessageArg,
@@ -926,9 +928,17 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
       const outputPath = path.join(tempDir, "codex-review.json");
       await writeFile(schemaPath, `${JSON.stringify(reviewResultStrictJsonSchema)}\n`, "utf8");
 
+      const home = await prepareCodexCliHome({
+        env: input.env ?? process.env,
+        tempDir,
+        modelProvider: input.reviewer.provider,
+        inheritWebSearch: codexCliWebSearchPolicy(input.reviewer) === "inherit",
+      });
       const args = [
+        ...home.globalArgs,
         ...codexGlobalArgs(input.reviewer),
         ...codexCliReviewBaseArgs,
+        ...home.execArgs,
         codexCliOutputSchemaArg,
         schemaPath,
         codexCliOutputLastMessageArg,
@@ -941,6 +951,7 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
       return {
         executable: cliExecutable(input.reviewer, defaultCliExecutable("codex")),
         args,
+        env: { CODEX_HOME: home.codexHome },
         stdin: input.prompt,
         outputPath,
         // codex exec --json always emits JSONL on stdout; the dialect only
