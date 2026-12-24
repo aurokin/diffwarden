@@ -41,20 +41,16 @@ export function parseReviewOutput(input: ParseReviewOutputInput): ParseReviewOut
     }
   }
 
-  const candidates = extractJsonObjectCandidates(input.text);
-  for (let index = candidates.length - 1; index >= 0; index -= 1) {
-    const candidate = candidates[index];
-    if (candidate === undefined) {
-      continue;
-    }
-    const extracted = parseJsonObject(candidate);
-    if (extracted === undefined) {
-      continue;
-    }
-    const parsed = reviewResultSchema.safeParse(extracted);
-    if (parsed.success) {
-      return buildParsedResult(parsed.data, "extracted-json", input.text);
-    }
+  const reviews = extractJsonObjectCandidates(input.text).flatMap((candidate) => {
+    const parsed = reviewResultSchema.safeParse(parseJsonObject(candidate));
+    return parsed.success ? [parsed.data] : [];
+  });
+  // The last review is the final answer, unless it is empty and an earlier one is not: that is
+  // what quoting a review-shaped fixture from the repository looks like, and it must not erase
+  // the findings.
+  const review = reviews.filter(({ findings }) => findings.length > 0).at(-1) ?? reviews.at(-1);
+  if (review !== undefined) {
+    return buildParsedResult(review, "extracted-json", input.text);
   }
 
   return buildFallbackResult(input.text);
@@ -113,24 +109,42 @@ function stringifyFallback(value: unknown): string {
   }
 }
 
+/** Bounds the rescans that text full of unclosed braces would otherwise cause. */
+const maxAbandonedCandidates = 200;
+
 export function extractJsonObjectCandidates(text: string): string[] {
   const candidates: string[] = [];
-  let start = -1;
+  let abandoned = 0;
+  let start = text.indexOf("{");
+
+  while (start !== -1 && abandoned < maxAbandonedCandidates) {
+    // Prose such as "the new `if (x) {` branch" never opens a JSON object.
+    if (!/^\{\s*["}]/.test(text.slice(start, start + 200))) {
+      start = text.indexOf("{", start + 1);
+      continue;
+    }
+    const end = jsonObjectEnd(text, start);
+    const candidate = end === undefined ? undefined : text.slice(start, end);
+    if (end !== undefined && candidate !== undefined && parseJsonObject(candidate) !== undefined) {
+      candidates.push(candidate);
+      start = text.indexOf("{", end);
+      continue;
+    }
+    abandoned += 1;
+    start = text.indexOf("{", start + 1);
+  }
+
+  return candidates;
+}
+
+/** Index after the brace that closes the object at `start`, or undefined when none does. */
+function jsonObjectEnd(text: string, start: number): number | undefined {
   let depth = 0;
   let inString = false;
   let escaped = false;
 
-  for (let index = 0; index < text.length; index += 1) {
+  for (let index = start; index < text.length; index += 1) {
     const character = text[index];
-
-    if (depth === 0) {
-      if (character === "{") {
-        start = index;
-        depth = 1;
-      }
-      continue;
-    }
-
     if (inString) {
       if (escaped) {
         escaped = false;
@@ -139,29 +153,16 @@ export function extractJsonObjectCandidates(text: string): string[] {
       } else if (character === '"') {
         inString = false;
       }
-      continue;
-    }
-
-    if (character === '"') {
+    } else if (character === '"') {
       inString = true;
-      continue;
-    }
-
-    if (character === "{") {
+    } else if (character === "{") {
       depth += 1;
-      continue;
-    }
-
-    if (character !== "}") {
-      continue;
-    }
-
-    depth -= 1;
-    if (depth === 0 && start !== -1) {
-      candidates.push(text.slice(start, index + 1));
-      start = -1;
+    } else if (character === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return index + 1;
+      }
     }
   }
-
-  return candidates;
+  return undefined;
 }

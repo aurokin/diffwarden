@@ -26,6 +26,25 @@ flow. Pass `--json`, or run in a non-TTY (CI, piped), to write the static starte
 instead. `init` and `reviewers add` always write to the user config path above, never to a
 project `diffwarden.config.json`. See [Discovery & Setup](#discovery--setup).
 
+### What a project config may set
+
+A project config comes with the repository, so a pull request can change it. It may choose
+reviewers, sets, models, efforts, limits, focus defaults, and reporting inside the project. These
+reviewer options are the only ones it may set:
+
+| Options | Keys |
+| --- | --- |
+| `cliOptions` | `printTimeoutSeconds`, `webSearch` (not `enabled`) |
+| `sdkOptions` | `authMode`, `authSource`, `providerProfile`, `settings` |
+| `providerOptions` | `apiKeyEnv`, `provider`, `providerProfile` |
+| `appServerOptions` | `mode` (only `stdio-isolated`), `reviewMode`, `webSearch` (not `enabled`) |
+
+Anything else, such as `executable`, `agent`, `codexHome`, `authPath`, or `baseUrlEnv`, stops the
+run with exit code `2` and names the option. Those settings can start a program, redirect a
+credential, or weaken a reviewer's isolation, so they belong in your user config. If you trust the
+repository and everyone who can change it, set `DIFFWARDEN_TRUST_PROJECT_CONFIG=1` to lift the
+limit. Do not set it in CI that reviews outside contributions.
+
 ## Host-Local Overlay
 
 The user config can be split into a fleet-portable base and a host-owned overlay:

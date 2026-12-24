@@ -1260,6 +1260,10 @@ Config file is required for real SDK runs. Discover config in this order:
 2. `$XDG_CONFIG_HOME/diffwarden/diffwarden.config.json`.
 3. `~/.config/diffwarden/diffwarden.config.json` when `XDG_CONFIG_HOME` is unset.
 
+A project config is untrusted input: it may only set the reviewer options listed in
+[`docs/configuration.md`](./docs/configuration.md#what-a-project-config-may-set). Any other option
+exits `2` unless the user sets `DIFFWARDEN_TRUST_PROJECT_CONFIG=1`.
+
 If no config exists, exit `2` with a message explaining where to create one. The CLI can still run credential-free unit tests and fake-adapter tests without a user config.
 
 `diffwarden init` should create a starter config at `$XDG_CONFIG_HOME/diffwarden/diffwarden.config.json`, or `~/.config/diffwarden/diffwarden.config.json` when `XDG_CONFIG_HOME` is unset. It should create parent directories as needed, refuse to overwrite an existing config unless a future explicit force flag is added, and print the created path.

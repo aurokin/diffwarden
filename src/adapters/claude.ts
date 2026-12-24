@@ -1,3 +1,6 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import type { Options, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { buildTextAdapterOutput } from "../core/adapter-output.js";
 import {
@@ -1218,19 +1221,23 @@ async function getClaudeCodeAuthStatus(
   env: NodeJS.ProcessEnv | undefined,
   executable: string,
 ): Promise<ClaudeAuthStatus | undefined> {
+  let directory: string | undefined;
   try {
-    const options: { env?: NodeJS.ProcessEnv; timeout: number } = {
+    // The answer reflects the settings of the current directory, and a repository's
+    // `apiKeyHelper` or Bedrock setting does not apply to the review.
+    directory = await mkdtemp(path.join(tmpdir(), "diffwarden-claude-auth-"));
+    const { stdout } = await execCliFile(executable, ["auth", "status", "--json"], {
+      cwd: directory,
       timeout: 5_000,
-    };
-
-    if (env !== undefined) {
-      options.env = env;
-    }
-
-    const { stdout } = await execCliFile(executable, ["auth", "status", "--json"], options);
+      ...(env !== undefined ? { env } : {}),
+    });
     return parseClaudeAuthStatus(stdout);
   } catch {
     return undefined;
+  } finally {
+    if (directory !== undefined) {
+      await rm(directory, { force: true, recursive: true });
+    }
   }
 }
 

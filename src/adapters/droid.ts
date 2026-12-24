@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import path from "node:path";
 import { promisify } from "node:util";
 import type {
   CreateSessionOptions,
@@ -109,7 +110,8 @@ export function createDroidAdapter(
             })),
         });
         const sessionOptions = {
-          cwd: input.cwd,
+          // Absolute, because Droid starts in another directory.
+          cwd: path.resolve(input.cwd),
           ...(machineId !== undefined ? { machineId } : {}),
           interactionMode: sdk.DroidInteractionMode.Spec,
           autonomyLevel: sdk.AutonomyLevel.Off,

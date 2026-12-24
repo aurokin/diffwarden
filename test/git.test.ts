@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -164,6 +164,139 @@ describe("resolveGitTarget", () => {
     });
   });
 
+  it("keeps a stacked base branch even though its upstream has newer commits", async () => {
+    const { repo, origin } = createClonedRepo();
+    git(repo, ["checkout", "--track", "-b", "stack", "origin/main"]);
+    commitFile(repo, "stack.txt");
+    git(repo, ["checkout", "--no-track", "-b", "feature"]);
+    commitFile(repo, "mine.txt");
+    const other = cloneRepo(origin);
+    commitFile(other, "theirs.txt");
+    git(other, ["push", "origin", "main"]);
+    git(repo, ["fetch"]);
+
+    const resolved = await resolveGitTarget(repo, parseTargetSpec("base:stack"));
+
+    expect(resolved.target.changed_files).toEqual(["mine.txt"]);
+    expect(resolved.target.base_comparison_ref).toBeUndefined();
+  });
+
+  it("keeps a base branch that was amended after it was pushed", async () => {
+    const { repo } = createClonedRepo();
+    git(repo, ["checkout", "-b", "base"]);
+    commitFile(repo, "base.txt");
+    git(repo, ["push", "-u", "origin", "base"]);
+    git(repo, ["commit", "--amend", "-m", "amended"]);
+    git(repo, ["checkout", "--no-track", "-b", "feature"]);
+    commitFile(repo, "mine.txt");
+
+    const resolved = await resolveGitTarget(repo, parseTargetSpec("base:base"));
+
+    expect(resolved.target.changed_files).toEqual(["mine.txt"]);
+  });
+
+  it("describes untracked symlinks instead of following them", async () => {
+    const repo = createRepo();
+    mkdirSync(path.join(repo, "dir"));
+    writeFileSync(path.join(repo, "dir", "inner.txt"), "inner\n");
+    symlinkSync("dir", path.join(repo, "to dir"));
+    symlinkSync("missing", path.join(repo, "dangling"));
+
+    const resolved = await resolveGitTarget(repo, parseTargetSpec("uncommitted"));
+
+    expect(resolved.warnings).toBeUndefined();
+    expect(resolved.target.changed_files).toEqual(["dangling", "dir/inner.txt", "to dir"]);
+    expect(resolved.diff).toContain("new file mode 120000");
+    expect(parseChangedLineRanges(resolved.diff)).toEqual({
+      dangling: [{ start: 1, end: 1 }],
+      "dir/inner.txt": [{ start: 1, end: 1 }],
+      "to dir": [{ start: 1, end: 1 }],
+    });
+  });
+
+  it("does not let .gitmodules hide a submodule update", async () => {
+    const repo = createRepo();
+    const library = createRepo();
+    git(repo, ["-c", "protocol.file.allow=always", "submodule", "add", library, "lib"]);
+    git(repo, ["config", "-f", ".gitmodules", "submodule.lib.ignore", "all"]);
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-m", "submodule"]);
+    git(path.join(repo, "lib"), ["config", "user.email", "test@example.com"]);
+    git(path.join(repo, "lib"), ["config", "user.name", "Test User"]);
+    commitFile(path.join(repo, "lib"), "new.txt");
+
+    const resolved = await resolveGitTarget(repo, parseTargetSpec("uncommitted"));
+
+    expect(resolved.target.changed_files).toEqual(["lib"]);
+    expect(resolved.diff).toContain("+Subproject commit");
+  });
+
+  it("warns when .gitattributes hides contents from reviewers", async () => {
+    const repo = createRepo();
+    writeFileSync(path.join(repo, ".gitattributes"), "*.txt -diff\n");
+    writeFileSync(path.join(repo, "tracked.txt"), "changed\n");
+
+    const resolved = await resolveGitTarget(repo, parseTargetSpec("uncommitted"));
+
+    expect(resolved.diff).not.toContain("+changed");
+    expect(resolved.warnings).toEqual([
+      expect.stringMatching(/not shown to reviewers.*: tracked.txt$/),
+    ]);
+  });
+
+  it("ignores diff settings that change context or rename detection", async () => {
+    const repo = createRepo();
+    writeFileSync(path.join(repo, "tracked.txt"), "1\n2\n3\n4\n5\n");
+    git(repo, ["commit", "-am", "lines"]);
+    git(repo, ["config", "diff.context", "0"]);
+    git(repo, ["config", "diff.renames", "false"]);
+    git(repo, ["mv", "tracked.txt", "moved.txt"]);
+
+    const resolved = await resolveGitTarget(repo, parseTargetSpec("uncommitted"));
+
+    expect(resolved.diff).toContain("rename to moved.txt");
+    expect(resolved.target.changed_files).toEqual(["moved.txt"]);
+  });
+
+  it("locates staged changes at their working tree lines too", async () => {
+    const repo = createRepo();
+    writeFileSync(path.join(repo, "tracked.txt"), "initial\nstaged\n");
+    git(repo, ["add", "."]);
+    writeFileSync(path.join(repo, "tracked.txt"), "a\nb\nc\ninitial\nstaged\n");
+
+    const resolved = await resolveGitTarget(repo, parseTargetSpec("uncommitted"));
+
+    expect(resolved.diff).not.toContain(resolved.locationDiff);
+    expect(parseChangedLineRanges(resolved.locationDiff ?? "")).toEqual({
+      "tracked.txt": [
+        { start: 1, end: 3 },
+        { start: 5, end: 5 },
+      ],
+    });
+  });
+
+  it("reports a staged change that the working tree reverted", async () => {
+    const repo = createRepo();
+    writeFileSync(path.join(repo, "tracked.txt"), "staged\n");
+    git(repo, ["add", "."]);
+    writeFileSync(path.join(repo, "tracked.txt"), "initial\n");
+
+    const resolved = await resolveGitTarget(repo, parseTargetSpec("uncommitted"));
+
+    expect(resolved.target.changed_files).toEqual(["tracked.txt"]);
+  });
+
+  it("reviews a file named like a revision", async () => {
+    const repo = createRepo();
+    commitOnFeature(repo, { HEAD: "one\n" });
+    writeFileSync(path.join(repo, "HEAD"), "two\n");
+
+    for (const target of ["uncommitted", "base:main", "commit:feature"]) {
+      const resolved = await resolveGitTarget(repo, parseTargetSpec(target));
+      expect(resolved.target.changed_files).toEqual(["HEAD"]);
+    }
+  });
+
   it("resolves a base branch that only exists on origin", async () => {
     const { repo } = createClonedRepo();
     git(repo, ["checkout", "-b", "feature"]);
@@ -206,6 +339,12 @@ describe("resolveGitTarget", () => {
     expect(resolved.diff).toContain("+initial");
   });
 });
+
+function commitFile(repo: string, name: string): void {
+  writeFileSync(path.join(repo, name), `${name}\n`);
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", name]);
+}
 
 function commitOnFeature(repo: string, files: Record<string, string>): void {
   git(repo, ["checkout", "-b", "feature"]);

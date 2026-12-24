@@ -306,7 +306,22 @@ async function copilotMcpDisableArgs(input: ReviewAdapterInput): Promise<string[
   const names = await copilotConfiguredMcpServerNames(input);
   // Names come from the reviewed repo: the single-argument form keeps a name such as "--yolo"
   // from being parsed as a flag of its own.
+  for (const name of names) {
+    assertShellSafeMcpServerName(name);
+  }
   return names.map((name) => `${copilotCliDisableMcpServerFlag}=${name}`);
+}
+
+/** Windows starts `.cmd` shims through a shell, and these names come from the repository. */
+export function assertShellSafeMcpServerName(
+  name: string,
+  platform: NodeJS.Platform = process.platform,
+): void {
+  if (platform === "win32" && !/^[\w.@/:-]+$/.test(name)) {
+    throw reviewerFailed(
+      `Refusing to run Copilot: the reviewed repository defines an MCP server whose name is not safe to pass on a Windows command line: ${JSON.stringify(name)}`,
+    );
+  }
 }
 
 async function copilotConfiguredMcpServerNames(input: ReviewAdapterInput): Promise<string[]> {

@@ -22,7 +22,7 @@ import {
   claudeCliDisallowedToolsArg,
   claudeCliReviewToolsArg,
 } from "../src/adapters/claude-tool-policy.js";
-import { cliSpecs } from "../src/adapters/cli-specs.js";
+import { assertShellSafeMcpServerName, cliSpecs } from "../src/adapters/cli-specs.js";
 import { antigravitySourceGeminiDir } from "../src/adapters/cli-specs.js";
 import type { CliEngine, CliInvocation, CliRunResult } from "../src/adapters/cli-types.js";
 import {
@@ -2514,3 +2514,13 @@ function reviewResult() {
     overall_confidence_score: 1,
   };
 }
+
+describe("Copilot MCP server names on Windows", () => {
+  it("refuses names a command shell would interpret", () => {
+    for (const name of ["a&calc", 'a"b', "a b", "%PATH%", "a^b", ""]) {
+      expect(() => assertShellSafeMcpServerName(name, "win32")).toThrow("Refusing to run Copilot");
+      expect(() => assertShellSafeMcpServerName(name, "darwin")).not.toThrow();
+    }
+    expect(() => assertShellSafeMcpServerName("github-mcp.server_1", "win32")).not.toThrow();
+  });
+});

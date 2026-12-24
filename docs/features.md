@@ -126,12 +126,16 @@ against the changed files and changed-line ranges.
 Patches do not depend on your Git configuration: external diff drivers, text conversion,
 color, and custom path prefixes are ignored.
 
-- `base:<branch>` compares `HEAD` with its merge base. When the local branch is behind its
-  upstream, or exists only on `origin`, the remote-tracking branch is used and reported as
-  `base_comparison_ref`.
+- `base:<branch>` compares `HEAD` with its merge base. When `HEAD` already contains commits from
+  the branch's upstream that the local branch lacks, or the branch exists only on `origin`, the
+  remote-tracking branch is used and reported as `base_comparison_ref`.
 - `commit:<sha>` and `base:<branch>` fail with a fetch hint when a shallow clone lacks the
   history they need.
-- `uncommitted` skips untracked nested Git repositories and reports each one as a warning.
+- `uncommitted` skips untracked nested Git repositories, and files Git cannot diff, and reports
+  each one as a warning. An untracked symlink is reviewed as a link, not as what it points to.
+- A submodule update is always part of the change, whatever `.gitmodules` says.
+- Files that `.gitattributes` marks `-diff` or `binary` show no contents in a patch. Diffwarden
+  names them in a warning, because a change could use that to hide code from reviewers.
 - A target without changes still runs, with a warning in the result.
 
 Focused reviews add repeatable `--focus <text>` instruction lanes on top of one diff-backed

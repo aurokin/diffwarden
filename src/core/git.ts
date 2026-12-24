@@ -1,5 +1,8 @@
 import { execFile } from "node:child_process";
+import { lstat, readlink } from "node:fs/promises";
+import path from "node:path";
 import { promisify } from "node:util";
+import { quoteGitPath } from "./diff.js";
 import { invalidCli } from "./errors.js";
 import type { ReviewTargetResolved } from "./schema.js";
 import type { ReviewTargetSpec } from "./target.js";
@@ -23,11 +26,20 @@ const patchFormatArgs = [
   "--submodule=short",
   "--src-prefix=a/",
   "--dst-prefix=b/",
+  "--unified=3",
 ] as const;
+/**
+ * Which files count as changed must not depend on configuration either. `.gitmodules` belongs to
+ * the reviewed repository, and its `ignore = all` would hide a submodule update.
+ */
+const changeDetectionArgs = ["--find-renames", "--ignore-submodules=untracked"] as const;
+const attributeQueryBatch = 500;
 
 export type ResolvedDiff = {
   target: ReviewTargetResolved;
   diff: string;
+  /** Extra patch whose line numbers findings may also use; it is not part of the review. */
+  locationDiff?: string;
   /** Conditions that narrow what was reviewed; surfaced as artifact warnings. */
   warnings?: string[];
 };
@@ -83,7 +95,7 @@ async function resolveUncommittedTarget(
   headSha: string,
   git: GitRunner,
 ): Promise<ResolvedDiff> {
-  const [stagedDiff, unstagedDiff, untrackedText, changedFiles] = await Promise.all([
+  const [stagedDiff, unstagedDiff, untrackedText, stagedFiles, unstagedFiles] = await Promise.all([
     gitPatch(repoRoot, ["diff", "--staged"], git),
     gitPatch(repoRoot, ["diff"], git),
     git(repoRoot, [
@@ -94,7 +106,8 @@ async function resolveUncommittedTarget(
       "--exclude-standard",
       `--exclude=${repoLocalReportExclude}`,
     ]),
-    gitChangedFiles(repoRoot, ["diff"], ["HEAD"], git),
+    gitChangedFiles(repoRoot, ["diff"], ["--staged"], git),
+    gitChangedFiles(repoRoot, ["diff"], [], git),
   ]);
   const untracked = nulSeparated(untrackedText);
   // Git lists an untracked nested repository as one "dir/" entry and cannot diff it.
@@ -106,18 +119,30 @@ async function resolveUncommittedTarget(
     (file) => diffUntrackedFile(repoRoot, file, git),
   );
   const diff = [stagedDiff, unstagedDiff, ...untrackedDiffs].filter(Boolean).join("\n");
+  const undiffable = untrackedFiles.filter((_file, index) => untrackedDiffs[index] === "");
+  const changedFiles = uniqueSorted([...stagedFiles, ...unstagedFiles, ...untrackedFiles]);
+  // Staged hunks carry index line numbers, but a reviewer reads the working tree.
+  const locationDiff =
+    stagedDiff !== "" && unstagedDiff !== ""
+      ? await gitPatch(repoRoot, ["diff", "HEAD"], git)
+      : undefined;
 
-  return resolvedDiff(
+  const resolved = resolvedDiff(
     diff,
     {
       kind: "uncommitted",
       repo_root: repoRoot,
       head_sha: headSha,
       diff_command: `git diff --staged && git diff && git ls-files --others --exclude-standard --exclude=${repoLocalReportExcludeForShell}`,
-      changed_files: uniqueSorted([...changedFiles, ...untrackedFiles]),
+      changed_files: changedFiles,
     },
-    nestedRepos.map((dir) => `Untracked nested Git repository was not reviewed: ${dir}`),
+    [
+      ...nestedRepos.map((dir) => `Untracked nested Git repository was not reviewed: ${dir}`),
+      ...undiffable.map((file) => `Git could not diff an untracked file, not reviewed: ${file}`),
+      ...(await hiddenContentWarnings(repoRoot, changedFiles, git)),
+    ],
   );
+  return { ...resolved, ...(locationDiff !== undefined ? { locationDiff } : {}) };
 }
 
 async function resolveBaseTarget(
@@ -133,22 +158,28 @@ async function resolveBaseTarget(
     gitChangedFiles(repoRoot, ["diff"], [mergeBase, "HEAD"], git),
   ]);
 
-  return resolvedDiff(diff, {
-    kind: "base",
-    repo_root: repoRoot,
-    base_ref: branch,
-    ...(comparisonRef !== branch ? { base_comparison_ref: comparisonRef } : {}),
-    base_sha: mergeBase,
-    head_sha: headSha,
-    diff_command: `git diff ${mergeBase} HEAD`,
-    changed_files: changedFiles,
-  });
+  return resolvedDiff(
+    diff,
+    {
+      kind: "base",
+      repo_root: repoRoot,
+      base_ref: branch,
+      ...(comparisonRef !== branch ? { base_comparison_ref: comparisonRef } : {}),
+      base_sha: mergeBase,
+      head_sha: headSha,
+      diff_command: `git diff ${mergeBase} HEAD`,
+      changed_files: changedFiles,
+    },
+    await hiddenContentWarnings(repoRoot, changedFiles, git),
+  );
 }
 
 /**
  * Compare against what would actually merge. A local base branch that lags its upstream makes
- * other people's merged commits look like part of the change, so prefer the upstream when it has
- * commits the local branch lacks (the rule Codex uses). A branch that only exists on origin, as in
+ * other people's merged commits look like part of the change, so prefer the upstream when HEAD
+ * already contains more of it than of the local branch. The upstream merely having newer commits
+ * is not enough: a stacked branch that tracks origin/main, or a base amended after it was pushed,
+ * would pull the base's own commits into the review. A branch that only exists on origin, as in
  * most CI checkouts, resolves to its remote-tracking ref.
  */
 async function resolveBaseComparisonRef(
@@ -173,12 +204,19 @@ async function resolveBaseComparisonRef(
   if (upstream === undefined || upstream === "") {
     return branch;
   }
-  const missingCommits = await tryGit(git, repoRoot, [
-    "rev-list",
-    "--count",
-    `${branch}..${upstream}`,
-  ]);
-  return missingCommits !== undefined && Number(missingCommits) > 0 ? upstream : branch;
+  const [localBase, upstreamBase] = await Promise.all(
+    [branch, upstream].map((ref) => tryGit(git, repoRoot, ["merge-base", "HEAD", ref])),
+  );
+  if (!upstreamBase || upstreamBase === localBase) {
+    return branch;
+  }
+  if (!localBase) {
+    return upstream;
+  }
+  const upstreamIsOlder =
+    (await tryGit(git, repoRoot, ["merge-base", "--is-ancestor", upstreamBase, localBase])) !==
+    undefined;
+  return upstreamIsOlder ? branch : upstream;
 }
 
 async function refExists(repoRoot: string, ref: string, git: GitRunner): Promise<boolean> {
@@ -216,16 +254,20 @@ async function resolveCommitTarget(
     gitChangedFiles(repoRoot, command, revisions, git),
   ]);
 
-  return resolvedDiff(diff, {
-    kind: "commit",
-    repo_root: repoRoot,
-    commit_sha: commitSha,
-    diff_command:
-      firstParent === undefined
-        ? `git diff-tree --root --patch --no-commit-id ${commitSha}`
-        : `git diff ${firstParent} ${commitSha}`,
-    changed_files: changedFiles,
-  });
+  return resolvedDiff(
+    diff,
+    {
+      kind: "commit",
+      repo_root: repoRoot,
+      commit_sha: commitSha,
+      diff_command:
+        firstParent === undefined
+          ? `git diff-tree --root --patch --no-commit-id ${commitSha}`
+          : `git diff ${firstParent} ${commitSha}`,
+      changed_files: changedFiles,
+    },
+    await hiddenContentWarnings(repoRoot, changedFiles, git),
+  );
 }
 
 /** A shallow clone hides the boundary commit's parents, which would review the whole tree. */
@@ -291,7 +333,67 @@ async function getRepoRoot(cwd: string, git: GitRunner): Promise<string> {
   }
 }
 
+/**
+ * `.gitattributes` belongs to the reviewed repository, and `-diff` there turns a readable change
+ * into "Binary files differ". Say so, because a reviewer never sees that content.
+ */
+async function hiddenContentWarnings(
+  repoRoot: string,
+  files: readonly string[],
+  git: GitRunner,
+): Promise<string[]> {
+  const hidden: string[] = [];
+  for (let index = 0; index < files.length; index += attributeQueryBatch) {
+    const batch = files.slice(index, index + attributeQueryBatch);
+    const fields = (
+      (await tryGit(git, repoRoot, ["check-attr", "-z", "diff", "--", ...batch])) ?? ""
+    ).split("\0");
+    for (let field = 0; field + 2 < fields.length; field += 3) {
+      if (fields[field + 2] === "unset") {
+        hidden.push(fields[field] ?? "");
+      }
+    }
+  }
+  if (hidden.length === 0) {
+    return [];
+  }
+  const shown = hidden.slice(0, 5).join(", ");
+  const rest = hidden.length > 5 ? ` and ${hidden.length - 5} more` : "";
+  return [
+    `Contents not shown to reviewers, because .gitattributes marks them -diff or binary: ${shown}${rest}`,
+  ];
+}
+
+/** Git follows a link named on the --no-index command line, so describe the link itself. */
+async function untrackedSymlinkPatch(repoRoot: string, file: string): Promise<string | undefined> {
+  const absolutePath = path.join(repoRoot, file);
+  try {
+    if (!(await lstat(absolutePath)).isSymbolicLink()) {
+      return undefined;
+    }
+    const target = (await readlink(absolutePath)).split("\n");
+    const [from, to] = [quoteGitPath(`a/${file}`), quoteGitPath(`b/${file}`)];
+    return [
+      `diff --git ${from} ${to}`,
+      "new file mode 120000",
+      "--- /dev/null",
+      `+++ ${to}`,
+      `@@ -0,0 +1${target.length > 1 ? `,${target.length}` : ""} @@`,
+      ...target.map((line) => `+${line}`),
+      "\\ No newline at end of file",
+    ].join("\n");
+  } catch {
+    // Unreadable or already gone: let Git report it.
+    return undefined;
+  }
+}
+
+/** Returns "" when Git cannot diff the file. */
 async function diffUntrackedFile(repoRoot: string, file: string, git: GitRunner): Promise<string> {
+  const symlinkPatch = await untrackedSymlinkPatch(repoRoot, file);
+  if (symlinkPatch !== undefined) {
+    return symlinkPatch;
+  }
   // The path stays repository-relative so patch headers and changed-line ranges match the target.
   // A bare "-" means standard input to --no-index, and "./-" would end up in the headers.
   const operand = file === "-" ? "./-" : file;
@@ -321,7 +423,8 @@ async function gitPatch(
     subcommand,
     ...(subcommand === "diff-tree" ? ["--patch"] : []),
     ...patchFormatArgs,
-    ...rest,
+    ...changeDetectionArgs,
+    ...endOptions(rest),
   ];
   return allowedExitCodes === undefined
     ? git(repoRoot, args)
@@ -334,7 +437,20 @@ async function gitChangedFiles(
   revisions: readonly string[],
   git: GitRunner,
 ): Promise<string[]> {
-  return nulSeparated(await git(repoRoot, [...command, "--name-only", "-z", ...revisions]));
+  return nulSeparated(
+    await git(repoRoot, [
+      ...command,
+      "--name-only",
+      "-z",
+      ...changeDetectionArgs,
+      ...endOptions(revisions),
+    ]),
+  );
+}
+
+/** Without "--", a file named like a revision ("HEAD") makes the command ambiguous. */
+function endOptions(args: readonly string[]): string[] {
+  return args.includes("--") ? [...args] : [...args, "--"];
 }
 
 async function tryGit(git: GitRunner, cwd: string, args: string[]): Promise<string | undefined> {
@@ -364,10 +480,12 @@ async function mapWithConcurrency<T, R>(
 
 async function runGit(cwd: string, args: string[], allowedExitCodes = [0]): Promise<string> {
   try {
-    const { stdout } = await execFileAsync("git", args, {
+    const pending = execFileAsync("git", args, {
       cwd,
       maxBuffer: gitMaxOutputBytes,
     });
+    pending.child.stdin?.end();
+    const { stdout } = await pending;
     return stdout.trimEnd();
   } catch (error) {
     if (isExecError(error) && allowedExitCodes.includes(error.code)) {

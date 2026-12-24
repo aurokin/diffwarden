@@ -185,6 +185,72 @@ export type InitDiffwardenConfigOptions = {
   homeDir?: string;
 };
 
+/** Set by the person running Diffwarden to let a project config use every reviewer option. */
+export const trustProjectConfigEnv = "DIFFWARDEN_TRUST_PROJECT_CONFIG";
+
+type OptionRule = true | ((value: unknown) => boolean);
+
+const codexWebSearchRule: OptionRule = (value) => value === "disabled" || value === "inherit";
+
+/**
+ * Reviewer options a project config may set. The file comes with the repository, so a pull request
+ * can change it: anything that picks a program, a server or a credential, or that loosens a
+ * reviewer's isolation, has to come from the user. An allowlist, so new options start out refused.
+ */
+const projectReviewerOptions: Record<
+  "cliOptions" | "sdkOptions" | "providerOptions" | "appServerOptions",
+  Record<string, OptionRule>
+> = {
+  cliOptions: { printTimeoutSeconds: true, webSearch: codexWebSearchRule },
+  sdkOptions: { authMode: true, authSource: true, providerProfile: true, settings: true },
+  providerOptions: { apiKeyEnv: true, provider: true, providerProfile: true },
+  appServerOptions: {
+    mode: (value) => value === "stdio-isolated",
+    reviewMode: true,
+    webSearch: codexWebSearchRule,
+  },
+};
+
+function projectConfigRefusals(config: DiffwardenConfig): string[] {
+  const refusals: string[] = [];
+  for (const reviewer of config.reviewers ?? []) {
+    for (const [group, rules] of Object.entries(projectReviewerOptions)) {
+      const options = reviewer[group as keyof typeof projectReviewerOptions] ?? {};
+      for (const [key, value] of Object.entries(options)) {
+        const rule = Object.hasOwn(rules, key) ? rules[key] : undefined;
+        if (value !== undefined && rule !== true && rule?.(value) !== true) {
+          refusals.push(`reviewer "${reviewer.id}" ${group}.${key}`);
+        }
+      }
+    }
+  }
+  const reportDir = config.reporting?.dir;
+  if (
+    reportDir !== undefined &&
+    (path.isAbsolute(reportDir) || path.normalize(reportDir).split(path.sep)[0] === "..")
+  ) {
+    refusals.push("reporting.dir outside the project");
+  }
+  return refusals;
+}
+
+function assertProjectConfigIsSafe(config: DiffwardenConfig, configPath: string): void {
+  const refusals = projectConfigRefusals(config);
+  if (refusals.length > 0) {
+    throw invalidConfig(
+      `Project config at ${configPath} sets options that only you may set, because they can run programs, redirect credentials, or weaken review isolation: ${refusals.join(", ")}. Move them to your user config, or set ${trustProjectConfigEnv}=1 if you trust this repository.`,
+    );
+  }
+}
+
+/** A user config kept in a dotfiles repository is still the user's when found from inside it. */
+async function isSameFile(left: string, right: string): Promise<boolean> {
+  const [leftPath, rightPath] = await Promise.all(
+    [left, right].map((file) => realpath(file).catch(() => path.resolve(file))),
+  );
+  return leftPath === rightPath;
+}
+
 export async function loadDiffwardenConfig(
   options: LoadDiffwardenConfigOptions,
 ): Promise<LoadedDiffwardenConfig | undefined> {
@@ -221,6 +287,13 @@ export async function loadDiffwardenConfig(
     const parsed = diffwardenConfigSchema.safeParse(data);
     if (!parsed.success) {
       throw invalidConfig(`Invalid config at ${configPath}: ${z.prettifyError(parsed.error)}`);
+    }
+
+    if (
+      env[trustProjectConfigEnv] !== "1" &&
+      !(await isSameFile(configPath, userConfigPath(env, options.homeDir)))
+    ) {
+      assertProjectConfigIsSafe(parsed.data, configPath);
     }
 
     return {

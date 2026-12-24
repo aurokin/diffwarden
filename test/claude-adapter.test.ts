@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -322,6 +322,10 @@ describe("claudeAdapter", () => {
       authMethod: "oauth_token",
       executable: "claude",
     });
+    // A repository's .claude/settings.json must not decide how the review signs in.
+    expect(readFileSync(path.join(fakeBin, "claude.auth-cwd"), "utf8")).toContain(
+      "diffwarden-claude-auth-",
+    );
     expect(calls[0]?.options?.pathToClaudeCodeExecutable).toBe("claude");
     expect(calls[0]?.options?.env).toMatchObject({
       CLAUDE_CODE_OAUTH_TOKEN: "test-setup-token",
@@ -2069,6 +2073,7 @@ function createEnvSensitiveFakeClaudeExecutable(
     executable,
     `#!/bin/sh
 if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  pwd > "$0.auth-cwd"
   if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
     echo '{"loggedIn":true,"authMethod":"oauth_token"}'
   elif [ -n "$ANTHROPIC_API_KEY" ]; then

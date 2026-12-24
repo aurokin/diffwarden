@@ -6,7 +6,7 @@ target resolution, prompt assembly, parsing, validation, aggregation, and render
 Diffwarden supports only the latest released version of each coding-agent CLI/SDK. Adapter
 behavior (flags, effort vocabularies, listing surfaces) tracks the current engine release;
 older binaries are not compatibility targets, and anything they reject surfaces as the
-engine's own error. Pi is temporarily pinned to the last usable release as explained below.
+engine's own error.
 
 For the source-of-truth capability table, see [`features.md`](./features.md). This page
 explains adapter behavior and operational notes.
@@ -201,7 +201,8 @@ returning `ModelCatalogEntry` rows (value, optional display name/description, op
 per-model `supportedEffortLevels`, optional `default` mark). A transport declares
 `supportsModelCatalog` only when a listing surface exists for it; the setup flow fetches once
 per engine + effective transport (+ provider) per session behind a 10-second timeout, and any
-failure degrades to free text with a one-line notice — review runs never touch a catalog fetch.
+failure degrades to free text with a one-line notice. Two review paths also read a catalog, to
+map the requested effort onto the model: Cursor SDK runs with an effort, and Copilot at `max`.
 
 Per-engine listing surfaces:
 
@@ -228,7 +229,7 @@ Catalog invariants:
   values (`none`/`off`) are surfaced as diffwarden `off` only where the transport can
   actually deliver disabling for that model; `minimal` appears whenever `low` is deliverable
   (delivery maps minimal → low); native `max` survives only where it is passed verbatim
-  (codex, droid, pi) and is dropped where delivery collapses max → xhigh. Models with no
+  (codex, copilot, droid, pi) and is dropped where delivery collapses max → xhigh. Models with no
   effort signal stay un-narrowed rather than collapsing the effort menu.
 - Provider-scoped reviewers (pi, opencode) list bare model ids; the provider rides in the
   reviewer's `provider` field, so values never double-qualify.
@@ -799,8 +800,8 @@ do not expose an ephemeral/no-history review mode. Diffwarden cannot currently s
 Droid session history without isolating Factory's home/config directory, which is not the
 default review path.
 
-Diffwarden does not currently use Droid CLI `stream-json` or raw JSON-RPC. The CLI path stays on
-single-shot JSON because it is the smallest stable contract for routine reviews and preserves the
+Diffwarden uses Droid CLI `stream-json` only for live debug output, and never raw JSON-RPC. Every
+other CLI run stays on single-shot JSON because it is the smallest stable contract for routine reviews and preserves the
 existing parse/validation path. Any future reviewer debug capture or streaming should be designed
 as an explicit opt-in cross-adapter feature, not as Droid-only review metadata.
 

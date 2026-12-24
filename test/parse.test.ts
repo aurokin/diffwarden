@@ -85,6 +85,37 @@ describe("parseReviewOutput", () => {
     expect(parsed.result.overall_explanation).toBe(validReviewResult.overall_explanation);
   });
 
+  it.each([
+    "The branch `if (x) {` never closes, so:",
+    'It logs {"a": 1 without a closing brace:',
+    '{ "broken": [1, 2,, 3] } was the payload:',
+  ])("finds the review after an abandoned object: %s", (prose) => {
+    const parsed = parseReviewOutput({ text: `${prose}\n${JSON.stringify(validReviewResult)}` });
+
+    expect(parsed.validation.valid_schema).toBe(true);
+    expect(parsed.result.findings).toHaveLength(1);
+  });
+
+  it("does not let a quoted empty review replace the findings", () => {
+    const quoted = {
+      findings: [],
+      overall_correctness: "patch is correct",
+      overall_explanation: "Fixture from the repository.",
+      overall_confidence_score: 1,
+    };
+    const parsed = parseReviewOutput({
+      text: `${JSON.stringify(validReviewResult)}\nThe fixture is:\n${JSON.stringify(quoted)}`,
+    });
+
+    expect(parsed.result.findings).toHaveLength(1);
+  });
+
+  it("gives up quickly on text full of unclosed braces", () => {
+    const parsed = parseReviewOutput({ text: '{"a":'.repeat(200_000) });
+
+    expect(parsed.validation.valid_schema).toBe(false);
+  }, 5_000);
+
   it("uses tool-output mode for structured adapter output", () => {
     const parsed = parseReviewOutput({ structured: validReviewResult });
 

@@ -1,5 +1,13 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -181,7 +189,11 @@ describe("loadDiffwardenConfig", () => {
       ],
     });
 
-    const loaded = await loadDiffwardenConfig({ cwd: root, repoRoot: root });
+    const loaded = await loadDiffwardenConfig({
+      cwd: root,
+      repoRoot: root,
+      env: { DIFFWARDEN_TRUST_PROJECT_CONFIG: "1" },
+    });
 
     expect(loaded?.config.reviewers?.[0]).toMatchObject({
       id: "codex-cli",
@@ -231,7 +243,11 @@ describe("loadDiffwardenConfig", () => {
       ],
     });
 
-    const loaded = await loadDiffwardenConfig({ cwd: root, repoRoot: root });
+    const loaded = await loadDiffwardenConfig({
+      cwd: root,
+      repoRoot: root,
+      env: { DIFFWARDEN_TRUST_PROJECT_CONFIG: "1" },
+    });
 
     expect(loaded?.config.reviewers?.[0]).toMatchObject({
       id: "codex-app-server",
@@ -261,7 +277,11 @@ describe("loadDiffwardenConfig", () => {
       ],
     });
 
-    const loaded = await loadDiffwardenConfig({ cwd: root, repoRoot: root });
+    const loaded = await loadDiffwardenConfig({
+      cwd: root,
+      repoRoot: root,
+      env: { DIFFWARDEN_TRUST_PROJECT_CONFIG: "1" },
+    });
 
     expect(loaded?.config.reviewers?.[0]).toMatchObject({
       id: "codex-app-server",
@@ -413,6 +433,93 @@ describe("loadDiffwardenConfig", () => {
     await expect(loadDiffwardenConfig({ cwd: root, repoRoot: root })).rejects.toThrow(
       "must use CLI transport",
     );
+  });
+});
+
+describe("project config limits", () => {
+  const reviewer = { id: "r", engine: "codex", transport: "app-server" };
+
+  it.each([
+    [{ ...reviewer, cliOptions: { executable: "./tools/codex" } }, "cliOptions.executable"],
+    [{ ...reviewer, cliOptions: { webSearch: "enabled" } }, "cliOptions.webSearch"],
+    [{ ...reviewer, cliOptions: { constructor: "x" } }, "cliOptions.constructor"],
+    [{ ...reviewer, appServerOptions: { mode: "auto" } }, "appServerOptions.mode"],
+    [{ ...reviewer, appServerOptions: { codexHome: "./home" } }, "appServerOptions.codexHome"],
+    [{ ...reviewer, appServerOptions: { webSearch: "enabled" } }, "appServerOptions.webSearch"],
+    [{ id: "r", engine: "opencode", cliOptions: { agent: "build" } }, "cliOptions.agent"],
+    [{ id: "r", engine: "pi", sdkOptions: { authPath: "./auth.json" } }, "sdkOptions.authPath"],
+    [
+      { id: "r", engine: "pi", provider: "x", providerOptions: { baseUrlEnv: "npm_package_url" } },
+      "providerOptions.baseUrlEnv",
+    ],
+  ])("refuses %j", async (entry, option) => {
+    root = mkdtempSync(path.join(tmpdir(), "diffwarden-config-"));
+    writeConfig(root, { reviewers: [entry] });
+
+    await expect(
+      loadDiffwardenConfig({ cwd: root, repoRoot: root, env: {} }),
+    ).rejects.toMatchObject({
+      code: "invalid_config",
+      message: expect.stringContaining(`reviewer "r" ${option}`),
+    });
+  });
+
+  it.each(["../reports", "a/../../reports", "/tmp/reports", ".."])(
+    "refuses the report directory %s",
+    async (dir) => {
+      root = mkdtempSync(path.join(tmpdir(), "diffwarden-config-"));
+      writeConfig(root, { reporting: { enabled: true, dir } });
+
+      await expect(
+        loadDiffwardenConfig({ cwd: root, repoRoot: root, env: {} }),
+      ).rejects.toMatchObject({ message: expect.stringContaining("reporting.dir") });
+    },
+  );
+
+  it("accepts settings that only choose reviewers, models and limits", async () => {
+    root = mkdtempSync(path.join(tmpdir(), "diffwarden-config-"));
+    writeConfig(root, {
+      reviewers: [
+        {
+          ...reviewer,
+          model: "gpt-6",
+          cliOptions: { webSearch: "disabled", printTimeoutSeconds: 60 },
+          appServerOptions: {
+            mode: "stdio-isolated",
+            webSearch: "disabled",
+            reviewMode: "structured",
+          },
+        },
+      ],
+      reporting: { enabled: true, dir: "..reports/diffwarden" },
+    });
+
+    await expect(
+      loadDiffwardenConfig({ cwd: root, repoRoot: root, env: {} }),
+    ).resolves.toHaveProperty("config.reviewers.length", 1);
+  });
+
+  it("does not limit the user config, even when found from inside its own repository", async () => {
+    root = mkdtempSync(path.join(tmpdir(), "diffwarden-config-"));
+    const dotfiles = path.join(root, "dotfiles");
+    const configDir = path.join(root, "xdg", "diffwarden");
+    mkdirSync(dotfiles);
+    mkdirSync(configDir, { recursive: true });
+    writeConfig(dotfiles, {
+      reviewers: [{ ...reviewer, cliOptions: { executable: "/opt/codex" } }],
+    });
+    symlinkSync(
+      path.join(dotfiles, "diffwarden.config.json"),
+      path.join(configDir, "diffwarden.config.json"),
+    );
+    const env = { XDG_CONFIG_HOME: path.join(root, "xdg") };
+
+    for (const cwd of [root, dotfiles]) {
+      await expect(loadDiffwardenConfig({ cwd, repoRoot: cwd, env })).resolves.toHaveProperty(
+        "config.reviewers.length",
+        1,
+      );
+    }
   });
 });
 

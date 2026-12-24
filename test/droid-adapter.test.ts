@@ -106,6 +106,18 @@ describe("droidAdapter", () => {
     });
   });
 
+  it("gives Droid an absolute session directory", async () => {
+    const calls: unknown[] = [];
+    const adapter = createDroidAdapter({
+      loadSdk: async () => mockDroidSdk(calls),
+      checkExecutable: async (executable) => executable,
+    });
+    await adapter.run({ ...createInput(createReviewer()), cwd: "test" });
+    expect(calls).toContainEqual({
+      createSessionOptions: expect.objectContaining({ cwd: path.resolve("test") }),
+    });
+  });
+
   it("refuses repositories whose configuration Droid would execute", async () => {
     const repo = mkdtempSync(path.join(tmpdir(), "diffwarden-droid-test-"));
     try {

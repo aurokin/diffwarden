@@ -123,7 +123,7 @@ export async function* runReviewEvents(
 ): AsyncGenerator<ReviewEvent, ReviewArtifact | undefined, void> {
   const reviewers = resolveRunReviewers(options);
   const start = Date.now();
-  const changedLineRanges = parseChangedLineRanges(options.resolved.diff);
+  const changedLineRanges = findingLineRanges(options.resolved);
   const env = options.env ?? process.env;
 
   yield event({
@@ -227,7 +227,7 @@ export async function* runReviewBatchEvents(
     const artifact = finalizeBatchArtifact({
       laneArtifacts,
       options,
-      changedLineRanges: parseChangedLineRanges(options.resolved.diff),
+      changedLineRanges: findingLineRanges(options.resolved),
       start,
     });
     yield event({ type: "final_result", artifact });
@@ -1103,6 +1103,10 @@ function summedInvocationMetadata(
     }
   }
   return summed;
+}
+
+function findingLineRanges(resolved: ResolvedDiff): ReturnType<typeof parseChangedLineRanges> {
+  return parseChangedLineRanges([resolved.diff, resolved.locationDiff ?? ""].join("\n"));
 }
 
 function remainingAfter(options: SingleReviewerOptions, start: number): number | undefined {

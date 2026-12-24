@@ -8,10 +8,13 @@ export type ChangedLineRanges = Record<string, LineRange[]>;
 const hunkHeaderPattern = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 
 export function parseChangedLineRanges(diff: string): ChangedLineRanges {
-  const ranges: ChangedLineRanges = {};
+  // No prototype: a file may be named "constructor".
+  const ranges: ChangedLineRanges = Object.create(null);
   let currentFile: string | undefined;
   let newLine = 0;
   let activeRange: LineRange | undefined;
+  // Removed lines have no line number in the new file; a finding about them points next to the gap.
+  let deletionGap = false;
   // Hunk headers state how many lines follow, so content such as an added "++ x" line (rendered
   // "+++ x") is never mistaken for a file header.
   let oldRemaining = 0;
@@ -20,6 +23,7 @@ export function parseChangedLineRanges(diff: string): ChangedLineRanges {
   for (const line of diff.split("\n")) {
     if (oldRemaining > 0 || newRemaining > 0) {
       if (line.startsWith("+")) {
+        deletionGap = false;
         extendRange(newLine);
         newLine += 1;
         newRemaining -= 1;
@@ -30,9 +34,11 @@ export function parseChangedLineRanges(diff: string): ChangedLineRanges {
       }
       finishRange();
       if (line.startsWith("-")) {
+        deletionGap = true;
         oldRemaining -= 1;
         continue;
       }
+      finishDeletionGap();
       if (line.startsWith(" ") || line.length === 0) {
         newLine += 1;
         oldRemaining -= 1;
@@ -45,6 +51,7 @@ export function parseChangedLineRanges(diff: string): ChangedLineRanges {
     }
 
     finishRange();
+    finishDeletionGap();
     if (line.startsWith("diff --git ")) {
       currentFile = undefined;
       continue;
@@ -64,6 +71,7 @@ export function parseChangedLineRanges(diff: string): ChangedLineRanges {
   }
 
   finishRange();
+  finishDeletionGap();
   return ranges;
 
   function extendRange(lineNumber: number) {
@@ -79,15 +87,26 @@ export function parseChangedLineRanges(diff: string): ChangedLineRanges {
   }
 
   function finishRange() {
-    if (activeRange === undefined || currentFile === undefined) {
+    if (activeRange !== undefined) {
+      pushRange(activeRange);
       activeRange = undefined;
+    }
+  }
+
+  function finishDeletionGap() {
+    if (deletionGap) {
+      pushRange({ start: Math.max(1, newLine - 1), end: Math.max(1, newLine) });
+      deletionGap = false;
+    }
+  }
+
+  function pushRange(range: LineRange) {
+    if (currentFile === undefined) {
       return;
     }
-
     const fileRanges = ranges[currentFile] ?? [];
-    fileRanges.push(activeRange);
+    fileRanges.push(range);
     ranges[currentFile] = fileRanges;
-    activeRange = undefined;
   }
 }
 
@@ -102,6 +121,24 @@ function parseNewFilePath(line: string): string | undefined {
     return undefined;
   }
   return filePath.startsWith("b/") ? filePath.slice(2) : filePath;
+}
+
+/** Quote a path the way Git does in patch headers with core.quotePath=false. */
+export function quoteGitPath(filePath: string): string {
+  const escapes = new Map(
+    Object.entries(gitPathEscapes).map(([letter, code]) => [String.fromCharCode(code), letter]),
+  );
+  const escaped = [...filePath]
+    .map((character) => {
+      const letter = escapes.get(character);
+      if (letter !== undefined) {
+        return `\\${letter}`;
+      }
+      const code = character.charCodeAt(0);
+      return code < 32 || code === 127 ? `\\${code.toString(8).padStart(3, "0")}` : character;
+    })
+    .join("");
+  return escaped === filePath ? filePath : `"${escaped}"`;
 }
 
 const gitPathEscapes: Record<string, number> = {

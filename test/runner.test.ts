@@ -1082,6 +1082,28 @@ describe("runReview", () => {
     });
   });
 
+  it("accepts a location that only the working-tree line numbers cover", async () => {
+    repo = createWorkspace();
+    const resolved = createResolvedTarget(repo);
+    // The staged patch puts the change on line 9; the reviewer read it on line 1.
+    const staged = { ...resolved, diff: resolved.diff.replace("+1 @@", "+9 @@") };
+    const run = (target: ResolvedDiff) =>
+      runReview({
+        cwd: repo ?? "",
+        resolved: target,
+        reviewer: "pi",
+        strict: true,
+        adapters: {
+          pi: createMockAdapter("pi", undefined, {
+            findingFilePath: path.join(repo ?? "", "tracked.txt"),
+          }),
+        },
+      });
+
+    await expect(run(staged)).rejects.toMatchObject({ code: "validation_failed" });
+    await expect(run({ ...staged, locationDiff: resolved.diff })).resolves.toBeDefined();
+  });
+
   it("preserves single-reviewer failure codes in strict mode", async () => {
     repo = createWorkspace();
     const resolved = createResolvedTarget(repo);

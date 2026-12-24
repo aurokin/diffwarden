@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { collectLiveDoctorRows, formatLiveDoctorRows } from "../scripts/live-doctor.js";
 
 let root: string | undefined;
+/** These tests set executables in the config of the directory they run in. */
+const trustedProjectConfig = { DIFFWARDEN_TRUST_PROJECT_CONFIG: "1" };
 
 afterEach(() => {
   if (root !== undefined) {
@@ -487,6 +489,7 @@ describe("live doctor executable provenance", () => {
       cwd: testRoot(),
       repoRoot: process.cwd(),
       env: {
+        ...trustedProjectConfig,
         HOME: testRoot(),
         XDG_CONFIG_HOME: path.join(testRoot(), ".config"),
         PATH: "",
@@ -762,7 +765,7 @@ describe("live doctor executable provenance", () => {
     const rows = await collectLiveDoctorRows({
       cwd: testRoot(),
       repoRoot: testRoot(),
-      env: { PATH: testRoot() },
+      env: { ...trustedProjectConfig, PATH: testRoot() },
     });
     const configRow = rows.find((candidate) => candidate.id === "config");
     const row = rows.find((candidate) => candidate.id === "antigravity");
@@ -798,7 +801,7 @@ describe("live doctor executable provenance", () => {
     const rows = await collectLiveDoctorRows({
       cwd: testRoot(),
       repoRoot: testRoot(),
-      env: { PATH: testRoot() },
+      env: { ...trustedProjectConfig, PATH: testRoot() },
     });
     const configRow = rows.find((candidate) => candidate.id === "config");
     const row = rows.find((candidate) => candidate.id === "antigravity");
@@ -835,7 +838,7 @@ describe("live doctor executable provenance", () => {
     const rows = await collectLiveDoctorRows({
       cwd: testRoot(),
       repoRoot: testRoot(),
-      env: { PATH: testRoot() },
+      env: { ...trustedProjectConfig, PATH: testRoot() },
     });
     const configRow = rows.find((candidate) => candidate.id === "config");
     const row = rows.find((candidate) => candidate.id === "codex");
@@ -873,7 +876,7 @@ describe("live doctor executable provenance", () => {
     const rows = await collectLiveDoctorRows({
       cwd: testRoot(),
       repoRoot: testRoot(),
-      env: { PATH: testRoot() },
+      env: { ...trustedProjectConfig, PATH: testRoot() },
     });
     const configRow = rows.find((candidate) => candidate.id === "config");
     const row = rows.find((candidate) => candidate.id === "codex");
@@ -909,7 +912,7 @@ describe("live doctor executable provenance", () => {
     const rows = await collectLiveDoctorRows({
       cwd: testRoot(),
       repoRoot: testRoot(),
-      env: { PATH: testRoot() },
+      env: { ...trustedProjectConfig, PATH: testRoot() },
     });
     const configRow = rows.find((candidate) => candidate.id === "config");
     const row = rows.find((candidate) => candidate.id === "antigravity");
@@ -935,7 +938,7 @@ describe("live doctor executable provenance", () => {
     const rows = await collectLiveDoctorRows({
       cwd: testRoot(),
       repoRoot: testRoot(),
-      env: { PATH: testRoot() },
+      env: { ...trustedProjectConfig, PATH: testRoot() },
     });
     const configRow = rows.find((candidate) => candidate.id === "config");
     const row = rows.find((candidate) => candidate.id === "antigravity");
@@ -973,6 +976,7 @@ describe("live doctor executable provenance", () => {
     const rows = await collectLiveDoctorRows({
       cwd: child,
       env: {
+        ...trustedProjectConfig,
         HOME: testRoot(),
         XDG_CONFIG_HOME: path.join(testRoot(), ".config"),
         PATH: "",
@@ -1030,6 +1034,7 @@ async function doctorRow(id: string, env: NodeJS.ProcessEnv, platform?: NodeJS.P
     cwd: testRoot(),
     repoRoot: testRoot(),
     env: {
+      ...trustedProjectConfig,
       HOME: testRoot(),
       XDG_CONFIG_HOME: path.join(testRoot(), ".config"),
       ...env,
