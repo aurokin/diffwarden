@@ -1149,7 +1149,112 @@ describe("piAdapter", () => {
     });
   });
 
-  it("maps max effort to xhigh while reporting the public requested value", async () => {
+  it("passes max effort to models that support it", async () => {
+    const { adapter, calls } = createMockPiAdapter(
+      [
+        {
+          provider: "test",
+          id: "reasoning-model",
+          reasoning: true,
+          thinkingLevelMap: { xhigh: "xhigh", max: "max" },
+        },
+      ],
+      {
+        async prompt({ tool }) {
+          await tool.execute("tool-call-1", validReview());
+        },
+      },
+    );
+
+    const output = await adapter.run(
+      input({ reviewer: { id: "pi", sdk: "pi", readonly: true, effort: "max" } }),
+    );
+
+    expect(calls.createAgentSession[0]).toMatchObject({ thinkingLevel: "max" });
+    expect(output.metadata).toMatchObject({
+      requestedEffort: "max",
+      resolvedEffort: "max",
+      supportedEfforts: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+    });
+  });
+
+  it("returns token usage and cost from the Pi session", async () => {
+    const { adapter } = createMockPiAdapter([{ provider: "test", id: "test-model" }], {
+      async prompt({ tool }) {
+        await tool.execute("tool-call-1", validReview());
+      },
+    });
+
+    expect((await adapter.run(input())).usage).toEqual(mockPiSessionStats);
+  });
+
+  it("disposes the model runtime on every path so rotated OAuth tokens are saved", async () => {
+    const reviewer = { id: "pi", sdk: "pi", readonly: true } as const;
+    let saved = false;
+    const succeeding = createMockPiAdapter([{ provider: "test", id: "test-model" }], {
+      async prompt({ tool }) {
+        await tool.execute("tool-call-1", validReview());
+      },
+      async disposeRuntime() {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        saved = true;
+      },
+    });
+    await succeeding.adapter.run(input());
+    expect(saved).toBe(true);
+    await succeeding.adapter.preflight?.({ cwd: "/repo", reviewer, readonly: true, env: {} });
+    await succeeding.adapter.listModels?.({ reviewer, env: {} });
+    expect(succeeding.calls.runtimeDisposed).toBe(3);
+
+    const failing = createMockPiAdapter([{ provider: "test", id: "test-model" }], {
+      async prompt() {
+        throw new Error("provider failed");
+      },
+      async disposeRuntime() {
+        throw new Error("credential write failed");
+      },
+    });
+    await expect(failing.adapter.run(input())).rejects.toThrow("provider failed");
+    await expect(
+      failing.adapter.run(input({ reviewer: { ...reviewer, model: "missing" } })),
+    ).rejects.toMatchObject({ code: "invalid_model" });
+    expect(failing.calls.runtimeDisposed).toBe(2);
+
+    const broken = createMockPiAdapter(() => {
+      throw new Error("catalog failed");
+    });
+    await expect(broken.adapter.run(input())).rejects.toThrow("catalog failed");
+    expect(broken.calls.runtimeDisposed).toBe(1);
+  });
+
+  it("keeps reviewers configured with Pi's old Azure provider name working", async () => {
+    const { adapter, calls } = createMockPiAdapter([{ provider: "azure", id: "gpt-test" }]);
+    const legacy = "azure-openai-responses";
+    const env = { AZURE_KEY: "key", AZURE_URL: "https://azure.test" };
+
+    for (const reviewer of [
+      {
+        provider: legacy,
+        model: "gpt-test",
+        providerOptions: { apiKeyEnv: "AZURE_KEY", baseUrlEnv: "AZURE_URL" },
+        sdkOptions: { providerProfile: legacy },
+      },
+      { model: `${legacy}/gpt-test` },
+    ]) {
+      const preflight = await adapter.preflight?.({
+        cwd: "/repo",
+        reviewer: { id: "pi", sdk: "pi", readonly: true, ...reviewer },
+        readonly: true,
+        env,
+      });
+      expect(preflight?.metadata).toMatchObject({ resolvedModel: "azure/gpt-test" });
+    }
+    expect(calls.registerProvider).toEqual([
+      { providerName: "azure", config: { baseUrl: env.AZURE_URL, apiKey: env.AZURE_KEY } },
+    ]);
+  });
+
+  it("maps max effort to xhigh when the model does not support max", async () => {
     const reasoningModel = {
       provider: "test",
       id: "reasoning-model",
@@ -1308,7 +1413,7 @@ describe("piAdapter listModels", () => {
             provider: "anthropic",
             id: "claude-opus-4-8",
             reasoning: true,
-            thinkingLevelMap: { minimal: null, xhigh: "max" },
+            thinkingLevelMap: { minimal: null, xhigh: "xhigh", max: "max" },
           },
           { provider: "openai", id: "gpt-5.2", reasoning: false },
         ],
@@ -1323,7 +1428,7 @@ describe("piAdapter listModels", () => {
       expect(models).toEqual([
         {
           value: "anthropic/claude-opus-4-8",
-          supportedEffortLevels: ["off", "low", "medium", "high", "xhigh"],
+          supportedEffortLevels: ["off", "low", "medium", "high", "xhigh", "max"],
         },
         // Non-reasoning models narrow to off-only, exactly like the review-path resolution.
         { value: "openai/gpt-5.2", supportedEffortLevels: ["off"] },
@@ -1554,6 +1659,7 @@ describe("piAdapter SDK debug output", () => {
     // Full-artifact fixture: the flag-off run carries no debug traces at all.
     expect(output).toEqual({
       structured: validReview(),
+      usage: mockPiSessionStats,
       metadata: {
         captureMode: "tool-call",
         readonlyCapability: "tool-restricted",
@@ -1673,7 +1779,7 @@ type MockPiModel = {
   id?: unknown;
   reasoning?: unknown;
   thinkingLevelMap?: Partial<
-    Record<"off" | "minimal" | "low" | "medium" | "high" | "xhigh", string | null>
+    Record<"off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max", string | null>
   >;
 };
 
@@ -1684,6 +1790,7 @@ type MockPiModelRegistry = {
   setRuntimeApiKey(provider: string, apiKey: string): Promise<void>;
   getProviderAuthStatus?(provider: string): { source?: string; label?: string };
   registerProvider(providerName: string, config: { baseUrl?: string; apiKey?: string }): void;
+  dispose(): Promise<void>;
 };
 
 type MockPiAuthStorage = {
@@ -1743,11 +1850,17 @@ type MockPiSettingsManager = {
   getHttpIdleTimeoutMs?(): number;
 };
 
+const mockPiSessionStats = {
+  tokens: { input: 100, output: 20, cacheRead: 5, cacheWrite: 1, total: 126 },
+  cost: 0.0125,
+};
+
 function createMockPiAdapter(
   availableModels: MockPiModel[] | ((authStorage: MockPiAuthStorage) => MockPiModel[]),
   options: {
     prompt?: MockPiPromptHandler;
     settings?: MockPiSettings;
+    disposeRuntime?: () => Promise<void>;
     /** Simulate an older Pi SDK whose sessions expose no subscribe method. */
     sessionWithoutSubscribe?: boolean;
     /** Expose sdk.getAgentDir() pointing here (listModels probes it for auth.json). */
@@ -1774,6 +1887,7 @@ function createMockPiAdapter(
     }>;
     aborted: number;
     disposed: number;
+    runtimeDisposed: number;
     subscribes: number;
     unsubscribes: number;
     registerProvider: Array<{
@@ -1791,6 +1905,7 @@ function createMockPiAdapter(
     createAgentSession: [],
     aborted: 0,
     disposed: 0,
+    runtimeDisposed: 0,
     subscribes: 0,
     unsubscribes: 0,
     registerProvider: [],
@@ -1811,6 +1926,10 @@ function createMockPiAdapter(
       },
       registerProvider(providerName, config) {
         calls.registerProvider.push({ providerName, config });
+      },
+      async dispose() {
+        calls.runtimeDisposed += 1;
+        await options.disposeRuntime?.();
       },
     },
   };
@@ -1872,6 +1991,9 @@ function createMockPiAdapter(
               },
               dispose() {
                 calls.disposed += 1;
+              },
+              getSessionStats() {
+                return mockPiSessionStats;
               },
               ...(options.sessionWithoutSubscribe === true
                 ? {}
@@ -1954,6 +2076,7 @@ function createEnvSensitiveMockPiAdapter(options: { prompt?: MockPiPromptHandler
                 authStorage.setRuntimeApiKey(provider, key);
               },
               registerProvider() {},
+              async dispose() {},
             };
           },
         },
@@ -1988,6 +2111,9 @@ function createEnvSensitiveMockPiAdapter(options: { prompt?: MockPiPromptHandler
               },
               async abort() {},
               dispose() {},
+              getSessionStats() {
+                return mockPiSessionStats;
+              },
             },
           };
         },
