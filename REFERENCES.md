@@ -14,7 +14,7 @@ Current reviewer SDK versions and migration notes are in [adapters.md](docs/adap
 - NPM package: https://www.npmjs.com/package/@cursor/sdk
 - Local package inspection on 2026-05-14: `@cursor/sdk@1.0.13`.
 - Updated package inspection on 2026-06-06: `@cursor/sdk@1.0.18` exposes local `mode`, `autoReview`, `sandboxOptions`, `settingSources`, `store`, `customTools`, MCP config, and stream tool-call types, but not native JSON-schema output.
-- Implemented adapter dependency on 2026-06-06: `@cursor/sdk@1.0.18`; local live tests require pnpm to build the SDK's `sqlite3` dependency.
+- Implemented adapter dependency on 2026-12-24: `@cursor/sdk@1.7.0`, which no longer depends on `sqlite3`.
 - Cursor SDK June 2026 update: https://cursor.com/changelog/sdk-updates-jun-2026
 - Cursor model docs: https://docs.cursor.com/models
 - Cursor model-list API docs: https://docs.cursor.com/en/background-agent/api/list-models

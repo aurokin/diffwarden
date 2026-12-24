@@ -18,7 +18,7 @@ These are repository SDK versions, independent of installed CLIs and review-prom
 | Reviewer | Previous SDK | Updated SDK |
 | --- | --- | --- |
 | Claude | 0.3.167 | 0.3.261 |
-| Cursor | 1.0.18 | 1.0.31 |
+| Cursor | 1.0.18 | 1.0.31 (1.7.0 since Diffwarden 0.6.1) |
 | Pi | 0.75.3 | 0.84.4, exact pin |
 | Droid | 0.3.0 | 0.9.1 |
 | Copilot | 1.0.0 | 1.0.13 |

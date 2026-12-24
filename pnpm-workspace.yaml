@@ -7,7 +7,6 @@ allowBuilds:
   esbuild: true
   koffi: true
   protobufjs: true
-  sqlite3: true
 
 minimumReleaseAgeExclude:
   - '@factory/droid-sdk@0.9.1'
@@ -27,4 +26,3 @@ onlyBuiltDependencies:
   - esbuild
   - koffi
   - protobufjs
-  - sqlite3
