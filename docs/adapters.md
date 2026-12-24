@@ -264,7 +264,7 @@ that has no trust entries. The repository's `AGENTS.md` still reaches the review
 `.codex` config, MCP servers, hooks, and rules do not.
 
 The temporary home links `auth.json` and `.env` from your Codex home, so refreshed tokens are
-saved to your real login, and carries over only these `config.toml` settings:
+saved to your real login (under its own `auth.lock`), and carries over only these `config.toml` settings:
 
 - Model selection: `model`, `review_model`, `model_provider`, `model_reasoning_effort`,
   `model_catalog_json`, and `service_tier`.

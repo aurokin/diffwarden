@@ -179,6 +179,19 @@ describe("prepareCodexCliHome", () => {
     });
   };
 
+  it("shares the login lock whenever it shares the login", async () => {
+    writeFileSync(path.join(sourceHome, "auth.json"), "{}");
+    const options = { sourceHome, prefix: path.join(root, "home-"), inheritWebSearch: false };
+    const home = await createIsolatedCodexHome(options);
+    // Codex creates the lock on demand, so the first link dangles until something opens it.
+    writeFileSync(path.join(home, "auth.lock"), "");
+    expect(existsSync(path.join(sourceHome, "auth.lock"))).toBe(true);
+
+    rmSync(path.join(sourceHome, "auth.json"));
+    const withoutLogin = await createIsolatedCodexHome(options);
+    expect(() => lstatSync(path.join(withoutLogin, "auth.lock"))).toThrow();
+  });
+
   it("isolates without requiring auth.json", async () => {
     const home = await prepare('[projects."/repo"]\ntrust_level = "trusted"\n');
 

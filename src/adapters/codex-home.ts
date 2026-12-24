@@ -2,6 +2,7 @@ import { constants } from "node:fs";
 import {
   access,
   copyFile,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
@@ -59,6 +60,8 @@ const carriedTables = new Set([
 ]);
 
 const authFile = "auth.json";
+/** Codex locks this file while it saves refreshed tokens. */
+const authLockFile = "auth.lock";
 /** Codex loads provider API keys for `env_key` from this file. */
 const envFile = ".env";
 const globalInstructionFiles = ["AGENTS.md", "AGENTS.override.md"];
@@ -85,6 +88,7 @@ export async function createIsolatedCodexHome(options: IsolatedCodexHomeOptions)
     ]) {
       await linkIfReadable(path.join(options.sourceHome, file), path.join(codexHome, file));
     }
+    await linkAuthLock(options.sourceHome, codexHome);
     // Provider tables may hold inline credentials.
     await writeFile(path.join(codexHome, "config.toml"), isolatedCodexConfig(statements, options), {
       encoding: "utf8",
@@ -322,6 +326,20 @@ async function readSourceConfig(sourceHome: string): Promise<string | undefined>
       return undefined;
     }
     throw error;
+  }
+}
+
+/**
+ * Share the source home's lock, so a review and the user's own Codex never save refreshed
+ * tokens to the same auth.json at once. The link may dangle; Codex creates the file through it.
+ */
+async function linkAuthLock(sourceHome: string, codexHome: string): Promise<void> {
+  try {
+    if ((await lstat(path.join(codexHome, authFile))).isSymbolicLink()) {
+      await symlink(path.resolve(sourceHome, authLockFile), path.join(codexHome, authLockFile));
+    }
+  } catch {
+    // No auth.json, or it was copied on a platform without symlinks: nothing is shared.
   }
 }
 
