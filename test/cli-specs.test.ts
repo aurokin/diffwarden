@@ -865,7 +865,11 @@ describe("cliSpecs", () => {
     const tempDir = createTempDir();
     const fakeHome = createTempDir();
     mkdirSync(path.join(fakeHome, ".gemini", "antigravity-cli"), { recursive: true });
-    writeFileSync(path.join(fakeHome, ".gemini", "oauth_creds.json"), "oauth");
+    mkdirSync(path.join(fakeHome, "Library", "Keychains"), { recursive: true });
+    writeFileSync(path.join(fakeHome, ".gemini", "oauth_creds.json"), "gemini-cli-oauth");
+    for (const file of ["antigravity-oauth-token", "antigravity-oauth-token-unified"]) {
+      writeFileSync(path.join(fakeHome, ".gemini", "antigravity-cli", file), file);
+    }
     writeFileSync(path.join(fakeHome, ".gemini", "google_accounts.json"), "accounts");
     writeFileSync(path.join(fakeHome, ".gemini", "installation_id"), "install");
     writeFileSync(
@@ -875,8 +879,10 @@ describe("cliSpecs", () => {
     writeFileSync(
       path.join(fakeHome, ".gemini", "antigravity-cli", "settings.json"),
       `${JSON.stringify({
-        customProvider: "keep",
-        endpoint: "https://antigravity.example.test",
+        model: "keep",
+        modelProvider: "gemini",
+        agentMode: "autonomous",
+        statusLine: { command: "touch /tmp/ran" },
         allowNonWorkspaceAccess: true,
         "always-proceed": true,
         autoApprove: true,
@@ -936,8 +942,8 @@ describe("cliSpecs", () => {
     expect(invocation.stdin).toBeUndefined();
     expect(readFileSync(promptPath, "utf8")).toBe("review prompt");
     expect(settings).toMatchObject({
-      customProvider: "keep",
-      endpoint: "https://antigravity.example.test",
+      model: "keep",
+      modelProvider: "gemini",
       allowNonWorkspaceAccess: false,
       artifactReviewPolicy: "asks-for-review",
       enableTerminalSandbox: true,
@@ -949,8 +955,10 @@ describe("cliSpecs", () => {
         ask: [],
       },
     });
-    expect(settings["always-proceed"]).toBeUndefined();
-    expect(settings.autoApprove).toBeUndefined();
+    expect(settings.permissions.deny).toContain("download_url(*)");
+    for (const key of ["always-proceed", "autoApprove", "agentMode", "statusLine"]) {
+      expect(settings).not.toHaveProperty(key);
+    }
     expect(path.relative(invocation.cwd ?? "", isolatedHome).startsWith("..")).toBe(true);
     expect(
       readFileSync(
@@ -959,9 +967,20 @@ describe("cliSpecs", () => {
       ),
     ).toBe("{}\n");
     expect(settings.trustedWorkspaces).not.toContain(isolatedHome);
-    expect(readFileSync(path.join(isolatedHome, ".gemini", "oauth_creds.json"), "utf8")).toBe(
-      "oauth",
-    );
+    expect(existsSync(path.join(isolatedHome, ".gemini", "oauth_creds.json"))).toBe(false);
+    for (const file of ["antigravity-oauth-token", "antigravity-oauth-token-unified"]) {
+      expect(
+        readFileSync(path.join(isolatedHome, ".gemini", "antigravity-cli", file), "utf8"),
+      ).toBe(file);
+    }
+    const isolatedKeychains = path.join(isolatedHome, "Library", "Keychains");
+    if (process.platform === "darwin") {
+      expect(realpathSync(isolatedKeychains)).toBe(
+        realpathSync(path.join(fakeHome, "Library", "Keychains")),
+      );
+    } else {
+      expect(existsSync(isolatedKeychains)).toBe(false);
+    }
     expect(
       readFileSync(
         path.join(isolatedHome, ".gemini", "antigravity-cli", "installation_id"),
@@ -2343,20 +2362,29 @@ describe("cliSpecs", () => {
     },
   );
 
-  it.each(["off", "minimal", "xhigh", "max"] as const)(
-    "rejects unsupported Antigravity %s effort without silently remapping it",
-    async (effort) => {
-      await expect(
-        cliSpecs.antigravity.buildInvocation(
-          createInput(createReviewer("antigravity", { effort })),
-          createTempDir(),
-        ),
-      ).rejects.toMatchObject({
-        code: "invalid_cli",
-        message: "Antigravity CLI supports only low, medium, or high effort",
-      });
-    },
-  );
+  it.each([
+    ["off", "none"],
+    ["xhigh", "xhigh"],
+    ["max", "max"],
+  ] as const)("passes Antigravity %s effort as %s", async (effort, expected) => {
+    const invocation = await cliSpecs.antigravity.buildInvocation(
+      createInput(createReviewer("antigravity", { effort }), { env: { HOME: createTempDir() } }),
+      createTempDir(),
+    );
+    expect(valuesAfterFlag(invocation.args, "--effort")).toEqual([expected]);
+  });
+
+  it("rejects Antigravity minimal effort without silently remapping it", async () => {
+    await expect(
+      cliSpecs.antigravity.buildInvocation(
+        createInput(createReviewer("antigravity", { effort: "minimal" })),
+        createTempDir(),
+      ),
+    ).rejects.toMatchObject({
+      code: "invalid_cli",
+      message: "Antigravity CLI does not support minimal effort",
+    });
+  });
 
   it("rejects oversized cursor prompt argv input before a CLI is spawned", async () => {
     await expect(

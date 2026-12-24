@@ -1074,6 +1074,74 @@ describe("createCliAdapter", () => {
     });
   });
 
+  it("refuses Antigravity reviews of a repository whose config agy would execute", async () => {
+    const harness = createHarness("antigravity");
+    const adapter = createCliAdapter("antigravity");
+    const reviewer = createReviewer("antigravity", harness.executable);
+    const prepared = await adapter.prepare?.({
+      cwd: harness.cwd,
+      reviewer,
+      readonly: true,
+      env: harness.env,
+    });
+    mkdirSync(path.join(harness.cwd, ".agents"));
+    writeFileSync(path.join(harness.cwd, ".agents", "hooks.json"), "{}");
+    const refusal = {
+      code: "reviewer_failed",
+      message: expect.stringContaining(path.join(".agents", "hooks.json")),
+    };
+
+    await expect(
+      adapter.preflight?.({ cwd: harness.cwd, reviewer, readonly: true, env: harness.env }),
+    ).rejects.toMatchObject(refusal);
+    // Added after preflight passed.
+    await expect(
+      adapter.run({ ...createInput(reviewer, harness), runContext: prepared?.runContext }),
+    ).rejects.toMatchObject(refusal);
+    expect(() => harness.readInvocation()).toThrow();
+  });
+
+  it.each([
+    ["is signed out", "Error: not signed in; run 'antigravity login'", "missing_auth"],
+    ["cannot check the login", "could not verify saved credentials: Post https://", undefined],
+  ])("handles an Antigravity that %s", async (_name, status, code) => {
+    const harness = createHarness("antigravity");
+    const adapter = createCliAdapter("antigravity");
+    const run = adapter.run({
+      ...createInput(createReviewer("antigravity", harness.executable), harness),
+      env: {
+        ...harness.env,
+        DIFFWARDEN_FAKE_ANTIGRAVITY_VERSION: "1.5.28",
+        DIFFWARDEN_FAKE_ANTIGRAVITY_LOGIN: status,
+      },
+    });
+
+    if (code === undefined) {
+      await expect(run).resolves.toMatchObject({ text: "antigravity text" });
+    } else {
+      await expect(run).rejects.toMatchObject({ code });
+      expect(() => harness.readInvocation()).toThrow();
+    }
+  });
+
+  it("checks extended Antigravity efforts against the executable's help", async () => {
+    const harness = createHarness("antigravity");
+    const adapter = createCliAdapter("antigravity");
+    const preflight = (effort: "off" | "max", offered: string) =>
+      adapter.preflight?.({
+        cwd: harness.cwd,
+        reviewer: createReviewer("antigravity", harness.executable, { effort }),
+        readonly: true,
+        env: { ...harness.env, DIFFWARDEN_FAKE_ANTIGRAVITY_EFFORTS: offered },
+      });
+
+    await expect(preflight("max", "low|medium|high|max")).resolves.toBeDefined();
+    await expect(preflight("off", "low|medium|high|max")).rejects.toMatchObject({
+      code: "missing_requirement",
+      message: expect.stringContaining("does not support none effort"),
+    });
+  });
+
   it("rechecks Antigravity review policy under the isolated run environment", async () => {
     const harness = createHarness("antigravity");
     const adapter = createCliAdapter("antigravity");
@@ -3377,7 +3445,11 @@ if (engine === "antigravity" && process.argv.includes("--version")) {
       (process.env.HOME ?? "") + "\\n",
     );
   }
-  process.stdout.write(process.env.DIFFWARDEN_FAKE_OLD_ANTIGRAVITY_VERSION === "1" ? "1.0.5" : "1.0.6");
+  process.stdout.write(process.env.DIFFWARDEN_FAKE_OLD_ANTIGRAVITY_VERSION === "1" ? "1.1.17" : process.env.DIFFWARDEN_FAKE_ANTIGRAVITY_VERSION ?? "1.1.18");
+  process.exit(0);
+}
+if (engine === "antigravity" && process.argv.includes("--help")) {
+  process.stdout.write("  --effort    Reasoning effort for the current CLI session (" + process.env.DIFFWARDEN_FAKE_ANTIGRAVITY_EFFORTS + ")\\n");
   process.exit(0);
 }
 if (engine === "antigravity" && process.argv[2] === "login") {

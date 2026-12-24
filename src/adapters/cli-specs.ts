@@ -25,6 +25,7 @@ import {
   antigravityCliReviewSettings,
   antigravityCliReviewSettingsFileName,
 } from "./antigravity-tool-policy.js";
+import { antigravityCliEffort } from "./antigravity.js";
 import { claudeCliStdin, claudeCliStdoutInspector, parseClaudeCliOutput } from "./claude-cli.js";
 import {
   claudeAdditionalDirectories,
@@ -131,22 +132,20 @@ import { piCliErrorMessage } from "./pi-cli-policy.js";
 import { piCliReviewSurfaceArgs } from "./pi-tool-policy.js";
 import type { ReviewAdapterInput } from "./types.js";
 
-const antigravityUserSettingsPolicyKeys = new Set([
-  "allowNonWorkspaceAccess",
-  "always-proceed",
-  "alwaysProceed",
-  "always_proceed",
-  "approvalMode",
-  "artifactReviewPolicy",
-  "autoApprove",
-  "dangerouslySkipPermissions",
-  "enableTerminalSandbox",
-  "permissions",
-  "sandbox",
-  "skipPermissions",
-  "toolPermission",
-  "trustedWorkspaces",
-]);
+/**
+ * User settings a review needs to reach the same model and account. Everything else stays behind:
+ * settings such as agentMode and the status line command widen access or run programs, and new
+ * ones keep appearing.
+ */
+const antigravityCopiedUserSettings = [
+  "model",
+  "modelProvider",
+  "customModelsConfig",
+  "customModels",
+  "gcp",
+  "orchestrator",
+  "useG1Credits",
+];
 
 type OpencodePermission = Record<string, "allow" | "deny" | Record<string, "allow" | "deny">>;
 
@@ -1616,8 +1615,8 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
   antigravity: {
     async buildInvocation(input, tempDir) {
       const effort = input.reviewer.effort;
-      if (effort !== undefined && effort !== "low" && effort !== "medium" && effort !== "high") {
-        throw invalidCli("Antigravity CLI supports only low, medium, or high effort");
+      if (effort === "minimal") {
+        throw invalidCli("Antigravity CLI does not support minimal effort");
       }
       // agy has no prompt-file flag; a 2026-05-31 live probe confirmed
       // print mode can read this file.
@@ -1642,7 +1641,7 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
       args.push("--disable-slash-commands");
       pushModel(args, input.reviewer);
       if (effort !== undefined) {
-        args.push("--effort", effort);
+        args.push("--effort", antigravityCliEffort(effort));
       }
       const printTimeoutSeconds = numberCliOption(input.reviewer, "printTimeoutSeconds");
       if (printTimeoutSeconds !== undefined) {
@@ -1739,6 +1738,9 @@ async function stageAntigravityReviewHome(input: {
   );
   await writeFile(path.join(configDir, antigravityCliReviewMcpConfigFileName), "{}\n", "utf8");
   await copyAntigravityAuthFiles(geminiDir, cliDir, sourceGeminiDir);
+  if (sourceGeminiDir !== undefined) {
+    await linkAntigravityKeychains(isolatedHome, path.dirname(sourceGeminiDir));
+  }
   return isolatedHome;
 }
 
@@ -1750,10 +1752,14 @@ async function copyAntigravityAuthFiles(
   if (sourceGeminiDir === undefined) {
     return;
   }
-  await copyIfPresent(
-    path.join(sourceGeminiDir, "oauth_creds.json"),
-    path.join(geminiDir, "oauth_creds.json"),
-  );
+  // agy keeps its login here where there is no system keychain. Gemini CLI's oauth_creds.json
+  // is not an agy credential.
+  for (const file of ["antigravity-oauth-token", "antigravity-oauth-token-unified"]) {
+    await copyIfPresent(
+      path.join(sourceGeminiDir, "antigravity-cli", file),
+      path.join(cliDir, file),
+    );
+  }
   await copyIfPresent(
     path.join(sourceGeminiDir, "google_accounts.json"),
     path.join(geminiDir, "google_accounts.json"),
@@ -1768,7 +1774,25 @@ async function copyAntigravityAuthFiles(
   );
 }
 
-async function readAntigravityBaseSettings(
+/**
+ * macOS finds the login keychain, where agy keeps its token, through HOME. Without this link the
+ * isolated home hides it and agy reports that it is not signed in.
+ */
+async function linkAntigravityKeychains(isolatedHome: string, sourceHome: string): Promise<void> {
+  if (process.platform !== "darwin") {
+    return;
+  }
+  const keychains = path.join(sourceHome, "Library", "Keychains");
+  try {
+    await access(keychains);
+  } catch {
+    return;
+  }
+  await mkdir(path.join(isolatedHome, "Library"), { recursive: true });
+  await symlink(keychains, path.join(isolatedHome, "Library", "Keychains"));
+}
+
+export async function readAntigravityBaseSettings(
   sourceGeminiDir: string | undefined,
 ): Promise<Record<string, unknown>> {
   if (sourceGeminiDir === undefined) {
@@ -1796,13 +1820,9 @@ async function readAntigravityBaseSettings(
 }
 
 function antigravityNonPolicySettings(settings: Record<string, unknown>): Record<string, unknown> {
-  const filtered: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(settings)) {
-    if (!antigravityUserSettingsPolicyKeys.has(key)) {
-      filtered[key] = value;
-    }
-  }
-  return filtered;
+  return Object.fromEntries(
+    Object.entries(settings).filter(([key]) => antigravityCopiedUserSettings.includes(key)),
+  );
 }
 
 export function antigravitySourceGeminiDir(

@@ -528,9 +528,9 @@ export function validateReviewerCapabilityOverrides(
   if (
     reviewer.sdk === "antigravity" &&
     reviewer.effort !== undefined &&
-    !["low", "medium", "high"].includes(reviewer.effort)
+    reviewer.effort === "minimal"
   ) {
-    throw invalidCli("Antigravity CLI effort must be low, medium, or high");
+    throw invalidCli("Antigravity CLI does not support minimal effort");
   }
 
   return reviewer;

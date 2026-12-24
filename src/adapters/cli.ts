@@ -4,7 +4,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { invalidCli, missingRequirement, reviewerFailed } from "../core/errors.js";
 import { antigravityTranscriptDebugCapture } from "./antigravity-transcript.js";
-import { assertAntigravityExecutableSupportsReviewPolicy } from "./antigravity.js";
+import { assertNoAntigravityWorkspaceConfig } from "./antigravity-workspace.js";
+import {
+  antigravityCliEffort,
+  antigravityUsesLogin,
+  assertAntigravityExecutableSupportsEffort,
+  assertAntigravityExecutableSupportsReviewPolicy,
+  assertAntigravitySignedIn,
+} from "./antigravity.js";
 import { unsupportedCliEffortMessage } from "./capabilities.js";
 import { claudeCliStdin } from "./claude-cli.js";
 import { claudeCliReviewPolicyCliFlags, claudeReviewEnv } from "./claude-tool-policy.js";
@@ -24,7 +31,12 @@ import {
   providerQualifiedModel,
 } from "./cli-helpers.js";
 import { resolveExecutable, runCli, trimForMetadata } from "./cli-process.js";
-import { cliSpecs, opencodeReadableRoots } from "./cli-specs.js";
+import {
+  antigravitySourceGeminiDir,
+  cliSpecs,
+  opencodeReadableRoots,
+  readAntigravityBaseSettings,
+} from "./cli-specs.js";
 import { createCliStreamChunkParser } from "./cli-stream.js";
 import type { CliEngine, CliInvocation, CliRunResult } from "./cli-types.js";
 import { applyCodexExecFlags, codexExecFlagSupport } from "./codex-exec-flags.js";
@@ -264,17 +276,7 @@ export function createCliAdapter(
           await prepareOpencodeCliInvocation(invocation, input);
         }
         if (engine === "antigravity") {
-          const preparedPolicyCheck = await hasPreparedPolicyCheck(
-            engine,
-            preparedRunContext,
-            invocation,
-            input,
-          );
-          await prepareAntigravityCliInvocation(
-            invocation,
-            input,
-            preparedPolicyCheck !== undefined,
-          );
+          await prepareAntigravityCliInvocation(invocation, input);
         }
         // Stream-mode runs parse raw JSONL chunks into compact summaries for
         // the debug callback; the flush drains any trailing partial line even
@@ -470,7 +472,13 @@ async function prepareCliAdapter(
   }
   if (engine === "antigravity") {
     const policyEnv = input.env ?? process.env;
+    await assertNoAntigravityWorkspaceConfig([input.repoRoot ?? input.cwd]);
     await assertAntigravityExecutableSupportsReviewPolicy(resolvedExecutable, policyEnv);
+    await assertAntigravityExecutableSupportsEffort(
+      resolvedExecutable,
+      policyEnv,
+      input.reviewer.effort,
+    );
     policyCheckEnvFingerprint = cliPolicyEnvFingerprint(policyEnv);
     verifiedPolicyChecks.push(engine);
     policyChecks.push({
@@ -1376,15 +1384,28 @@ async function prepareOpencodeCliInvocation(
 async function prepareAntigravityCliInvocation(
   invocation: CliInvocation,
   input: ReviewAdapterInput,
-  policyAlreadyChecked = false,
 ): Promise<void> {
   const env = cliInvocationEnv(invocation, input);
   invocation.resolvedExecutable =
     invocation.resolvedExecutable ?? (await resolveExecutable(invocation.executable, env));
-  if (policyAlreadyChecked) {
-    return;
-  }
-  await assertAntigravityExecutableSupportsReviewPolicy(invocation.resolvedExecutable, env);
+  const version = await assertAntigravityExecutableSupportsReviewPolicy(
+    invocation.resolvedExecutable,
+    env,
+  );
+  await assertAntigravityExecutableSupportsEffort(
+    invocation.resolvedExecutable,
+    env,
+    input.reviewer.effort,
+  );
+  const cwd = invocation.cwd ?? input.cwd;
+  const settings = await readAntigravityBaseSettings(antigravitySourceGeminiDir(input.env));
+  await assertAntigravitySignedIn(invocation.resolvedExecutable, version, {
+    env,
+    cwd,
+    usesLogin: antigravityUsesLogin(settings, env),
+  });
+  // Last, so that as little time as possible passes between this check and agy's own scan.
+  await assertNoAntigravityWorkspaceConfig([input.target.repo_root, cwd]);
 }
 
 async function assertCopilotCliExecutableOutsideWorkspace(
@@ -1568,6 +1589,9 @@ function cliResolvedEffort(engine: CliEngine, effort: string, model?: string): s
   }
   if (engine === "grok") {
     return grokCliEffort(effort);
+  }
+  if (engine === "antigravity") {
+    return antigravityCliEffort(effort);
   }
   return effort;
 }

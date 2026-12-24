@@ -487,9 +487,9 @@ describe("resolveReviewerConfig", () => {
     expect(() =>
       resolveReviewerConfig({
         spec: "antigravity",
-        effort: "xhigh",
+        effort: "minimal",
       }),
-    ).toThrow("Antigravity CLI effort must be low, medium, or high");
+    ).toThrow("Antigravity CLI does not support minimal effort");
 
     expect(() =>
       resolveReviewerConfigs({

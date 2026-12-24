@@ -197,7 +197,11 @@ for arg in "$@"; do
     exit 0
   fi
   if [ "$executable" = "agy" ] && [ "$arg" = "--version" ]; then
-    printf '%s' '1.0.6'
+    printf '%s' '1.1.18'
+    exit 0
+  fi
+  if [ "$executable" = "opencode" ] && [ "$arg" = "--version" ]; then
+    printf '%s' '1.19.6'
     exit 0
   fi
   if [ "$arg" != "--help" ]; then
