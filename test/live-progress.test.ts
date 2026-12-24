@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { createLiveReviewProgress } from "../src/core/live-progress.js";
 import type {
+  ReviewerError,
   ReviewReviewerArtifact,
   ReviewTargetResolved,
-  ReviewerError,
 } from "../src/core/schema.js";
 import { asciiGlyphs } from "../src/core/terminal-caps.js";
 

@@ -4,14 +4,19 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readFileSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import {
+  copilotCliRemoteOptOutArg,
+  copilotModelCatalogEntries,
+  createCopilotAdapter,
+} from "../src/adapters/copilot.js";
 import {
   copilotReviewAvailableTools,
   copilotReviewExcludedTools,
@@ -20,19 +25,14 @@ import {
   copilotSdkReviewAvailableTools,
   createCopilotSdkPermissionHandler,
 } from "../src/adapters/copilot-tool-policy.js";
-import {
-  copilotCliRemoteOptOutArg,
-  copilotModelCatalogEntries,
-  createCopilotAdapter,
-} from "../src/adapters/copilot.js";
 import type { ReviewAdapterInput, ReviewReviewerConfig } from "../src/adapters/types.js";
 import { isIntegrationDisabled } from "./integration.js";
 import {
-  type LiveFixture,
   createLiveAdapterInput,
   createLiveFixture,
   expectFixtureReadOnly,
   expectLiveAdapterOutput,
+  type LiveFixture,
 } from "./live/helpers.js";
 
 describe("createCopilotAdapter", () => {

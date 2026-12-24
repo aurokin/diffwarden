@@ -3,18 +3,18 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  claudeDisallowedTools,
-  claudeMinimumVersion,
-  claudeReviewTools,
-  claudeSdkReviewPolicyCliFlags,
-} from "../src/adapters/claude-tool-policy.js";
-import {
   claudeAdapter,
   claudeDefaultFallbackModel,
   claudeModelFamily,
   createClaudeAdapter,
   resolveClaudeRuntime,
 } from "../src/adapters/claude.js";
+import {
+  claudeDisallowedTools,
+  claudeMinimumVersion,
+  claudeReviewTools,
+  claudeSdkReviewPolicyCliFlags,
+} from "../src/adapters/claude-tool-policy.js";
 import type { ReviewAdapterInput } from "../src/adapters/types.js";
 import { isIntegrationDisabled } from "./integration.js";
 import {
@@ -1999,15 +1999,6 @@ function createMockClaudeRuntimeAdapter(
   });
 
   return { adapter, calls };
-}
-
-function validReviewText(): string {
-  return JSON.stringify({
-    findings: [],
-    overall_correctness: "patch is correct",
-    overall_explanation: "No findings.",
-    overall_confidence_score: 0.91,
-  });
 }
 
 function validReview() {

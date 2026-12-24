@@ -1,10 +1,10 @@
 import { examplePath } from "./prompt.js";
 import {
+  createFallbackReviewResult,
   type ParseMode,
   type ReviewArtifactResult,
   type ReviewResult,
   type ReviewValidation,
-  createFallbackReviewResult,
   reviewResultSchema,
 } from "./schema.js";
 

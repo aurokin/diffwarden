@@ -9,7 +9,7 @@ import type {
   ReviewTargetResolved,
 } from "./schema.js";
 import { asciiGlyphs, unicodeGlyphs, visibleLength, wrapText } from "./terminal-caps.js";
-import { type VerificationCounts, countVerdicts } from "./verify.js";
+import { countVerdicts, type VerificationCounts } from "./verify.js";
 
 export type HumanReviewRenderOptions = {
   color?: boolean;

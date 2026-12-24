@@ -1,14 +1,5 @@
 import { constants } from "node:fs";
-import {
-  access,
-  copyFile,
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { access, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
@@ -1540,9 +1531,7 @@ async function waitForCopilotIdle(
   }
 }
 
-function copilotSessionResultHasAssistantMessage(result: {
-  content: string | undefined;
-}): boolean {
+function copilotSessionResultHasAssistantMessage(result: { content: string | undefined }): boolean {
   return result.content !== undefined;
 }
 

@@ -1,7 +1,10 @@
 import { realpath } from "node:fs/promises";
 import path from "node:path";
-import type { PermissionRequest, PermissionRequestResult } from "@github/copilot-sdk";
-import type { PermissionHandler } from "@github/copilot-sdk";
+import type {
+  PermissionHandler,
+  PermissionRequest,
+  PermissionRequestResult,
+} from "@github/copilot-sdk";
 
 // Verified with session.tools.getCurrentMetadata on SDK runtime 1.0.83 and with CLI 1.0.79 and
 // 1.0.129: content search is named `rg` for GPT models and `grep` for every other model. A

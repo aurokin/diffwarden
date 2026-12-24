@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { getReviewerCapability, reviewerSdkValues } from "../src/adapters/capabilities.js";
 import {
-  type DiscoveryProbes,
-  type ReviewerDiscoveryCandidate,
   classifyPresentCandidate,
+  type DiscoveryProbes,
   discoverReviewers,
+  type ReviewerDiscoveryCandidate,
   renderReviewerDiscoveryText,
 } from "../src/core/discovery.js";
 import type { ReviewerPreflightReport } from "../src/core/runner.js";

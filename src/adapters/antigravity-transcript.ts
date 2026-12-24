@@ -28,7 +28,7 @@
 import { open, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import type { CliInvocation } from "./cli-types.js";
-import { type ReviewerActivitySink, activitySinkFromDebugOutput } from "./reviewer-activity.js";
+import { activitySinkFromDebugOutput, type ReviewerActivitySink } from "./reviewer-activity.js";
 import type { ReviewAdapterInput } from "./types.js";
 
 const defaultPollIntervalMs = 300;

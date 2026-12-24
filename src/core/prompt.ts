@@ -34,7 +34,7 @@ export function buildReviewPrompt(
 
   return [
     reviewRubric({ diffBacked: true }),
-    ...diffEngagementPieces(target, diff, options),
+    ...diffEngagementPieces(target, options),
     reviewResultInstructions(),
     ...patchPieces(diff),
   ].join("\n\n");
@@ -54,7 +54,7 @@ export function buildReviewPromptParts(
     reviewResultInstructions(),
   ].join("\n\n");
   const user = diffBacked
-    ? [...diffEngagementPieces(target, diff, options), ...patchPieces(diff)].join("\n\n")
+    ? [...diffEngagementPieces(target, options), ...patchPieces(diff)].join("\n\n")
     : customEngagementPieces(target).join("\n\n");
 
   return { system, user };
@@ -62,7 +62,6 @@ export function buildReviewPromptParts(
 
 function diffEngagementPieces(
   target: ReviewTargetResolved,
-  diff: string,
   options: ReviewPromptOptions,
 ): string[] {
   return [

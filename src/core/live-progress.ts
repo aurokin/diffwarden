@@ -245,7 +245,7 @@ export function createLiveReviewProgress(options: LiveProgressOptions): LiveRevi
         break;
       }
       case "reviewer_result": {
-        const { verdict, detail } = reviewerOutcome(event.artifact, glyphs);
+        const { verdict, detail } = reviewerOutcome(event.artifact);
         commitReviewerRow(rowKey(event.lane_id, event.reviewer_id), verdict, detail);
         break;
       }
@@ -367,10 +367,10 @@ export function createLiveReviewProgress(options: LiveProgressOptions): LiveRevi
   };
 }
 
-function reviewerOutcome(
-  artifact: ReviewReviewerArtifact,
-  glyphs: Glyphs,
-): { verdict: "correct" | "flagged" | "uncertain"; detail: string[] } {
+function reviewerOutcome(artifact: ReviewReviewerArtifact): {
+  verdict: "correct" | "flagged" | "uncertain";
+  detail: string[];
+} {
   const findings = artifact.result?.findings.length ?? 0;
   const correctness = artifact.result?.overall_correctness;
   const verdict =

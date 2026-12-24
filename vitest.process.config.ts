@@ -9,7 +9,6 @@ export default defineConfig({
       "test/codex-app-server-adapter.test.ts",
     ],
     fileParallelism: false,
-    minWorkers: 1,
     maxWorkers: 1,
     testTimeout: 30_000,
     globals: true,

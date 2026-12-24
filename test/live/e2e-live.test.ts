@@ -4,10 +4,10 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { enabledIntegrationItems, isIntegrationDisabled } from "../integration.js";
 import {
-  type LiveFixture,
   createLiveFixture,
   expectFixtureReadOnly,
   expectLiveArtifact,
+  type LiveFixture,
   runBuiltDiffwarden,
 } from "./helpers.js";
 

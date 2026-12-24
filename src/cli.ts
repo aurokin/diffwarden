@@ -4,35 +4,35 @@ import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Command } from "commander";
 import {
-  type ReviewerSdk,
   defaultReviewerModel,
   defaultReviewerTransport,
   getTransportCapability,
   isReviewerSdk,
+  type ReviewerSdk,
   validateReviewerCapabilityOverrides,
 } from "./adapters/capabilities.js";
 import {
-  type DiffwardenConfig,
-  type EditReviewerPatch,
-  type LayeredUserConfigView,
-  type LoadedDiffwardenConfig,
-  type PublicReviewerEntry,
-  type RemoveReviewerFromUserConfigResult,
-  addReviewerToSetInUserConfig,
-  addReviewerToUserConfig,
   addReviewersToLocalConfig,
   addReviewersToUserConfig,
+  addReviewerToSetInUserConfig,
+  addReviewerToUserConfig,
   createDiscoveredUserConfig,
+  type DiffwardenConfig,
   diffwardenConfigSchema,
+  type EditReviewerPatch,
   editReviewerInLocalConfig,
   editReviewerInUserConfig,
   findProjectConfigPath,
   initDiffwardenConfig,
+  type LayeredUserConfigView,
+  type LoadedDiffwardenConfig,
   listUserConfigReviewerSets,
   listUserConfigReviewers,
   loadDiffwardenConfig,
   loadLayeredUserConfigView,
   loadUserConfigReviewerEntries,
+  type PublicReviewerEntry,
+  type RemoveReviewerFromUserConfigResult,
   removeReviewerFromLocalConfig,
   removeReviewerFromSetInUserConfig,
   removeReviewerFromUserConfig,
@@ -44,10 +44,10 @@ import {
   validateConfigLayers,
 } from "./core/config.js";
 import {
+  discoverReviewers,
   type ReviewerCandidateRecommendation,
   type ReviewerDeepPreflightTarget,
   type ReviewerDiscoveryCandidate,
-  discoverReviewers,
   recommendReviewerEntry,
   renderReviewerDiscoveryText,
 } from "./core/discovery.js";
@@ -56,7 +56,7 @@ import {
   resolveReviewEnvOptionsWithSettings,
   resolveReviewerSelectionWithEnv,
 } from "./core/env.js";
-import { DiffwardenError, invalidCli, invalidConfig, reviewerFailed } from "./core/errors.js";
+import { invalidCli, invalidConfig, reviewerFailed } from "./core/errors.js";
 import { hasFindingAtOrAbovePriority, parseFindingFailureThreshold } from "./core/finding-gate.js";
 import { resolveGitTarget } from "./core/git.js";
 import {
@@ -72,15 +72,15 @@ import { createLiveReviewProgress } from "./core/live-progress.js";
 import { type MacosDoctorReport, runMacosDoctor } from "./core/macos.js";
 import { renderJson } from "./core/render.js";
 import {
-  type ReviewReportOutputFormat,
   assertReportDirStaysInRepo,
+  type ReviewReportOutputFormat,
   resolveReportingOptions,
   writeReviewReport,
 } from "./core/reporting.js";
 import type { ReviewerOverrideSource } from "./core/reviewer.js";
 import {
-  type ReviewerPreflightReport,
   diffwardenErrorFromReviewerError,
+  type ReviewerPreflightReport,
   runReviewBatchEvents,
   runReviewEvents,
   runReviewerPreflightReport,
@@ -88,10 +88,10 @@ import {
 } from "./core/runner.js";
 import {
   type ReviewEvent,
+  type ReviewerError,
   type ReviewFailureArtifact,
   type ReviewPlan,
   type ReviewRunArtifact,
-  type ReviewerError,
   reviewFailureArtifactSchema,
   reviewRunArtifactSchema,
 } from "./core/schema.js";
@@ -312,12 +312,7 @@ program
   .option("--cwd <path>", "working directory", process.cwd())
   .option("--json", "output machine-readable JSON")
   .action(
-    async (options: {
-      discover?: boolean;
-      interactive?: boolean;
-      cwd: string;
-      json?: boolean;
-    }) => {
+    async (options: { discover?: boolean; interactive?: boolean; cwd: string; json?: boolean }) => {
       // Interactive-by-default in a TTY: bare `init` at a terminal runs the discover/scaffold flow;
       // --json or a non-TTY writes the static starter config. --discover still forces discovery even
       // when non-interactive (e.g. `init --discover --json` scaffolds every reviewer without prompts).
@@ -1276,7 +1271,7 @@ function resolveReviewPlan(options: {
   }
 
   const focus = options.focus.map((value) => value.trim());
-  const emptyFocusIndex = focus.findIndex((value) => value === "");
+  const emptyFocusIndex = focus.indexOf("");
   if (emptyFocusIndex >= 0) {
     throw invalidCli(`Invalid --focus value at position ${emptyFocusIndex + 1}: expected text`);
   }
@@ -2135,7 +2130,7 @@ async function warnIfLocalSetShadows(setName: string): Promise<void> {
       typeof sets === "object" &&
       sets !== null &&
       !Array.isArray(sets) &&
-      Object.prototype.hasOwnProperty.call(sets, setName)
+      Object.hasOwn(sets, setName)
     ) {
       process.stderr.write(
         `Note: reviewer set "${setName}" is overridden wholesale by ${localPath}; this edit does not change its membership on this host.\n`,

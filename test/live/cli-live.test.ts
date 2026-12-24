@@ -3,11 +3,11 @@ import { createCliAdapter } from "../../src/adapters/cli.js";
 import type { ReviewReviewerConfig } from "../../src/adapters/types.js";
 import { isLiveCliDisabled } from "../integration.js";
 import {
-  type LiveFixture,
   createLiveAdapterInput,
   createLiveFixture,
   expectFixtureReadOnly,
   expectLiveAdapterOutput,
+  type LiveFixture,
 } from "./helpers.js";
 
 type CliEngine = Exclude<ReviewReviewerConfig["sdk"], "fake">;

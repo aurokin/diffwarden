@@ -5,10 +5,10 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import {
-  type ReviewerSdk,
   defaultReviewerTransport,
   getTransportCapability,
   isReviewerSdk,
+  type ReviewerSdk,
   reviewerLimitCapabilityErrors,
   validateReviewerCapabilityOverrides,
 } from "../adapters/capabilities.js";

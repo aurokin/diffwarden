@@ -3,8 +3,8 @@ import {
   access,
   copyFile,
   mkdir,
-  readFile,
   readdir,
+  readFile,
   realpath,
   symlink,
   writeFile,
@@ -19,13 +19,14 @@ import {
 } from "../core/adapter-output.js";
 import { invalidCli, reviewerFailed } from "../core/errors.js";
 import { reviewResultJsonSchema, reviewResultStrictJsonSchema } from "../core/schema.js";
+import { antigravityCliEffort } from "./antigravity.js";
 import {
   antigravityCliReviewMcpConfigFileName,
   antigravityCliReviewPolicyMetadata,
   antigravityCliReviewSettings,
   antigravityCliReviewSettingsFileName,
 } from "./antigravity-tool-policy.js";
-import { antigravityCliEffort } from "./antigravity.js";
+import { claudeCliEnv, resolveClaudeRuntime } from "./claude.js";
 import { claudeCliStdin, claudeCliStdoutInspector, parseClaudeCliOutput } from "./claude-cli.js";
 import {
   claudeAdditionalDirectories,
@@ -33,7 +34,6 @@ import {
   claudeCliReviewToolsArg,
   claudeReviewSettings,
 } from "./claude-tool-policy.js";
-import { claudeCliEnv, resolveClaudeRuntime } from "./claude.js";
 import {
   cliExecutable,
   codexGlobalArgs,
@@ -45,7 +45,6 @@ import {
   providerQualifiedModel,
   pushClaudeModelAndEffort,
   pushModel,
-  pushModelAndEffort,
   pushPromptArg,
   stringCliOption,
 } from "./cli-helpers.js";
@@ -101,9 +100,10 @@ import {
   geminiCliReviewPolicyToml,
   geminiCliReviewTrustedFoldersFileName,
   geminiCliSkipTrustFlag,
-  geminiCliTrustWorkspaceEnvVar,
   geminiCliTrustedFoldersPathEnvVar,
+  geminiCliTrustWorkspaceEnvVar,
 } from "./gemini-tool-policy.js";
+import { assertGrokAppliedToolAllowlist } from "./grok.js";
 import {
   grokCliAllowRules,
   grokCliDenyRules,
@@ -114,7 +114,6 @@ import {
   grokCliReviewSandbox,
   grokCliReviewToolsArg,
 } from "./grok-tool-policy.js";
-import { assertGrokAppliedToolAllowlist } from "./grok.js";
 import { effortResolutionMetadata, modelResolutionMetadata } from "./metadata.js";
 import {
   createNeutralWorkspace,

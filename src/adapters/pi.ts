@@ -3,10 +3,10 @@ import { homedir } from "node:os";
 import path from "node:path";
 import type {
   CreateModelRuntimeOptions,
+  createExtensionRuntime,
   ModelRuntime,
   ResourceLoader,
   SessionStats,
-  createExtensionRuntime,
 } from "@earendil-works/pi-coding-agent";
 import {
   buildStructuredReviewAdapterOutput,

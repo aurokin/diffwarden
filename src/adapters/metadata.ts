@@ -1,9 +1,9 @@
 import { invalidConfig } from "../core/errors.js";
 import {
   type CaptureMode,
+  getTransportCapability,
   type ReadonlyCapability,
   type ReviewerSdk,
-  getTransportCapability,
 } from "./capabilities.js";
 import type { ReviewAdapterOutput, ReviewAdapterPreflightResult } from "./types.js";
 

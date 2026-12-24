@@ -1,17 +1,17 @@
 import type { ModelListItem, ModelSelection, RunError, RunResult } from "@cursor/sdk";
 import { describe, expect, it } from "vitest";
 import {
+  createCursorAdapter,
+  cursorAdapter,
+  parseCursorCliModels,
+} from "../src/adapters/cursor.js";
+import {
   cursorReviewAutoReview,
   cursorReviewMcpServers,
   cursorReviewMode,
   cursorReviewSandboxOptions,
   cursorReviewSettingSources,
 } from "../src/adapters/cursor-policy.js";
-import {
-  createCursorAdapter,
-  cursorAdapter,
-  parseCursorCliModels,
-} from "../src/adapters/cursor.js";
 import type { ReviewAdapterInput } from "../src/adapters/types.js";
 import { isIntegrationDisabled } from "./integration.js";
 import {

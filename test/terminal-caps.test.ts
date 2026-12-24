@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-  MIN_USABLE_COLUMNS,
   clampSummaryWidth,
   glyphsFor,
+  MIN_USABLE_COLUMNS,
   supportsLiveMotion,
   supportsUnicodeGlyphs,
   truncateLine,

@@ -13,7 +13,6 @@ export default defineConfig({
       "test/git.test.ts",
     ],
     fileParallelism: false,
-    minWorkers: 1,
     maxWorkers: 1,
     testTimeout: 30_000,
     coverage: {

@@ -3,8 +3,8 @@ import type { ReviewAdapter, ReviewAdapterInput } from "../src/adapters/types.js
 import { hasFindingAtOrAbovePriority } from "../src/core/finding-gate.js";
 import type { ResolvedDiff } from "../src/core/git.js";
 import { renderAgentReviewSummary, renderHumanReviewSummary } from "../src/core/human-render.js";
-import { runReviewBatchEvents, runReviewEvents } from "../src/core/runner.js";
 import type { RunReviewOptions } from "../src/core/runner.js";
+import { runReviewBatchEvents, runReviewEvents } from "../src/core/runner.js";
 import {
   type ReviewArtifact,
   type ReviewArtifactFinding,

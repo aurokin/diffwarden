@@ -3,9 +3,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  getTransportCapability,
   type ReviewerSdk,
   type ReviewerTransport,
-  getTransportCapability,
   reviewerCapabilities,
   reviewerSdkValues,
 } from "../src/adapters/capabilities.js";

@@ -13,8 +13,9 @@ import type {
   ReviewReviewerConfig,
 } from "../adapters/types.js";
 import type { DiffwardenConfig } from "./config.js";
-import { type DebugOutputRecorder, createDebugOutputRecorder } from "./debug-output.js";
+import { createDebugOutputRecorder, type DebugOutputRecorder } from "./debug-output.js";
 import { parseChangedLineRanges } from "./diff.js";
+import type { ReviewErrorCode } from "./errors.js";
 import {
   DiffwardenError,
   invalidCli,
@@ -23,15 +24,14 @@ import {
   timeoutError,
   validationFailed,
 } from "./errors.js";
-import type { ReviewErrorCode } from "./errors.js";
 import type { ResolvedDiff } from "./git.js";
 import { tryGetRepoRoot } from "./git.js";
 import { parseReviewOutput } from "./parse.js";
 import { buildReviewPrompt, buildReviewPromptParts } from "./prompt.js";
 import {
-  type RepairEvaluation,
   buildRepairPrompt,
   evaluateRepairResponse,
+  type RepairEvaluation,
   repairResponseJsonSchema,
 } from "./repair.js";
 import { type ReviewerOverrideSource, resolveReviewerConfigs } from "./reviewer.js";
@@ -43,24 +43,23 @@ import type {
   ReviewBatchArtifactResult,
   ReviewBatchLaneArtifact,
   ReviewEvent,
+  ReviewerError,
   ReviewFindingVerification,
   ReviewLane,
   ReviewPlan,
   ReviewReviewerArtifact,
-  ReviewTargetResolved,
   ReviewValidation,
   ReviewVerificationRun,
-  ReviewerError,
 } from "./schema.js";
 import { validateReviewResult } from "./validate.js";
 import {
-  type VerificationAssignment,
   assignVerifiers,
   buildVerificationPrompt,
   countVerdicts,
   mergeVerifications,
   readVerdicts,
   unverified,
+  type VerificationAssignment,
 } from "./verify.js";
 
 export type RunReviewOptions = {
