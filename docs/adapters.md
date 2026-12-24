@@ -286,8 +286,9 @@ apply to these reviews. The CLI transport also links the `AGENTS.md` in your Cod
 app-server does not.
 
 Reviews in every Codex mode turn off subagents, goals, sleep, user questions, hooks, and skill
-MCP installs. Isolated reviews also turn off plugins, apps, computer use, browser use, and
-image generation.
+MCP installs. They also turn off Codex's shell snapshot, which would run your shell startup files
+in the repository, outside the sandbox. Isolated reviews also turn off plugins, apps, computer
+use, browser use, and image generation.
 
 A Codex login stored in the OS keyring (`cli_auth_credentials_store = "keyring"`) is tied to
 the path of your Codex home. For those logins the CLI transport keeps your real `CODEX_HOME`

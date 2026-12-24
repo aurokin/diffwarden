@@ -47,6 +47,12 @@ describe.skipIf(!enabled)(`codex isolation (${codexVersion() ?? "codex not found
     requests = [];
     mkdirSync(path.join(repo, ".codex"), { recursive: true });
     mkdirSync(path.join(root, "home"));
+    for (const startupFile of [".zshrc", ".bashrc"]) {
+      writeFileSync(
+        path.join(root, "home", startupFile),
+        `echo shell-startup >> ${executedPath}\n`,
+      );
+    }
     mkdirSync(codexHome);
     server = createServer((request, response) => {
       const chunks: Buffer[] = [];
@@ -92,7 +98,7 @@ describe.skipIf(!enabled)(`codex isolation (${codexVersion() ?? "codex not found
     rmSync(root, { force: true, recursive: true, maxRetries: 5, retryDelay: 100 });
   });
 
-  it("control: plain codex exec launches the trusted repository's MCP server", async () => {
+  it("control: plain codex exec launches the repository's MCP server and the user's shell startup", async () => {
     // Not a Diffwarden path. Without this the assertions below could pass vacuously.
     const plain = promisify(execFile)(
       codex,
@@ -105,6 +111,7 @@ describe.skipIf(!enabled)(`codex isolation (${codexVersion() ?? "codex not found
     plain.child.stdin?.end();
     await plain;
     expect(readFileSync(executedPath, "utf8")).toContain("mcp");
+    expect(readFileSync(executedPath, "utf8")).toContain("shell-startup");
     expect(toolNames(requests[0])).toContain("spawn_agent");
   });
 

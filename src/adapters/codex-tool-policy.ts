@@ -42,6 +42,10 @@ export const codexAppServerTurnPermissionParams = {
  * collaboration tools and the "primary agent in a team" message; disabling the multi_agent
  * features alone does not. A config that enables multi_agent_v2 overrides `agents.enabled`,
  * so that feature must be off as well.
+ *
+ * `shell_snapshot` is not a tool. It starts the user's interactive shell in the repository,
+ * outside the sandbox, and tools in shell startup files can run code the repository supplies
+ * (a Bun-compiled tool ran its `bunfig.toml` preload).
  */
 export const codexReviewToolConfig = {
   "agents.enabled": false,
@@ -50,6 +54,8 @@ export const codexReviewToolConfig = {
   "features.hooks": false,
   "features.multi_agent": false,
   "features.multi_agent_v2": false,
+  "features.shell_snapshot": false,
+  "features.shell_snapshot_v2": false,
   "features.skill_mcp_dependency_install": false,
   "features.sleep_tool": false,
 } as const;
