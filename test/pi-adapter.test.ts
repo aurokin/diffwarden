@@ -16,7 +16,7 @@ import {
   expectLiveAdapterOutput,
 } from "./live/helpers.js";
 
-const defaultPiSmokeModel = "anthropic/claude-sonnet-4-5";
+const defaultPiSmokeModel = "anthropic/claude-sonnet-5-6";
 
 describe("piAdapter", () => {
   it("constructs the installed model runtime with isolated asynchronous environment auth", async () => {

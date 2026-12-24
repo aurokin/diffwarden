@@ -1282,7 +1282,7 @@ If no config exists, exit `2` with a message explaining where to create one. The
     {
       "id": "pi",
       "engine": "pi",
-      "model": "claude-sonnet-4-20250514",
+      "model": "claude-sonnet-5-6",
       "effort": "medium"
     },
     {
@@ -1305,7 +1305,7 @@ If no config exists, exit `2` with a message explaining where to create one. The
       "profile": "openrouter-high",
       "provider": "openrouter",
       "model": "anthropic/claude-sonnet",
-      "modelCatalog": ["anthropic/claude-sonnet", "openai/gpt-5.2"],
+      "modelCatalog": ["anthropic/claude-sonnet", "openai/gpt-6.1-sol"],
       "effort": "high",
       "providerOptions": {
         "baseUrlEnv": "OPENROUTER_BASE_URL",

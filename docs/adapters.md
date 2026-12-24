@@ -597,7 +597,7 @@ DIFFWARDEN_ALLOW_MODEL_SPEND=1 pnpm test:live:sdk
 ## Pi SDK
 
 ```bash
-diffwarden review --target uncommitted --reviewer pi --model anthropic/claude-sonnet-4-5
+diffwarden review --target uncommitted --reviewer pi --model anthropic/claude-sonnet-5-6
 ```
 
 The adapter loads `@earendil-works/pi-coding-agent`, checks environment-backed
@@ -689,7 +689,7 @@ Live smoke test:
 DIFFWARDEN_ALLOW_MODEL_SPEND=1 pnpm test:live:sdk
 ```
 
-By default, the smoke test requests `anthropic/claude-sonnet-4-5`. Select another
+By default, the smoke test requests `anthropic/claude-sonnet-5-6`. Select another
 authenticated model with `PI_SMOKE_MODEL`.
 
 ```bash
@@ -715,8 +715,8 @@ Optional live comparison runs are separate from the default loop and must keep t
 Pin a cheap or specific authenticated model rather than relying on Pi model registry order.
 
 ```bash
-PI_SMOKE_MODEL=anthropic/claude-sonnet-4-5 DIFFWARDEN_ALLOW_MODEL_SPEND=1 pnpm test:live:sdk
-DIFFWARDEN_LIVE_CLI=pi DIFFWARDEN_LIVE_PI_MODEL=anthropic/claude-sonnet-4-5 DIFFWARDEN_ALLOW_MODEL_SPEND=1 pnpm test:live:cli
+PI_SMOKE_MODEL=anthropic/claude-sonnet-5-6 DIFFWARDEN_ALLOW_MODEL_SPEND=1 pnpm test:live:sdk
+DIFFWARDEN_LIVE_CLI=pi DIFFWARDEN_LIVE_PI_MODEL=anthropic/claude-sonnet-5-6 DIFFWARDEN_ALLOW_MODEL_SPEND=1 pnpm test:live:cli
 ```
 
 For provider-qualified CLI runs, either pass the full provider/model string in
@@ -1174,7 +1174,7 @@ Override CLI executable paths with engine-specific variables when a binary is no
 
 ```bash
 DIFFWARDEN_LIVE_PI_EXECUTABLE=/Users/auro/.local/share/mise/installs/npm-earendil-works-pi-coding-agent/latest/bin/pi
-DIFFWARDEN_LIVE_PI_MODEL=anthropic/claude-sonnet-4-5
+DIFFWARDEN_LIVE_PI_MODEL=anthropic/claude-sonnet-5-6
 DIFFWARDEN_LIVE_COPILOT_EXECUTABLE=/Users/auro/.local/bin/copilot
 DIFFWARDEN_LIVE_DROID_CLI_EXECUTABLE=/Users/auro/.local/bin/droid
 DIFFWARDEN_LIVE_DROID_SDK_EXECUTABLE=/Users/auro/.local/bin/droid

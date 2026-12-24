@@ -100,8 +100,8 @@ have. See [`docs/comparisons.md`](./docs/comparisons.md) for the full argument.
 diffwarden review --target uncommitted --reviewer fake
 diffwarden review --target base:main --reviewer cursor
 diffwarden review --target base:main --reviewer claude --model sonnet --effort high
-diffwarden review --target base:main --reviewer pi --model anthropic/claude-sonnet-4-5
-diffwarden review --target base:main --reviewer droid-cli --model claude-opus-4-7
+diffwarden review --target base:main --reviewer pi --model anthropic/claude-sonnet-5-6
+diffwarden review --target base:main --reviewer droid-cli --model claude-opus-5-6
 diffwarden review --target base:main --reviewer-set 2
 diffwarden review --target base:main --reviewer cursor --reviewer pi:openrouter-high
 diffwarden review --target commit:abc123 --json
@@ -122,7 +122,7 @@ Verify reviewer runtime, auth, model, and effort settings without reviewing a di
 ```bash
 diffwarden doctor --reviewer cursor --model composer-2.5
 diffwarden doctor --reviewer claude --model sonnet --effort high
-diffwarden doctor --reviewer pi --model anthropic/claude-sonnet-4-5
+diffwarden doctor --reviewer pi --model anthropic/claude-sonnet-5-6
 ```
 
 List configured reviewers and reviewer sets without running preflight checks:
@@ -142,7 +142,7 @@ diffwarden reviewers discover --deep
 diffwarden reviewers discover --json
 diffwarden reviewers add codex
 diffwarden reviewers add claude --transport cli --set 1
-diffwarden reviewers edit codex --model gpt-5.1-codex
+diffwarden reviewers edit codex --model gpt-6.3-astra
 diffwarden reviewers set add 1 codex
 diffwarden reviewers set remove 1 codex
 diffwarden reviewers remove codex

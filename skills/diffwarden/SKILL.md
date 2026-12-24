@@ -128,7 +128,7 @@ diffwarden review --target uncommitted --reviewer cursor --agent
 diffwarden review --target base:main --reviewer pi --agent
 diffwarden review --target base:main --reviewer cursor --reviewer pi:openrouter-high --agent
 diffwarden review --target base:main --reviewer claude --model sonnet --effort high --agent
-diffwarden review --target base:main --reviewer droid-cli --model claude-opus-4-7 --effort high --agent
+diffwarden review --target base:main --reviewer droid-cli --model claude-opus-5-6 --effort high --agent
 diffwarden review --target base:main --reviewer cursor --json --out review.json
 diffwarden review show review.json --agent
 diffwarden review --target base:main --reviewer-set <name> --ndjson
