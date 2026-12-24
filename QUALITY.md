@@ -130,6 +130,15 @@ Run all live suites:
 DIFFWARDEN_ALLOW_MODEL_SPEND=1 pnpm test:live
 ```
 
+Check Codex isolation with a real `codex` binary and a local fake API. It spends nothing, and is
+skipped unless opted in and `codex` is installed:
+
+```bash
+DIFFWARDEN_TEST_CODEX_ISOLATION=1 pnpm vitest run --config vitest.live.config.ts test/live/codex-isolation.test.ts
+```
+
+Set `DIFFWARDEN_TEST_CODEX_BIN` to test another binary.
+
 Use `INTEGRATION_DISABLE=cursor,claude,pi,droid,codex` to skip specific SDKs or CLIs during live
 runs. Use `DIFFWARDEN_LIVE_CLI=codex,claude,gemini` to restrict CLI live tests to a subset.
 Live CLI and e2e tests also honor `DIFFWARDEN_LIVE_<REVIEWER>_PROVIDER`,
