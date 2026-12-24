@@ -260,7 +260,7 @@ describe("reviewerCapabilities", () => {
       explicitAuthTransports: ["sdk"],
     });
     expect(getReviewerAuthSignal("claude")).toEqual({
-      envVars: ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
+      envVars: ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
       loginDelegated: true,
     });
     expect(getReviewerAuthSignal("droid")).toEqual({

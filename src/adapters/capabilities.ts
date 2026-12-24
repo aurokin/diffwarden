@@ -133,7 +133,8 @@ const reviewerCapabilityDefinitions = {
     sdk: "claude",
     defaultModel: "sonnet",
     auth: {
-      envVars: ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
+      // The two resolveClaudeRuntime accepts; it strips ANTHROPIC_AUTH_TOKEN.
+      envVars: ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
       loginDelegated: true,
     },
     transports: {
