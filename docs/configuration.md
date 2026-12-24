@@ -390,9 +390,9 @@ is useful provenance but lower confidence than provider-observed runtime metadat
 the value came from `DIFFWARDEN_MODEL` or `DIFFWARDEN_EFFORT`. SDK adapters prefer
 provider-observed values where available. CLI adapters report deterministic values that
 Diffwarden passes on the command line, but provider-observed values from stable runtime
-JSON/JSONL metadata take precedence when available. Claude CLI's single-model `modelUsage`
-result is used only when no explicit runtime model field is present, and is normalized to remove
-display-only formatting such as a trailing context-window suffix. Droid CLI stdout currently
+JSON/JSONL metadata take precedence when available. Claude reviewers report the model that
+answered, without display-only formatting such as a trailing context-window suffix, and add
+`modelSwitchReason`, `modelSwitchedFrom`, and `modelSwitchedTo` when it changed during the run. Droid CLI stdout currently
 omits model and effort fields, but Diffwarden can read Droid's local session settings file from
 the returned `session_id` and report those values as provider-local metadata when the file is
 available and Diffwarden did not already select model or effort from config, env, or per-run
@@ -451,11 +451,14 @@ the run. The Claude CLI transport has no model catalog access, so it passes `--e
 through and leaves unsupported-level resolution to the platform, matching how it already
 handles explicit efforts.
 
+Newer Claude models (Opus and Sonnet 5.5 and later, Haiku 5.5, and Fable) cannot turn thinking
+off. With those, effort `off` runs as `low` and metadata reports `resolvedEffort: "low"` and
+`thinkingOff: "model-unsupported"`.
+
 ## Fallback Model And Run Limits (Claude)
 
 Claude reviewers support a fallback model plus optional run limits. Other engines reject
-these fields at config load time, and `maxTurns` is rejected for the Claude CLI transport
-because the Claude CLI exposes no `--max-turns` flag.
+these fields at config load time.
 
 ```json
 {
@@ -482,7 +485,8 @@ because the Claude CLI exposes no `--max-turns` flag.
   an explicit fallback on an older CLI is dropped with
   `fallbackModelDropped: "cli-unsupported"` metadata, while the diffwarden default is
   silently skipped.
-- `maxTurns` — hard cap on agentic turns (SDK transport only).
+- `maxTurns` — hard cap on agentic turns, on both transports. Reaching it fails the reviewer
+  with an error that names the limit.
 - `maxBudgetUsd` — hard spend cap for the run. Exhausting it fails the reviewer with a
   budget-specific error instead of returning a partial review. A Claude CLI executable that
   lacks `--max-budget-usd` fails the run rather than silently dropping a spend cap.
@@ -837,7 +841,12 @@ that list into `allowedTools`, uses `permissionMode: "dontAsk"` so anything outs
 approved read tools is denied instead of prompting, and sets `strictMcpConfig: true` with an
 empty MCP server map. It also sends explicit deny rules for high risk surfaces such as `Bash`,
 `PowerShell`, `Monitor`, `Edit`, `Write`, `NotebookEdit`, `WebFetch`, `WebSearch`, `Agent`,
-`Skill`, and `Workflow`.
+`Skill`, and `Workflow`. When a run starts, Diffwarden checks the tools Claude Code really
+offers and fails the reviewer if there is anything beyond the read-only set.
+
+File tools can read only the repository under review. Files elsewhere on the machine are refused,
+including through a symlink inside the repository. Text such as `@path/to/file` in a diff is not
+expanded into file contents, and Claude Code's auto memory is off.
 
 Claude CLI reviews mirror the same policy with `--tools`, `--allowedTools`,
 `--disallowedTools`, and `--permission-mode dontAsk`. The CLI path also disables session
@@ -846,13 +855,13 @@ the review invocation.
 
 `LS` is not included. The current Claude tools reference no longer lists an `LS` built-in tool,
 and `Glob` is sufficient for path discovery inside Diffwarden's restricted review surface.
-Diffwarden does not add Claude tool-call, turn, step, or retry caps around normal reviews; the
+Diffwarden does not add Claude tool-call, turn, step, or retry caps unless you configure them; the
 configured reviewer timeout, when set, is the run-level circuit breaker. Claude-native limits
 may still apply,
 including model context limits, structured-output retry behavior, provider output limits, and
 built-in tool result limits.
 
-Diffwarden checks local Claude Code executables for the required review policy flags before
-using them. In `sdkOptions.authMode: "auto"`, an outdated local Claude Code install falls back
+Diffwarden requires Claude Code 2.1.257 or newer, the first version that can confine reads, and
+checks local executables for the required review policy flags before using them. In `sdkOptions.authMode: "auto"`, an outdated local Claude Code install falls back
 to `ANTHROPIC_API_KEY` when an API key is available. In forced `claude-code` mode or CLI
 transport, unsupported executables fail preflight with a missing-requirement error.

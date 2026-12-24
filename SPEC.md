@@ -309,7 +309,7 @@ Pi effort handling is the reference implementation:
 - Pi model metadata includes `reasoning` and optional `thinkingLevelMap` values.
 - Pi's `getSupportedThinkingLevels()` and `clampThinkingLevel()` in `/Users/auro/code/upstream/pi-mono/packages/ai/src/models.ts` compute model-supported levels and map unsupported requests to a nearby supported value.
 - `diffwarden` passes Pi profiles a requested thinking level, clamps it through model metadata, sends the effective `thinkingLevel`, and records requested/effective/supported effort metadata. Provider-specific effort tables must stay inside the adapter/SDK metadata path.
-- Claude maps `off` to disabled thinking and `minimal` to native `low`; `low`, `medium`, `high`, `xhigh`, and `max` pass through natively. SDK preflight resolves `xhigh`/`max` against the model catalog's `supportedEffortLevels` and substitutes within the top tier when the model exposes only one of the two (for example `xhigh` resolves to `max` on models that list only `max`); the CLI transport has no catalog access and passes the requested level through, leaving unsupported-level resolution to the platform. Adapter metadata records both requested and effective values.
+- Claude maps `off` to disabled thinking, or to `low` (recorded as `thinkingOff: "model-unsupported"`) on models that always think, and `minimal` to native `low`; `low`, `medium`, `high`, `xhigh`, and `max` pass through natively. SDK preflight resolves `xhigh`/`max` against the model catalog's `supportedEffortLevels` and substitutes within the top tier when the model exposes only one of the two (for example `xhigh` resolves to `max` on models that list only `max`); the CLI transport has no catalog access and passes the requested level through, leaving unsupported-level resolution to the platform. Adapter metadata records both requested and effective values.
 - Cursor reports effort as `ignored` with the requested value because the current Cursor SDK path does not expose a concrete reasoning-control option.
 
 ### 5.4 Fallback model and run limits (Claude)
@@ -328,8 +328,8 @@ ignoring them:
   prove whether the fallback family served the run. The CLI transport probes
   `--fallback-model` against `--help`: explicit-but-unsupported degrades with
   `fallbackModelDropped: "cli-unsupported"`, a default is silently skipped.
-- `maxTurns`: agentic turn cap, SDK transport only (the Claude CLI has no `--max-turns`
-  flag, so CLI-transport configs with `maxTurns` are rejected).
+- `maxTurns`: agentic turn cap on both transports. Reaching it (`error_max_turns`) fails the
+  reviewer with an error that names the limit.
 - `maxBudgetUsd`: hard spend cap. An exhausted budget (`error_max_budget_usd`) fails the
   reviewer with a budget-specific error rather than returning a partial review, and a Claude
   CLI executable lacking `--max-budget-usd` fails the run — a spend cap is never silently
@@ -913,8 +913,10 @@ Initial behavior:
 - Implement adapter preflight for SDK availability, auth, model, effort, and read-only capability reporting.
 - Use native JSON schema output.
 - Restrict built-in tools to `Read`, `Grep`, and `Glob`; mirror those into `allowedTools`; use `permissionMode: "dontAsk"`; deny write, shell, web, skill, agent, and workflow tools; disable settings, use strict empty MCP config, and disable session persistence.
-- Do not set a Diffwarden-owned Claude review turn cap. Reviewer timeout is the run-level limiter.
-- Check local Claude Code executables for required review policy flags before using local auth; `auto` mode may fall back to API-key auth, while forced local auth fails preflight when the executable is too old.
+- Confine file tools to the repository, send prompts verbatim so `@path` in a diff is never expanded, and disable auto memory.
+- Check the tool list in the init message and fail the review if it holds anything outside the read-only policy.
+- Do not set a default Claude review turn cap. Reviewer timeout is the run-level limiter unless `maxTurns` is configured.
+- Check local Claude Code executables for the minimum version (2.1.257) and required review policy flags before using local auth; `auto` mode may fall back to API-key auth, while forced local auth fails preflight when the executable is too old.
 - Return `{ structured }`.
 
 Important caveat:
@@ -940,7 +942,7 @@ Implemented CLI families:
 
 - Codex CLI uses `codex exec` with a read-only sandbox, JSON schema, and `--output-last-message`.
 - Codex CLI sets `web_search = "disabled"` by default, with `cliOptions.webSearch` allowing `"enabled"`, `"disabled"`, or `"inherit"`.
-- Claude CLI uses `claude -p` with JSON output, JSON schema, `--tools Read,Grep,Glob`, matching `--allowedTools`, deny rules for write/shell/web/broad-agent tools, `--permission-mode dontAsk`, no session persistence, empty setting sources, strict empty MCP config, disabled slash commands, and disabled Chrome.
+- Claude CLI uses `claude -p` with stream-json input and output, JSON schema, `--tools Read,Grep,Glob`, matching `--allowedTools`, deny rules for write/shell/web/broad-agent tools, `--permission-mode dontAsk`, no session persistence, empty setting sources, strict empty MCP config, disabled slash commands, and disabled Chrome.
 - Cursor CLI uses `cursor-agent -p` with JSON output, plan mode, sandbox enabled, and workspace scoping.
 - Droid CLI uses `droid exec --use-spec`, default read-only autonomy with no mission/unsafe
   autonomy flags, an explicit `read-cli`/`glob-search-cli`/`grep_tool_cli`/`ls-cli`/
@@ -1329,7 +1331,7 @@ Rules:
 The public `effort` vocabulary follows Pi thinking levels plus Claude's top tier: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. Engines without a distinct `max` level treat `max` as `xhigh` (OpenCode passes it through verbatim because its effort values are model variant names). Adapter mappings are:
 
 - Pi: treat `max` as `xhigh`, clamp the requested level through model metadata, send the effective `thinkingLevel`, and record requested/effective/supported effort metadata.
-- Claude: `off` disables thinking; `minimal` maps to `low`; `low` through `max` pass through natively, with SDK preflight substituting within the top tier (`xhigh`/`max`) when the model catalog exposes only one of the two.
+- Claude: `off` disables thinking where the model allows it and otherwise runs as `low`; `minimal` maps to `low`; `low` through `max` pass through natively, with SDK preflight substituting within the top tier (`xhigh`/`max`) when the model catalog exposes only one of the two.
 - Cursor: record the requested value as ignored until the SDK exposes an effort control.
 - Droid: omit `off`, map `minimal` to `low`, and pass other supported values through as `specModeReasoningEffort` for spec-mode reviews.
 

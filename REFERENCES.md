@@ -32,6 +32,9 @@ Use the official docs and cookbook examples for current SDK usage, authenticatio
 - Local inspection on 2026-07-10: Claude Code `2.1.206` `auth status --json` emits `loggedIn`, `authMethod`, `apiProvider`, `email`, `orgId`, `orgName`, and `subscriptionType`; the previously parsed `tokenSource` field is gone and `apiKeySource` appears only under api-key auth, which the claude-code status path never exercises. `--effort` accepts `low, medium, high, xhigh, max`.
 - Live `query.supportedModels()` catalog on 2026-07-10 (SDK `0.3.167`): `haiku` reports no effort support, and the `supportedEffortLevels` composition for `sonnet` varied between probes on the same day (`low, medium, high, max` in one, all five levels including `xhigh` in another). Because the catalog's top-tier composition is not stable, the adapter resolves `xhigh`/`max` against the live catalog at preflight and substitutes within the top tier when only one of the two is listed.
 
+- Dependency and live inspection on 2026-12-24: `@anthropic-ai/claude-agent-sdk@0.3.357` (bundles Claude Code `2.1.357`) and Claude Code `2.1.358`. `query()` yields an error result and then throws; the CLI prints the same result and exits `1`. `permissions.blockReadsOutsideWorkingDirectories` first shipped in `2.1.257` and `client_composed` in `2.1.248`; neither is in `claude --help`, nor is the working `--max-turns` flag. Catalog rows carry `resolvedModel`, and an untyped `supportsThinkingOff`.
+- Claude Code changelog: https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md
+
 Use upstream docs for current `query()` options, structured output support, tool permissions, authentication behavior, and SDK version notes.
 
 ## Pi Agent SDK

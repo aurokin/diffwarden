@@ -27,6 +27,11 @@ These are repository SDK versions, independent of installed CLIs and review-prom
 Codex's original review source was May 28 commit `462deb0426bf`. The review-process
 refresh and source revisions are recorded in [ADR 0003](adr/0003-codex-review-process.md).
 
+On December 24 the Claude SDK moved from 0.3.261 to 0.3.357 and became an exact pin. The SDK
+ships almost daily, carries a matching Claude Code executable, and has changed behavior inside
+the 0.3 line (error results now throw, settings are delivered differently). A caret range would
+let an npm install of Diffwarden pick up a version this adapter was never checked against.
+
 ## Adapter Families
 
 SDK adapters remain the default for:
@@ -171,7 +176,7 @@ Current SDK coverage:
 | Adapter | Model resolution | Effort resolution |
 | --- | --- | --- |
 | Cursor SDK | Preflight resolves aliases through `Cursor.models.list`; run output prefers the SDK result model. | Requested effort is reported as unsupported because the SDK path does not expose an effort control. |
-| Claude SDK | Reports the model Diffwarden passes to the SDK, using `sonnet` when no override is configured. | Maps public effort values to Claude native effort or disabled thinking. |
+| Claude SDK | Reports the model that answered (`provider-result`), or the model Diffwarden passes to the SDK before the run, using `sonnet` when no override is configured. | Maps public effort values to Claude native effort. `off` disables thinking where the model allows it and otherwise runs as `low`. |
 | Pi SDK | Reports the selected authenticated provider/model from Pi's model registry. | Reports the requested and clamped Pi thinking level. |
 | Droid SDK | Reads the effective spec-mode model from `session.settings`. | Reads the effective spec-mode reasoning effort from `session.settings`. |
 | Copilot SDK | Reports the requested model and promotes provider-result model metadata from `assistant.usage` / `assistant.message` events when available. | Maps `minimal` to `low`, omits SDK reasoning effort for `off`, and promotes provider-result effort metadata when available. |
@@ -435,8 +440,22 @@ session persistence, and native JSON Schema output. Current Claude docs distingu
 `tools` constrains the built-in tool surface, while `allowedTools` only pre-approves tools.
 Diffwarden sets both to `Read`, `Grep`, and `Glob`, uses `permissionMode: "dontAsk"` so
 unapproved tools are denied, and also sends deny rules for write, shell, web, skill, agent,
-and workflow tools. `LS` is intentionally omitted because the current Claude tools reference
-does not list it; `Glob` is the listing primitive for this restricted review surface.
+workflow, and every other known built-in tool. `LS` is intentionally omitted because the current
+Claude tools reference does not list it; `Glob` is the listing primitive for this restricted
+review surface.
+
+Both Claude transports also apply these protections:
+
+- **Tool check.** The first message of a run lists the tools the session really has. If it names
+  anything beyond `Read`, `Grep`, `Glob`, and the harmless `StructuredOutput` and
+  `EndConversation`, the run is stopped and the reviewer fails. Unknown tools count as unsafe.
+- **Reads stay in the repository.** `permissions.blockReadsOutsideWorkingDirectories` limits the
+  file tools to the working directory plus the repository root, so a review started in a
+  subdirectory still sees the whole repository. A symlink that leads out of it is refused.
+- **`@path` stays text.** Claude Code normally replaces `@path` in a prompt with the file's
+  contents, before any tool permission applies. A diff can contain such text, so prompts are sent
+  verbatim: `verbatimPrompts` on the SDK, and a `client_composed` stream-json message on the CLI.
+- **No auto memory.** `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` keeps the user's project memory out.
 
 In the default `auto` auth mode, Diffwarden
 checks `claude auth status --json` with Anthropic API credentials removed from the child
@@ -471,7 +490,8 @@ Force a specific Claude SDK auth path with reviewer `sdkOptions.authMode`:
 Valid values are `auto`, `claude-code`, and `api-key`.
 
 When local Claude Code auth is selected, Diffwarden first checks that the selected `claude`
-executable supports the review policy flags used by the SDK/CLI paths. In `auto` mode, an
+executable is version 2.1.257 or newer and supports the review policy flags used by the SDK/CLI
+paths. Older versions silently ignore the read limit. In `auto` mode, an
 outdated local executable falls back to `ANTHROPIC_API_KEY` when one is available; forced
 `claude-code` mode fails preflight with a missing-requirement error instead of running with a
 weaker policy.
@@ -489,11 +509,12 @@ for any token value without validating it, so token auth is only proven on the f
 `CLAUDE_CODE_OAUTH_TOKEN`.
 
 Diffwarden sets no Claude run limits by default; only a configured reviewer timeout caps the
-run. Reviewer config can opt into `maxTurns` (SDK transport only — the Claude CLI has no
-`--max-turns` flag) and `maxBudgetUsd`. An exhausted budget surfaces as a budget-specific
-reviewer failure instead of a partial review, and a Claude CLI executable without
-`--max-budget-usd` fails the run rather than silently dropping a spend cap. Claude-native
-limits can still stop or shape a run, including model context limits, structured-output
+run. Reviewer config can opt into `maxTurns` and `maxBudgetUsd` on both transports. Reaching
+either one surfaces as a failure that names the limit instead of a partial review. The CLI's
+`--max-turns` flag works but is missing from `claude --help`, so it is passed without a probe; a
+Claude CLI that did not know it would exit before making a model request. A Claude CLI
+executable without `--max-budget-usd` fails the run rather than silently dropping a spend cap.
+Claude-native limits can still stop or shape a run, including model context limits, structured-output
 retry behavior, provider output limits, and built-in tool result limits such as Glob result
 caps.
 
@@ -507,6 +528,21 @@ fallback against the model catalog and run metadata records `fallbackModel`,
 against `--help`: an explicit fallback on an older executable is dropped with
 `fallbackModelDropped: "cli-unsupported"` metadata, while a diffwarden-default fallback is
 silently skipped.
+
+Claude Code can also change models during a run. `resolvedModel` always names the model that gave
+the last answer. When it differs from the first one, metadata records `modelSwitchedFrom`,
+`modelSwitchedTo`, and `modelSwitchReason`: `safety-refusal` when a safety classifier declined the
+request (with `modelSwitchCategory` when known), or `fallback` otherwise.
+
+SDK preflight accepts a model by its catalog name or by the full id that name resolves to. A
+`claude-*` id the catalog does not list is passed through with a preflight warning, because the
+catalog omits ids the API still serves. Any other unknown name fails preflight.
+
+Newer models (Opus and Sonnet 5.5 and later, Haiku 5.5, and Fable) always think: Claude Code
+accepts a request to disable thinking and ignores it. For those models effort `off` runs as `low`,
+with `resolvedEffort: "low"` and `thinkingOff: "model-unsupported"` in metadata, and setup menus
+do not offer `off`. The SDK transport reads this from the model catalog; the CLI transport judges
+by model id and treats aliases such as `opus` as models that always think.
 
 Both Claude transports declare the `supportsSystemPrompt` capability: the stable diffwarden
 review contract (rubric, read-only tools section, output-shape instructions) is delivered as
@@ -921,8 +957,10 @@ auth with Anthropic API credentials removed, then removes those credentials from
 `--permission-mode dontAsk`, and `--disallowedTools` for write, shell, web, skill, agent, and
 workflow surfaces. It also passes `--no-session-persistence`, an empty `--setting-sources`,
 `--strict-mcp-config` with an empty MCP config file, `--disable-slash-commands`, and
-`--no-chrome`. Claude CLI preflight verifies that the selected executable supports these policy
-flags. Diffwarden does not pass `--max-turns`; only a configured reviewer timeout limits the run.
+`--no-chrome`, plus the read limit through `--settings` and `--add-dir`. Claude CLI preflight
+verifies that the selected executable supports these policy
+flags. Prompts and results always use stream-json, because verbatim prompts require it.
+`--max-turns` is passed only when `maxTurns` is configured.
 
 Capability metadata is conservative. Cursor SDK/CLI and OpenCode CLI currently report
 prompt-only read-only behavior when hard enforcement is not proven. Antigravity CLI reports
@@ -946,9 +984,8 @@ Diffwarden uses the returned `session_id` to read Droid's local session settings
 available, including a fallback session-id lookup under `~/.factory/sessions` when the project
 path encoding differs. Droid session settings are fallback resolution evidence when Diffwarden
 did not already select a model or effort. When no explicit runtime model field is present,
-Claude CLI also reports the runtime model as the single `modelUsage` key in its final JSON
-result; Diffwarden strips display-only formatting such as a trailing context-window suffix before
-reporting it. Pi CLI reports the runtime model in assistant message records. Claude and Pi CLI
+Claude CLI reports the model named by its assistant messages; Diffwarden strips display-only
+formatting such as a trailing context-window suffix before reporting it. Pi CLI reports the runtime model in assistant message records. Claude and Pi CLI
 values are runtime-result evidence, not startup configuration proof.
 Diffwarden does not infer effort for Claude or Pi CLI unless the CLI emits an explicit runtime
 effort field. Gemini remains supported for enterprise and paid API-key users after Google's

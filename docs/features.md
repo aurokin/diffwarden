@@ -79,8 +79,8 @@ SDK-backed reviewers can opt into CLI transport from config:
 | --- | --- |
 | `codex` CLI | Runs `codex exec` with read-only sandboxing, ephemeral execution, an output schema file, and `web_search = "disabled"` by default. Diffwarden uses this path instead of `codex review` because `codex exec` exposes the JSON-schema contract needed by the shared parser. It runs with a temporary `CODEX_HOME`, so a trusted repository's `.codex` MCP servers, hooks, and config do not load while its `AGENTS.md` does. This path is sandbox-enforced, not small-tool allowlisted. |
 | `codex` APP-SERVER | Opt-in transport that starts a stdio app-server with a temporary `CODEX_HOME` for each review. Structured mode is the default review path and keeps Diffwarden's schema contract. Reviews remain ephemeral and read-only with approval escalations denied, `web_search = "disabled"` by default, no client dynamic tools, and optional experimental native `review/start` mode. Native mode is text-only for Diffwarden artifacts and reports effective web search as disabled because Codex disables web search inside the review task. `appServerOptions.mode` can instead select a shared app-server (`auto`, `attach`, `launch`) that uses your whole Codex home; use it only for repositories you trust. Every mode disables subagents, goals, sleep, user questions, and hooks. This path is sandbox-enforced, not small-tool allowlisted. |
-| `claude` SDK | Uses `@anthropic-ai/claude-agent-sdk`, restricts built-in tools to `Read`, `Grep`, and `Glob`, pairs those tools with `allowedTools` and `permissionMode: "dontAsk"`, disables settings/MCP/session persistence with strict empty MCP config, and can reuse local Claude Code auth when no `ANTHROPIC_API_KEY` is present. |
-| `claude` CLI | Uses `claude -p` with `--tools Read,Grep,Glob`, matching `--allowedTools`, disallowed write/shell/web/broad-agent tools, `--permission-mode dontAsk`, no session persistence, disabled slash commands, strict empty MCP config, and JSON schema output. |
+| `claude` SDK | Uses `@anthropic-ai/claude-agent-sdk`, restricts built-in tools to `Read`, `Grep`, and `Glob`, pairs those tools with `allowedTools` and `permissionMode: "dontAsk"`, disables settings/MCP/session persistence with strict empty MCP config, confines reads to the repository, stops if Claude Code offers any other tool, and can reuse local Claude Code auth when no `ANTHROPIC_API_KEY` is present. |
+| `claude` CLI | Uses `claude -p` with `--tools Read,Grep,Glob`, matching `--allowedTools`, disallowed write/shell/web/broad-agent tools, `--permission-mode dontAsk`, no session persistence, disabled slash commands, strict empty MCP config, and JSON schema output. It confines reads to the repository and stops if Claude Code offers any other tool. |
 | `cursor` SDK | Uses `@cursor/sdk` in local plan mode with sandbox enabled, auto-review enabled, empty setting sources, no MCP servers, and an ephemeral JSONL local store. Effort is accepted by the public config shape but reported as ignored for Cursor SDK runs. The SDK tool allowlist enables only `read`, `grep`, `glob`, and `ls`. |
 | `cursor` CLI | Uses `cursor-agent -p` with JSON output, workspace scoping, plan mode, sandbox enabled, and trusted headless execution. Diffwarden treats read-only as prompt-only because Cursor CLI print mode can still expose broad agent tools and the plan/sandbox behavior is provider-owned. |
 | `pi` SDK | Uses a scoped Pi session with `read`, `grep`, `find`, `ls`, and a terminating `review_output` custom tool. Extensions, prompts, themes, and context files are not loaded. |
@@ -177,10 +177,10 @@ the normal artifact:
   validation, gating, exit codes, or the terminal-frame guarantee. Consumers must ignore
   unknown fields on NDJSON events; new optional fields are additive within a schema version.
 - When both `--ndjson` and `--debug-reviewer-output` are set, adapters with a native stream
-  output mode switch to it so debug events arrive live instead of at process exit: Claude
-  CLI runs with `--output-format stream-json --verbose`, and Cursor and Droid with
-  `--output-format stream-json` (support is probed first; CLIs without the mode silently
-  stay on `json`, recorded as `debugStreamModeDropped` in reviewer metadata). Stream events
+  output mode switch to it so debug events arrive live instead of at process exit: Cursor and
+  Droid run with `--output-format stream-json` (support is probed first; CLIs without the mode
+  silently stay on `json`, recorded as `debugStreamModeDropped` in reviewer metadata). Claude
+  CLI always streams, so its debug output has this form in every mode. Stream events
   are rendered as compact one-line summaries — assistant text verbatim, tool activity as
   `[tool_use ...]`-style markers, reasoning/thinking content excluded — and the final
   review result is extracted from the stream so the artifact parses identically to
