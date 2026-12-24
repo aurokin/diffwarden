@@ -72,6 +72,7 @@ import { type MacosDoctorReport, runMacosDoctor } from "./core/macos.js";
 import { renderJson } from "./core/render.js";
 import {
   type ReviewReportOutputFormat,
+  assertReportDirStaysInRepo,
   resolveReportingOptions,
   writeReviewReport,
 } from "./core/reporting.js";
@@ -1013,6 +1014,13 @@ async function runReviewCli(options: ReviewCliOptions): Promise<void> {
     },
     ...(loadedConfig !== undefined ? { config: loadedConfig.config } : {}),
   });
+  if (reportingOptions.enabled && options.reportDir === undefined) {
+    await assertReportDirStaysInRepo({
+      cwd: options.cwd,
+      repoRoot: resolved.target.repo_root,
+      dir: reportingOptions.dir,
+    });
+  }
   const ndjson = options.mode === "ndjson";
   const human = options.mode === "human";
   const agent = options.mode === "agent";

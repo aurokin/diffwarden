@@ -1,5 +1,8 @@
 import type { ReviewTargetResolved } from "./schema.js";
 
+/** The path in the output example, which tells an echoed prompt from a real finding. */
+export const examplePath = "/absolute/path/to/file";
+
 export type ReviewPromptOptions = {
   focus?: string;
 };
@@ -204,7 +207,7 @@ function reviewResultInstructions(): string {
       '      "confidence_score": 0.0,',
       '      "priority": 1,',
       '      "code_location": {',
-      '        "absolute_file_path": "/absolute/path/to/file",',
+      `        "absolute_file_path": "${examplePath}",`,
       '        "line_range": { "start": 1, "end": 1 }',
       "      }",
       "    }",

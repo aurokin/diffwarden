@@ -36,8 +36,11 @@ reviewer options are the only ones it may set:
 | --- | --- |
 | `cliOptions` | `printTimeoutSeconds`, `webSearch` (not `enabled`) |
 | `sdkOptions` | `authMode`, `authSource`, `providerProfile`, `settings` |
-| `providerOptions` | `apiKeyEnv`, `provider`, `providerProfile` |
+| `providerOptions` | `apiKeyEnv` (only the provider's own, such as `OPENROUTER_API_KEY` for `openrouter`), `provider`, `providerProfile` |
 | `appServerOptions` | `mode` (only `stdio-isolated`), `reviewMode`, `webSearch` (not `enabled`) |
+
+Model and provider names may contain only letters, digits, and `_ . @ / : + ~ [ ] -`. Reports stay
+inside the repository, even when a directory in it is a symbolic link.
 
 Anything else, such as `executable`, `agent`, `codexHome`, `authPath`, or `baseUrlEnv`, stops the
 run with exit code `2` and names the option. Those settings can start a program, redirect a

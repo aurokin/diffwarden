@@ -3,8 +3,9 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { mergeResolutionMetadataRecords } from "../adapters/metadata.js";
+import { isPathInside, pathIsInsideReviewWorkspace } from "../adapters/workspace-paths.js";
 import type { DiffwardenConfig } from "./config.js";
-import { invalidCli } from "./errors.js";
+import { invalidCli, invalidConfig } from "./errors.js";
 import type {
   ReviewArtifact,
   ReviewArtifactFinding,
@@ -258,6 +259,21 @@ export function resolveReportingOptions(options: {
     scope,
     mode,
   };
+}
+
+/** A link committed to the repository must not send reports somewhere else on the machine. */
+export async function assertReportDirStaysInRepo(options: {
+  cwd: string;
+  repoRoot: string;
+  dir: string;
+}): Promise<void> {
+  const { cwd, repoRoot, dir } = options;
+  const looksInside = [cwd, repoRoot].some((root) => isPathInside(path.resolve(root), dir));
+  if (looksInside && !(await pathIsInsideReviewWorkspace([repoRoot, cwd], dir))) {
+    throw invalidConfig(
+      `The report directory ${dir} leads outside the repository through a symbolic link. Pass --report-dir with the real path if that is intended.`,
+    );
+  }
 }
 
 export async function writeReviewReport(

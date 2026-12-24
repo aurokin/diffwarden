@@ -1,3 +1,4 @@
+import { examplePath } from "./prompt.js";
 import {
   type ParseMode,
   type ReviewArtifactResult,
@@ -47,8 +48,13 @@ export function parseReviewOutput(input: ParseReviewOutputInput): ParseReviewOut
   });
   // The last review is the final answer, unless it is empty and an earlier one is not: that is
   // what quoting a review-shaped fixture from the repository looks like, and it must not erase
-  // the findings.
-  const review = reviews.filter(({ findings }) => findings.length > 0).at(-1) ?? reviews.at(-1);
+  // the findings. The prompt's own example, echoed back, does not count as findings.
+  const review =
+    reviews
+      .filter(({ findings }) =>
+        findings.some((finding) => finding.code_location.absolute_file_path !== examplePath),
+      )
+      .at(-1) ?? reviews.at(-1);
   if (review !== undefined) {
     return buildParsedResult(review, "extracted-json", input.text);
   }

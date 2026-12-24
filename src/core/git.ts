@@ -33,7 +33,8 @@ const patchFormatArgs = [
  * the reviewed repository, and its `ignore = all` would hide a submodule update.
  */
 const changeDetectionArgs = ["--find-renames", "--ignore-submodules=untracked"] as const;
-const attributeQueryBatch = 500;
+/** Windows limits a command line to 32,767 characters. */
+const attributeQueryCharacters = 24_000;
 
 export type ResolvedDiff = {
   target: ReviewTargetResolved;
@@ -343,11 +344,12 @@ async function hiddenContentWarnings(
   git: GitRunner,
 ): Promise<string[]> {
   const hidden: string[] = [];
-  for (let index = 0; index < files.length; index += attributeQueryBatch) {
-    const batch = files.slice(index, index + attributeQueryBatch);
-    const fields = (
-      (await tryGit(git, repoRoot, ["check-attr", "-z", "diff", "--", ...batch])) ?? ""
-    ).split("\0");
+  for (const batch of batchesByLength(files, attributeQueryCharacters)) {
+    const output = await tryGit(git, repoRoot, ["check-attr", "-z", "diff", "--", ...batch]);
+    if (output === undefined) {
+      return ["Git could not read .gitattributes, so changes it hides may be missing."];
+    }
+    const fields = output.split("\0");
     for (let field = 0; field + 2 < fields.length; field += 3) {
       if (fields[field + 2] === "unset") {
         hidden.push(fields[field] ?? "");
@@ -362,6 +364,20 @@ async function hiddenContentWarnings(
   return [
     `Contents not shown to reviewers, because .gitattributes marks them -diff or binary: ${shown}${rest}`,
   ];
+}
+
+function batchesByLength(values: readonly string[], limit: number): string[][] {
+  const batches: string[][] = [];
+  let length = Number.POSITIVE_INFINITY;
+  for (const value of values) {
+    if (length + value.length + 3 > limit) {
+      batches.push([]);
+      length = 0;
+    }
+    batches.at(-1)?.push(value);
+    length += value.length + 3;
+  }
+  return batches;
 }
 
 /** Git follows a link named on the --no-index command line, so describe the link itself. */

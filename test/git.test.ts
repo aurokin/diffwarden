@@ -244,6 +244,26 @@ describe("resolveGitTarget", () => {
     ]);
   });
 
+  it("checks attributes in batches that fit a Windows command line", async () => {
+    const files = Array.from({ length: 1_000 }, (_, index) => `${"d".repeat(60)}/${index}.txt`);
+    const queries: string[][] = [];
+    const resolved = await resolveGitTarget("/repo", parseTargetSpec("commit:abc"), {
+      runGit: async (_cwd, args) => {
+        if (args[0] === "check-attr") {
+          const batch = args.slice(4);
+          queries.push(args);
+          return batch.map((file) => `${file}\0diff\0unset\0`).join("");
+        }
+        if (args.includes("rev-list")) return "commit parent";
+        return args.includes("--name-only") ? files.join("\0") : "/repo";
+      },
+    });
+
+    expect(queries.flatMap((args) => args.slice(4))).toEqual(files);
+    expect(Math.max(...queries.map((args) => args.join(" ").length))).toBeLessThan(32_000);
+    expect(resolved.warnings).toEqual([expect.stringContaining("and 995 more")]);
+  });
+
   it("ignores diff settings that change context or rename detection", async () => {
     const repo = createRepo();
     writeFileSync(path.join(repo, "tracked.txt"), "1\n2\n3\n4\n5\n");

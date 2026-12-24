@@ -201,7 +201,10 @@ const projectReviewerOptions: Record<
   "cliOptions" | "sdkOptions" | "providerOptions" | "appServerOptions",
   Record<string, OptionRule>
 > = {
-  cliOptions: { printTimeoutSeconds: true, webSearch: codexWebSearchRule },
+  cliOptions: {
+    printTimeoutSeconds: (value) => typeof value === "number",
+    webSearch: codexWebSearchRule,
+  },
   sdkOptions: { authMode: true, authSource: true, providerProfile: true, settings: true },
   providerOptions: { apiKeyEnv: true, provider: true, providerProfile: true },
   appServerOptions: {
@@ -211,9 +214,33 @@ const projectReviewerOptions: Record<
   },
 };
 
+/**
+ * These reach engine command lines, and Windows starts `.cmd` shims through a shell. A leading dash
+ * could also turn a value into a flag.
+ */
+const safeProjectNamePattern = /^[\w@][\w.@/:+~[\]-]*$/;
+
+/** A free choice of variable would let a project send any secret to the provider it names. */
+function isProviderApiKeyEnv(name: unknown, provider: string | undefined): boolean {
+  return (
+    provider !== undefined &&
+    name === `${provider.toUpperCase().replaceAll(/[^A-Z0-9]+/g, "_")}_API_KEY`
+  );
+}
+
 function projectConfigRefusals(config: DiffwardenConfig): string[] {
   const refusals: string[] = [];
   for (const reviewer of config.reviewers ?? []) {
+    for (const key of ["model", "fallbackModel", "provider"] as const) {
+      const value = reviewer[key];
+      if (value !== undefined && !safeProjectNamePattern.test(value)) {
+        refusals.push(`reviewer "${reviewer.id}" ${key} with unusual characters`);
+      }
+    }
+    const apiKeyEnv = reviewer.providerOptions?.apiKeyEnv;
+    if (apiKeyEnv !== undefined && !isProviderApiKeyEnv(apiKeyEnv, reviewer.provider)) {
+      refusals.push(`reviewer "${reviewer.id}" providerOptions.apiKeyEnv for another provider`);
+    }
     for (const [group, rules] of Object.entries(projectReviewerOptions)) {
       const options = reviewer[group as keyof typeof projectReviewerOptions] ?? {};
       for (const [key, value] of Object.entries(options)) {

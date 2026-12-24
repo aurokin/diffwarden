@@ -452,6 +452,18 @@ describe("project config limits", () => {
       { id: "r", engine: "pi", provider: "x", providerOptions: { baseUrlEnv: "npm_package_url" } },
       "providerOptions.baseUrlEnv",
     ],
+    [
+      {
+        id: "r",
+        engine: "pi",
+        provider: "openrouter",
+        providerOptions: { apiKeyEnv: "GITHUB_TOKEN" },
+      },
+      "providerOptions.apiKeyEnv",
+    ],
+    [{ id: "r", engine: "copilot", transport: "cli", model: "gpt&calc.exe" }, "model"],
+    [{ id: "r", engine: "pi", provider: "%PATH%" }, "provider"],
+    [{ id: "r", engine: "claude", model: "opus", fallbackModel: "--settings=x" }, "fallbackModel"],
   ])("refuses %j", async (entry, option) => {
     root = mkdtempSync(path.join(tmpdir(), "diffwarden-config-"));
     writeConfig(root, { reviewers: [entry] });
@@ -490,13 +502,21 @@ describe("project config limits", () => {
             reviewMode: "structured",
           },
         },
+        { id: "c", engine: "claude", model: "us.anthropic.claude-opus-5-6-v1:0[1m]" },
+        {
+          id: "p",
+          engine: "pi",
+          provider: "vercel-ai-gateway",
+          model: "@cf/openai/gpt-6~latest",
+          providerOptions: { apiKeyEnv: "VERCEL_AI_GATEWAY_API_KEY" },
+        },
       ],
       reporting: { enabled: true, dir: "..reports/diffwarden" },
     });
 
     await expect(
       loadDiffwardenConfig({ cwd: root, repoRoot: root, env: {} }),
-    ).resolves.toHaveProperty("config.reviewers.length", 1);
+    ).resolves.toHaveProperty("config.reviewers.length", 3);
   });
 
   it("does not limit the user config, even when found from inside its own repository", async () => {

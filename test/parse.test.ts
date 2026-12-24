@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parseReviewOutput } from "../src/core/parse.js";
+import { buildReviewPrompt } from "../src/core/prompt.js";
 import type { ReviewResult } from "../src/core/schema.js";
 
 const validReviewResult: ReviewResult = {
@@ -108,6 +109,29 @@ describe("parseReviewOutput", () => {
     });
 
     expect(parsed.result.findings).toHaveLength(1);
+  });
+
+  it("keeps a clean final review after an echoed prompt", () => {
+    const prompt = buildReviewPrompt(
+      {
+        kind: "custom",
+        repo_root: "/repo",
+        head_sha: "head",
+        instructions: "Review",
+        diff_command: "custom instructions",
+        changed_files: [],
+      },
+      "",
+    );
+    const clean = {
+      findings: [],
+      overall_correctness: "patch is correct",
+      overall_explanation: "Final review.",
+      overall_confidence_score: 0.9,
+    };
+    const parsed = parseReviewOutput({ text: `${prompt}\n${JSON.stringify(clean)}` });
+
+    expect(parsed.result.overall_explanation).toBe("Final review.");
   });
 
   it("gives up quickly on text full of unclosed braces", () => {
