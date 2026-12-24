@@ -241,6 +241,7 @@ function killChildProcess(child: ChildProcessWithoutNullStreams, signal: NodeJS.
   child.kill(signal);
 }
 
+/** Always absolute, because some CLIs start in a directory other than the current one. */
 export async function resolveExecutable(
   executable: string,
   env: NodeJS.ProcessEnv | undefined,
@@ -249,7 +250,7 @@ export async function resolveExecutable(
     for (const candidate of executableSearchNames(executable, env)) {
       try {
         await assertExecutable(candidate);
-        return candidate;
+        return path.resolve(candidate);
       } catch {
         // Keep searching PATHEXT candidates on Windows.
       }
@@ -267,7 +268,7 @@ export async function resolveExecutable(
       const candidate = path.join(directory, executableName);
       try {
         await assertExecutable(candidate);
-        return candidate;
+        return path.resolve(candidate);
       } catch {
         // Keep searching PATH.
       }
