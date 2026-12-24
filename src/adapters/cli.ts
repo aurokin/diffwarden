@@ -5,6 +5,7 @@ import path from "node:path";
 import { invalidCli, missingRequirement, reviewerFailed } from "../core/errors.js";
 import { antigravityTranscriptDebugCapture } from "./antigravity-transcript.js";
 import { assertAntigravityExecutableSupportsReviewPolicy } from "./antigravity.js";
+import { unsupportedCliEffortMessage } from "./capabilities.js";
 import { claudeCliStdin } from "./claude-cli.js";
 import { claudeCliReviewPolicyCliFlags, claudeReviewEnv } from "./claude-tool-policy.js";
 import {
@@ -1263,7 +1264,7 @@ function validateSupportedCliOverrides(engine: CliEngine, reviewer: ReviewReview
     throw invalidCli(`${engine} CLI transport does not support per-run model overrides`);
   }
   if (!capability.supportsEffort && reviewer.effort !== undefined) {
-    throw invalidCli(`${engine} CLI transport does not support per-run effort overrides`);
+    throw invalidCli(unsupportedCliEffortMessage(engine, capability));
   }
 }
 

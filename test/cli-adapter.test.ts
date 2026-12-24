@@ -2439,6 +2439,18 @@ describe("cli adapter streaming debug output", () => {
     },
   );
 
+  it("tells Cursor CLI users how to choose an effort variant", async () => {
+    const harness = createHarness("cursor");
+    const reviewer = createReviewer("cursor", harness.executable, { effort: "high" });
+
+    await expect(
+      createCliAdapter("cursor").run(createInput(reviewer, harness)),
+    ).rejects.toMatchObject({
+      code: "invalid_cli",
+      message: expect.stringContaining("cursor-agent models"),
+    });
+  });
+
   it("keeps the Cursor invocation byte-identical when capture is not streaming", async () => {
     const harness = createHarness("cursor");
     const adapter = createCliAdapter("cursor");

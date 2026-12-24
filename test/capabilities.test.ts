@@ -216,6 +216,7 @@ describe("reviewerCapabilities", () => {
     });
     expect(getTransportCapability("cursor", "cli")).toMatchObject({
       defaultExecutable: "cursor-agent",
+      effortAlternative: expect.stringContaining("cursor-agent models"),
       supportsEffort: false,
       captureMode: "text",
       readonlyCapability: "prompt-only",

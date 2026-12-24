@@ -1,5 +1,6 @@
 import { invalidCli } from "../core/errors.js";
 import { claudeReviewTools } from "./claude-tool-policy.js";
+import { cursorCliEffortAlternative } from "./cursor-policy.js";
 import type { ReviewAdapterOutput, ReviewReviewerConfig } from "./types.js";
 
 export const reviewerSdkValues = [
@@ -31,6 +32,8 @@ export type ReviewerTransportCapability = {
   sdkPackage?: string;
   supportsModel: boolean;
   supportsEffort: boolean;
+  /** What to do instead when effort is unsupported; appended to the rejection. */
+  effortAlternative?: string;
   /** Effort diffwarden passes when the reviewer configuration leaves effort unset. */
   defaultEffort?: string;
   /** Whether diffwarden can deliver its stable review contract as the engine's system prompt. */
@@ -110,7 +113,7 @@ const reviewerCapabilityDefinitions = {
         supported: true,
         sdkPackage: "@cursor/sdk",
         supportsModel: true,
-        supportsEffort: false,
+        supportsEffort: true,
         // Via Cursor.models.list with CURSOR_API_KEY.
         supportsModelCatalog: true,
         captureMode: "text",
@@ -122,6 +125,7 @@ const reviewerCapabilityDefinitions = {
         defaultExecutable: "cursor-agent",
         supportsModel: true,
         supportsEffort: false,
+        effortAlternative: cursorCliEffortAlternative,
         // Via `cursor-agent models` under the CLI's own delegated login.
         supportsModelCatalog: true,
         captureMode: "text",
@@ -486,6 +490,14 @@ export function reviewerLimitCapabilityErrors(reviewer: {
   return errors;
 }
 
+export function unsupportedCliEffortMessage(
+  engine: ReviewerSdk,
+  capability: ReviewerTransportCapability,
+): string {
+  const hint = capability.effortAlternative;
+  return `${engine} CLI transport does not support per-run effort overrides${hint === undefined ? "" : `; ${hint}`}`;
+}
+
 export function validateReviewerCapabilityOverrides(
   reviewer: ReviewReviewerConfig,
 ): ReviewReviewerConfig {
@@ -510,7 +522,7 @@ export function validateReviewerCapabilityOverrides(
   }
 
   if (capability.supportsEffort !== true && reviewer.effort !== undefined) {
-    throw invalidCli(`${reviewer.sdk} CLI transport does not support per-run effort overrides`);
+    throw invalidCli(unsupportedCliEffortMessage(reviewer.sdk, capability));
   }
 
   if (

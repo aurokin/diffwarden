@@ -40,6 +40,12 @@ export function cursorCliReviewPrompt(prompt: string, repositoryPath: string): s
   ].join("\n");
 }
 
+// cursor-agent only accepts a --model value that exactly matches a listed id or a complete variant
+// string. A partial override such as `id[effort=high]` exits with "Cannot use this model" when the
+// model has other parameters, and the CLI's listing does not expose parameters to complete it.
+export const cursorCliEffortAlternative =
+  "set model to the variant you want instead, either an id from `cursor-agent models` or a complete variant such as 'claude-opus-4-8[context=1m,effort=high,fast=false]', or use the sdk transport";
+
 /**
  * Help-text support probe for cursor-agent's native stream output mode. The
  * help output enumerates the --output-format values (live capture 2026-07-15:

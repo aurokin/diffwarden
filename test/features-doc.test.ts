@@ -66,13 +66,7 @@ describe("feature matrix docs", () => {
         }
 
         expect(row["Model override"]).toBe(capability.supportsModel ? "yes" : "no");
-        expect(row["Effort override"]).toBe(
-          sdk === "cursor" && capability.transport === "sdk"
-            ? "ignored"
-            : capability.supportsEffort
-              ? "yes"
-              : "no",
-        );
+        expect(row["Effort override"]).toBe(capability.supportsEffort ? "yes" : "no");
         expect(row["Read-only capability"]).toBe(capability.readonlyCapability);
         expect(row["Capture mode"]).toContain(documentedCaptureModeNeedle(capability.captureMode));
       }

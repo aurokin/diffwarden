@@ -310,7 +310,7 @@ Pi effort handling is the reference implementation:
 - Pi's `getSupportedThinkingLevels()` and `clampThinkingLevel()` in `/Users/auro/code/upstream/pi-mono/packages/ai/src/models.ts` compute model-supported levels and map unsupported requests to a nearby supported value.
 - `diffwarden` passes Pi profiles a requested thinking level, clamps it through model metadata, sends the effective `thinkingLevel`, and records requested/effective/supported effort metadata. Provider-specific effort tables must stay inside the adapter/SDK metadata path.
 - Claude maps `off` to disabled thinking, or to `low` (recorded as `thinkingOff: "model-unsupported"`) on models that always think, and `minimal` to native `low`; `low`, `medium`, `high`, `xhigh`, and `max` pass through natively. SDK preflight resolves `xhigh`/`max` against the model catalog's `supportedEffortLevels` and substitutes within the top tier when the model exposes only one of the two (for example `xhigh` resolves to `max` on models that list only `max`); the CLI transport has no catalog access and passes the requested level through, leaving unsupported-level resolution to the platform. Adapter metadata records both requested and effective values.
-- Cursor reports effort as `ignored` with the requested value because the current Cursor SDK path does not expose a concrete reasoning-control option.
+- Cursor SDK sends effort through the model's catalog parameter and rejects levels the parameter does not list. Models without one report effort as `ignored`.
 
 ### 5.4 Fallback model and run limits (Claude)
 
@@ -1332,7 +1332,7 @@ The public `effort` vocabulary follows Pi thinking levels plus Claude's top tier
 
 - Pi: treat `max` as `xhigh`, clamp the requested level through model metadata, send the effective `thinkingLevel`, and record requested/effective/supported effort metadata.
 - Claude: `off` disables thinking where the model allows it and otherwise runs as `low`; `minimal` maps to `low`; `low` through `max` pass through natively, with SDK preflight substituting within the top tier (`xhigh`/`max`) when the model catalog exposes only one of the two.
-- Cursor: record the requested value as ignored until the SDK exposes an effort control.
+- Cursor: match the requested level to the model's effort parameter; reject unlisted levels, and record the value as ignored for models without the parameter.
 - Droid: omit `off`, map `minimal` to `low`, and pass other supported values through as `specModeReasoningEffort` for spec-mode reviews.
 
 ## 16. Security and side effects
@@ -1381,7 +1381,7 @@ Each adapter must document its read-only capability level:
 
 The CLI should surface this in verbose output and ReviewArtifact metadata once adapter capability reporting exists.
 
-Cursor SDK local mode is `tool-restricted` with SDK 1.0.31. Diffwarden uses Cursor plan
+Cursor SDK local mode is `tool-restricted`. Diffwarden uses Cursor plan
 mode, sandbox options, auto-review, empty setting sources, no MCP servers, an ephemeral
 local store, and a `read`/`grep`/`glob`/`ls` tool allowlist. Cursor CLI remains `prompt-only`.
 
@@ -1547,7 +1547,7 @@ Deliverables:
 Resolved design decisions:
 
 - Reviewer spec grammar: use `engine[:profile]` for v1. Inline model/provider expressions are deferred.
-- Public effort mappings: Pi clamps through model metadata, Claude maps to native effort/thinking controls, and Cursor records effort as ignored until the SDK exposes a concrete control.
+- Public effort mappings: Pi clamps through model metadata, Claude maps to native effort/thinking controls, and Cursor uses the model's catalog effort parameter.
 - Multi-reviewer deduplication: exact file, exact line range, exact priority, and normalized-title match only. Do not fuzzy-merge findings in v1.
 - Adapter shape: adapters run SDKs and capture output; core code owns prompt assembly, parsing, validation, rendering, and aggregation.
 - Cursor sequencing: prove local SDK execution and terminal text capture first; then add a local `review_output` custom tool with streamed `tool_call` capture as the preferred structured-output upgrade, based on `@cursor/sdk@1.0.18` exposing custom tools, MCP config, and tool-call events but no native JSON-schema output option.

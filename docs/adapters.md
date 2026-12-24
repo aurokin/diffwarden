@@ -175,7 +175,7 @@ Current SDK coverage:
 
 | Adapter | Model resolution | Effort resolution |
 | --- | --- | --- |
-| Cursor SDK | Preflight resolves aliases through `Cursor.models.list`; run output prefers the SDK result model. | Requested effort is reported as unsupported because the SDK path does not expose an effort control. |
+| Cursor SDK | Preflight resolves aliases through `Cursor.models.list`; run output prefers the SDK result model. | Sends effort through the model's own effort parameter from `Cursor.models.list` and rejects levels that parameter does not list. Models without one report the request as unsupported. |
 | Claude SDK | Reports the model that answered (`provider-result`), or the model Diffwarden passes to the SDK before the run, using `sonnet` when no override is configured. | Maps public effort values to Claude native effort. `off` disables thinking where the model allows it and otherwise runs as `low`. |
 | Pi SDK | Reports the selected authenticated provider/model from Pi's model registry. | Reports the requested and clamped Pi thinking level. |
 | Droid SDK | Reads the effective spec-mode model from `session.settings`. | Reads the effective spec-mode reasoning effort from `session.settings`. |
@@ -405,6 +405,18 @@ With no setting sources, the repository's `.cursor` and `.claude` hooks, MCP ser
 are not loaded. The SDK exposes tool allowlisting. Diffwarden allows only `read`, `grep`,
 `glob`, and `ls`, excluding shell, writes, MCP, and delegation, and reports
 `tool-restricted` read-only capability. Terminal SDK errors retain their message and code.
+
+Effort is a per-model catalog parameter. Diffwarden starts from the model's default variant,
+replaces only effort, and fails before starting an agent when the model does not list the level.
+
+The CLI transport must pass `--trust` to run headless, and a trusted workspace runs the
+repository's own hooks (`.cursor/hooks.json`, `.claude/settings.json`) and its local
+`typescript-language-server`. Diffwarden therefore starts `cursor-agent` in an empty temporary
+workspace, adds the repository with `--add-dir`, and points `CURSOR_DATA_DIR` at a temporary
+directory so that trust is not remembered. The temporary directory must be outside the
+repository. The CLI has no separate effort option: set `model` to an id from
+`cursor-agent models`, or to a complete variant such as
+`claude-opus-4-8[context=1m,effort=high,fast=false]`. A partial variant is rejected by the CLI.
 
 If Cursor reports that local SDK sandboxing is unsupported on the host, Diffwarden classifies the
 reviewer as an environment failure and does not retry unsandboxed. Fix or remove the local Cursor
