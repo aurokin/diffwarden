@@ -35,6 +35,7 @@ export function parseTargetSpec(target: string): ReviewTargetSpec {
     if (branch.length === 0) {
       throw invalidCli("Invalid target: base target requires a branch, for example base:main");
     }
+    assertRevision(branch);
 
     return {
       kind: "base",
@@ -49,6 +50,7 @@ export function parseTargetSpec(target: string): ReviewTargetSpec {
     if (sha.length === 0) {
       throw invalidCli("Invalid target: commit target requires a SHA, for example commit:abc123");
     }
+    assertRevision(sha);
 
     return {
       kind: "commit",
@@ -74,4 +76,11 @@ export function parseTargetSpec(target: string): ReviewTargetSpec {
   }
 
   throw invalidCli(`Invalid target: ${target}`);
+}
+
+/** Git never allows ref names that start with "-", and would read one as an option. */
+function assertRevision(revision: string): void {
+  if (revision.startsWith("-")) {
+    throw invalidCli(`Invalid target: not a Git revision: ${revision}`);
+  }
 }

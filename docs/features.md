@@ -123,6 +123,17 @@ Diff-backed targets (`uncommitted`, `base:<branch>`, and `commit:<sha>`) collect
 populate `changed_files`, embed the patch in the reviewer prompt, and validate findings
 against the changed files and changed-line ranges.
 
+Patches do not depend on your Git configuration: external diff drivers, text conversion,
+color, and custom path prefixes are ignored.
+
+- `base:<branch>` compares `HEAD` with its merge base. When the local branch is behind its
+  upstream, or exists only on `origin`, the remote-tracking branch is used and reported as
+  `base_comparison_ref`.
+- `commit:<sha>` and `base:<branch>` fail with a fetch hint when a shallow clone lacks the
+  history they need.
+- `uncommitted` skips untracked nested Git repositories and reports each one as a warning.
+- A target without changes still runs, with a warning in the result.
+
 Focused reviews add repeatable `--focus <text>` instruction lanes on top of one diff-backed
 target. Diffwarden resolves the target once, reuses the same patch and changed-file metadata
 for every lane, and keeps changed-line validation enabled. The normal overview lane runs by

@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { parseChangedLineRanges } from "../src/core/diff.js";
 import { resolveGitTarget } from "../src/core/git.js";
 import { parseTargetSpec } from "../src/core/target.js";
 
@@ -75,7 +76,161 @@ describe("resolveGitTarget", () => {
     expect(resolved.diff).toContain("feature.txt");
     expect(resolved.diff).not.toContain("main.txt");
   });
+
+  it.each([
+    ["diff.external", "true"],
+    ["color.ui", "always"],
+    ["diff.noprefix", "true"],
+    ["diff.mnemonicPrefix", "true"],
+    ["diff.srcPrefix", "old/"],
+    ["diff.dstPrefix", "new/"],
+  ])("resolves the same patch when the user sets %s=%s", async (key, value) => {
+    const repo = createRepo();
+    commitOnFeature(repo, { "tracked.txt": "initial\nadded\n", "café.txt": "crème\n" });
+    const expected = await resolveGitTarget(repo, parseTargetSpec("base:main"));
+    git(repo, ["config", key, value]);
+
+    const resolved = await resolveGitTarget(repo, parseTargetSpec("base:main"));
+
+    expect(resolved).toEqual(expected);
+    expect(resolved.target.changed_files).toEqual(["café.txt", "tracked.txt"]);
+    expect(parseChangedLineRanges(resolved.diff)).toEqual({
+      "café.txt": [{ start: 1, end: 1 }],
+      "tracked.txt": [{ start: 2, end: 2 }],
+    });
+  });
+
+  it("ignores textconv drivers so the patch shows real file content", async () => {
+    const repo = createRepo();
+    writeFileSync(path.join(repo, ".gitattributes"), "*.txt diff=upper\n");
+    git(repo, ["config", "diff.upper.textconv", "wc -c"]);
+    writeFileSync(path.join(repo, "tracked.txt"), "changed\n");
+
+    const resolved = await resolveGitTarget(repo, parseTargetSpec("uncommitted"));
+
+    expect(resolved.diff).toContain("+changed");
+  });
+
+  it("matches untracked files with unusual names to their changed lines", async () => {
+    const repo = createRepo();
+    const names = ["with space.txt", 'quo"te\\back.txt', "tab\there.txt", "naïve.txt"];
+    for (const name of names) {
+      writeFileSync(path.join(repo, name), "one\ntwo\n");
+    }
+
+    const resolved = await resolveGitTarget(repo, parseTargetSpec("uncommitted"));
+
+    expect(resolved.target.changed_files).toEqual([...names].sort());
+    expect(parseChangedLineRanges(resolved.diff)).toEqual(
+      Object.fromEntries(names.map((name) => [name, [{ start: 1, end: 2 }]])),
+    );
+  });
+
+  it("warns about untracked nested repositories instead of dropping them silently", async () => {
+    const repo = createRepo();
+    const nested = path.join(repo, "nested");
+    mkdirSync(nested);
+    git(nested, ["init", "-b", "main"]);
+    writeFileSync(path.join(nested, "inner.txt"), "inner\n");
+
+    const resolved = await resolveGitTarget(repo, parseTargetSpec("uncommitted"));
+
+    expect(resolved.target.changed_files).toEqual([]);
+    expect(resolved.warnings).toEqual([
+      "Untracked nested Git repository was not reviewed: nested/",
+      "The target has no changes to review.",
+    ]);
+  });
+
+  it("compares against the upstream when the local base branch is behind it", async () => {
+    const { repo, origin } = createClonedRepo();
+    const other = cloneRepo(origin);
+    writeFileSync(path.join(other, "theirs.txt"), "theirs\n");
+    git(other, ["add", "."]);
+    git(other, ["commit", "-m", "theirs"]);
+    git(other, ["push", "origin", "main"]);
+    git(repo, ["fetch"]);
+    git(repo, ["checkout", "--no-track", "-b", "feature", "origin/main"]);
+    writeFileSync(path.join(repo, "mine.txt"), "mine\n");
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-m", "mine"]);
+
+    const resolved = await resolveGitTarget(repo, parseTargetSpec("base:main"));
+
+    expect(resolved.target.changed_files).toEqual(["mine.txt"]);
+    expect(resolved.target).toMatchObject({
+      base_ref: "main",
+      base_comparison_ref: "origin/main",
+    });
+  });
+
+  it("resolves a base branch that only exists on origin", async () => {
+    const { repo } = createClonedRepo();
+    git(repo, ["checkout", "-b", "feature"]);
+    git(repo, ["branch", "-D", "main"]);
+    writeFileSync(path.join(repo, "mine.txt"), "mine\n");
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-m", "mine"]);
+
+    const resolved = await resolveGitTarget(repo, parseTargetSpec("base:main"));
+
+    expect(resolved.target.changed_files).toEqual(["mine.txt"]);
+    expect(resolved.target.base_comparison_ref).toBe("origin/main");
+    await expect(resolveGitTarget(repo, parseTargetSpec("base:missing"))).rejects.toThrow(
+      "base ref not found: missing",
+    );
+  });
+
+  it("refuses shallow history instead of reviewing the whole tree", async () => {
+    const source = createRepo();
+    commitOnFeature(source, { "feature.txt": "feature\n" });
+    const shallow = cloneRepo(source, ["--depth", "1", "--no-single-branch"]);
+
+    await expect(resolveGitTarget(shallow, parseTargetSpec("commit:HEAD"))).rejects.toThrow(
+      "shallow clone",
+    );
+    await expect(resolveGitTarget(shallow, parseTargetSpec("base:main"))).rejects.toThrow(
+      "No common ancestor",
+    );
+  });
+
+  it("reviews the commit behind an annotated tag and a real root commit", async () => {
+    const repo = createRepo();
+    const root = git(repo, ["rev-parse", "HEAD"]);
+    git(repo, ["tag", "-a", "v1", "-m", "v1"]);
+
+    const resolved = await resolveGitTarget(repo, parseTargetSpec("commit:v1"));
+
+    expect(resolved.target.commit_sha).toBe(root);
+    expect(resolved.target.changed_files).toEqual(["tracked.txt"]);
+    expect(resolved.diff).toContain("+initial");
+  });
 });
+
+function commitOnFeature(repo: string, files: Record<string, string>): void {
+  git(repo, ["checkout", "-b", "feature"]);
+  for (const [name, content] of Object.entries(files)) {
+    writeFileSync(path.join(repo, name), content);
+  }
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "feature"]);
+}
+
+function createClonedRepo(): { repo: string; origin: string } {
+  const origin = mkdtempSync(path.join(tmpdir(), "diffwarden-origin-"));
+  repos.push(origin);
+  git(origin, ["clone", "--bare", createRepo(), "."]);
+  return { origin, repo: cloneRepo(origin) };
+}
+
+function cloneRepo(source: string, args: string[] = []): string {
+  const repo = mkdtempSync(path.join(tmpdir(), "diffwarden-clone-"));
+  repos.push(repo);
+  git(repo, ["clone", ...args, `file://${source}`, "."]);
+  git(repo, ["config", "user.email", "test@example.com"]);
+  git(repo, ["config", "user.name", "Test User"]);
+  return repo;
+}
 
 function createRepo(): string {
   const repo = mkdtempSync(path.join(tmpdir(), "diffwarden-"));

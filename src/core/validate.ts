@@ -109,11 +109,22 @@ function validateCustomFindingLocations(
 }
 
 function normalizeFindingPath(filePath: string, target: ReviewTargetResolved): string {
-  if (path.isAbsolute(filePath)) {
-    return path.relative(target.repo_root, filePath);
+  if (!path.isAbsolute(filePath)) {
+    return path.normalize(filePath);
   }
 
-  return filePath;
+  const relativePath = path.relative(target.repo_root, filePath);
+  if (isPathInside(filePath, target.repo_root)) {
+    return relativePath;
+  }
+  // Git reports the real repository root, while a reviewer may answer through a symlink to it
+  // (macOS /tmp versus /private/tmp).
+  try {
+    const realPath = path.join(realpathSync(path.dirname(filePath)), path.basename(filePath));
+    return path.relative(target.repo_root, realPath);
+  } catch {
+    return relativePath;
+  }
 }
 
 function resolveFindingPath(filePath: string, repoRoot: string): string {

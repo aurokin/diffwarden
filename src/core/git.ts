@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process";
-import path from "node:path";
 import { promisify } from "node:util";
 import { invalidCli } from "./errors.js";
 import type { ReviewTargetResolved } from "./schema.js";
@@ -8,10 +7,29 @@ import type { ReviewTargetSpec } from "./target.js";
 const execFileAsync = promisify(execFile);
 const repoLocalReportExclude = ".diffwarden/reports/**";
 const repoLocalReportExcludeForShell = "'.diffwarden/reports/**'";
+const untrackedDiffConcurrency = 16;
+const gitMaxOutputBytes = 50 * 1024 * 1024;
+
+/**
+ * Patch output must not depend on the user's Git configuration: an external diff driver replaces
+ * the patch entirely (difftastic prints prose, others print nothing), color codes and custom
+ * prefixes defeat changed-line parsing, and quoted paths never match a reviewer's file paths.
+ */
+const gitConfigArgs = ["-c", "core.quotePath=false"] as const;
+const patchFormatArgs = [
+  "--no-ext-diff",
+  "--no-textconv",
+  "--no-color",
+  "--submodule=short",
+  "--src-prefix=a/",
+  "--dst-prefix=b/",
+] as const;
 
 export type ResolvedDiff = {
   target: ReviewTargetResolved;
   diff: string;
+  /** Conditions that narrow what was reviewed; surfaced as artifact warnings. */
+  warnings?: string[];
 };
 
 export type GitRunner = (
@@ -65,34 +83,41 @@ async function resolveUncommittedTarget(
   headSha: string,
   git: GitRunner,
 ): Promise<ResolvedDiff> {
-  const [stagedDiff, unstagedDiff, untrackedText, changedText] = await Promise.all([
-    git(repoRoot, ["diff", "--staged"]),
-    git(repoRoot, ["diff"]),
+  const [stagedDiff, unstagedDiff, untrackedText, changedFiles] = await Promise.all([
+    gitPatch(repoRoot, ["diff", "--staged"], git),
+    gitPatch(repoRoot, ["diff"], git),
     git(repoRoot, [
+      ...gitConfigArgs,
       "ls-files",
+      "-z",
       "--others",
       "--exclude-standard",
       `--exclude=${repoLocalReportExclude}`,
     ]),
-    git(repoRoot, ["diff", "--name-only", "HEAD"]),
+    gitChangedFiles(repoRoot, ["diff"], ["HEAD"], git),
   ]);
-  const untrackedFiles = lines(untrackedText);
-  const untrackedDiffs = await Promise.all(
-    untrackedFiles.map((file) => diffUntrackedFile(repoRoot, file, git)),
+  const untracked = nulSeparated(untrackedText);
+  // Git lists an untracked nested repository as one "dir/" entry and cannot diff it.
+  const nestedRepos = untracked.filter((file) => file.endsWith("/"));
+  const untrackedFiles = untracked.filter((file) => !file.endsWith("/"));
+  const untrackedDiffs = await mapWithConcurrency(
+    untrackedFiles,
+    untrackedDiffConcurrency,
+    (file) => diffUntrackedFile(repoRoot, file, git),
   );
-  const changedFiles = uniqueSorted([...lines(changedText), ...untrackedFiles]);
   const diff = [stagedDiff, unstagedDiff, ...untrackedDiffs].filter(Boolean).join("\n");
 
-  return {
+  return resolvedDiff(
     diff,
-    target: {
+    {
       kind: "uncommitted",
       repo_root: repoRoot,
       head_sha: headSha,
       diff_command: `git diff --staged && git diff && git ls-files --others --exclude-standard --exclude=${repoLocalReportExcludeForShell}`,
-      changed_files: changedFiles,
+      changed_files: uniqueSorted([...changedFiles, ...untrackedFiles]),
     },
-  };
+    nestedRepos.map((dir) => `Untracked nested Git repository was not reviewed: ${dir}`),
+  );
 }
 
 async function resolveBaseTarget(
@@ -101,24 +126,75 @@ async function resolveBaseTarget(
   headSha: string,
   git: GitRunner,
 ): Promise<ResolvedDiff> {
-  const mergeBase = await git(repoRoot, ["merge-base", "HEAD", branch]);
-  const [diff, changedText] = await Promise.all([
-    git(repoRoot, ["diff", mergeBase, "HEAD"]),
-    git(repoRoot, ["diff", "--name-only", mergeBase, "HEAD"]),
+  const comparisonRef = await resolveBaseComparisonRef(repoRoot, branch, git);
+  const mergeBase = await gitMergeBase(repoRoot, comparisonRef, git);
+  const [diff, changedFiles] = await Promise.all([
+    gitPatch(repoRoot, ["diff", mergeBase, "HEAD"], git),
+    gitChangedFiles(repoRoot, ["diff"], [mergeBase, "HEAD"], git),
   ]);
 
-  return {
-    diff,
-    target: {
-      kind: "base",
-      repo_root: repoRoot,
-      base_ref: branch,
-      base_sha: mergeBase,
-      head_sha: headSha,
-      diff_command: `git diff ${mergeBase} HEAD`,
-      changed_files: lines(changedText),
-    },
-  };
+  return resolvedDiff(diff, {
+    kind: "base",
+    repo_root: repoRoot,
+    base_ref: branch,
+    ...(comparisonRef !== branch ? { base_comparison_ref: comparisonRef } : {}),
+    base_sha: mergeBase,
+    head_sha: headSha,
+    diff_command: `git diff ${mergeBase} HEAD`,
+    changed_files: changedFiles,
+  });
+}
+
+/**
+ * Compare against what would actually merge. A local base branch that lags its upstream makes
+ * other people's merged commits look like part of the change, so prefer the upstream when it has
+ * commits the local branch lacks (the rule Codex uses). A branch that only exists on origin, as in
+ * most CI checkouts, resolves to its remote-tracking ref.
+ */
+async function resolveBaseComparisonRef(
+  repoRoot: string,
+  branch: string,
+  git: GitRunner,
+): Promise<string> {
+  if (!(await refExists(repoRoot, branch, git))) {
+    const remoteRef = `origin/${branch}`;
+    if (await refExists(repoRoot, remoteRef, git)) {
+      return remoteRef;
+    }
+    throw invalidCli(`Invalid target: base ref not found: ${branch}`);
+  }
+
+  const upstream = await tryGit(git, repoRoot, [
+    "rev-parse",
+    "--abbrev-ref",
+    "--symbolic-full-name",
+    `${branch}@{upstream}`,
+  ]);
+  if (upstream === undefined || upstream === "") {
+    return branch;
+  }
+  const missingCommits = await tryGit(git, repoRoot, [
+    "rev-list",
+    "--count",
+    `${branch}..${upstream}`,
+  ]);
+  return missingCommits !== undefined && Number(missingCommits) > 0 ? upstream : branch;
+}
+
+async function refExists(repoRoot: string, ref: string, git: GitRunner): Promise<boolean> {
+  const sha = await tryGit(git, repoRoot, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+  return sha !== undefined && sha !== "";
+}
+
+async function gitMergeBase(repoRoot: string, ref: string, git: GitRunner): Promise<string> {
+  // merge-base exits 1 with no output when the histories share no reachable commit.
+  const mergeBase = await git(repoRoot, ["merge-base", "HEAD", ref], [0, 1]);
+  if (mergeBase === "") {
+    throw invalidCli(
+      `No common ancestor between HEAD and ${ref}. If this is a shallow clone, fetch more history first (git fetch --unshallow).`,
+    );
+  }
+  return mergeBase;
 }
 
 async function resolveCommitTarget(
@@ -126,32 +202,57 @@ async function resolveCommitTarget(
   sha: string,
   git: GitRunner,
 ): Promise<ResolvedDiff> {
-  const commitSha = await git(repoRoot, ["rev-parse", sha]);
+  const commitSha = await git(repoRoot, ["rev-parse", "--verify", `${sha}^{commit}`]);
   const [firstParent] = await commitParents(repoRoot, commitSha, git);
-  const [diff, changedText] =
+  if (firstParent === undefined) {
+    await assertRootCommit(repoRoot, commitSha, git);
+  }
+  const [command, revisions] =
     firstParent === undefined
-      ? await Promise.all([
-          git(repoRoot, ["diff-tree", "--root", "--patch", "--no-commit-id", commitSha]),
-          git(repoRoot, ["diff-tree", "--root", "-r", "--name-only", "--no-commit-id", commitSha]),
-        ])
-      : await Promise.all([
-          git(repoRoot, ["diff", firstParent, commitSha]),
-          git(repoRoot, ["diff", "--name-only", firstParent, commitSha]),
-        ]);
+      ? [["diff-tree", "--root", "--no-commit-id", "-r"], [commitSha]]
+      : [["diff"], [firstParent, commitSha]];
+  const [diff, changedFiles] = await Promise.all([
+    gitPatch(repoRoot, [...command, ...revisions], git),
+    gitChangedFiles(repoRoot, command, revisions, git),
+  ]);
 
-  return {
-    diff,
-    target: {
-      kind: "commit",
-      repo_root: repoRoot,
-      commit_sha: commitSha,
-      diff_command:
-        firstParent === undefined
-          ? `git diff-tree --root --patch --no-commit-id ${commitSha}`
-          : `git diff ${firstParent} ${commitSha}`,
-      changed_files: lines(changedText),
-    },
-  };
+  return resolvedDiff(diff, {
+    kind: "commit",
+    repo_root: repoRoot,
+    commit_sha: commitSha,
+    diff_command:
+      firstParent === undefined
+        ? `git diff-tree --root --patch --no-commit-id ${commitSha}`
+        : `git diff ${firstParent} ${commitSha}`,
+    changed_files: changedFiles,
+  });
+}
+
+/** A shallow clone hides the boundary commit's parents, which would review the whole tree. */
+async function assertRootCommit(repoRoot: string, commitSha: string, git: GitRunner) {
+  const raw = await git(repoRoot, ["cat-file", "commit", commitSha]);
+  const headers = raw.split("\n\n", 1)[0] ?? "";
+  if (headers.split("\n").some((line) => line.startsWith("parent "))) {
+    throw invalidCli(
+      `Cannot review commit ${commitSha}: its parent is missing from this shallow clone. Fetch more history first (git fetch --deepen=1).`,
+    );
+  }
+}
+
+function resolvedDiff(
+  diff: string,
+  target: ReviewTargetResolved,
+  warnings: string[] = [],
+): ResolvedDiff {
+  // Never let a reviewer approve a patch it was not given.
+  if (diff.trim() === "" && target.changed_files.length > 0) {
+    throw invalidCli(
+      `Git produced an empty patch for ${target.changed_files.length} changed file(s): ${target.diff_command}`,
+    );
+  }
+  const allWarnings =
+    diff.trim() === "" ? [...warnings, "The target has no changes to review."] : warnings;
+  return { diff, target, ...(allWarnings.length > 0 ? { warnings: allWarnings } : {}) };
 }
 
 function resolveCustomTarget(
@@ -191,18 +292,68 @@ async function getRepoRoot(cwd: string, git: GitRunner): Promise<string> {
 }
 
 async function diffUntrackedFile(repoRoot: string, file: string, git: GitRunner): Promise<string> {
-  return git(
-    repoRoot,
-    ["diff", "--no-index", "--", "/dev/null", path.join(repoRoot, file)],
-    [0, 1],
-  );
+  // The path stays repository-relative so patch headers and changed-line ranges match the target.
+  return gitPatch(repoRoot, ["diff", "--no-index", "--", "/dev/null", file], git, [0, 1]);
+}
+
+async function gitPatch(
+  repoRoot: string,
+  command: readonly string[],
+  git: GitRunner,
+  allowedExitCodes?: number[],
+): Promise<string> {
+  const [subcommand = "diff", ...rest] = command;
+  const args = [
+    ...gitConfigArgs,
+    subcommand,
+    ...(subcommand === "diff-tree" ? ["--patch"] : []),
+    ...patchFormatArgs,
+    ...rest,
+  ];
+  return allowedExitCodes === undefined
+    ? git(repoRoot, args)
+    : git(repoRoot, args, allowedExitCodes);
+}
+
+async function gitChangedFiles(
+  repoRoot: string,
+  command: readonly string[],
+  revisions: readonly string[],
+  git: GitRunner,
+): Promise<string[]> {
+  return nulSeparated(await git(repoRoot, [...command, "--name-only", "-z", ...revisions]));
+}
+
+async function tryGit(git: GitRunner, cwd: string, args: string[]): Promise<string | undefined> {
+  try {
+    return await git(cwd, args);
+  } catch {
+    return undefined;
+  }
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  run: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await run(items[index] as T);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
 }
 
 async function runGit(cwd: string, args: string[], allowedExitCodes = [0]): Promise<string> {
   try {
     const { stdout } = await execFileAsync("git", args, {
       cwd,
-      maxBuffer: 50 * 1024 * 1024,
+      maxBuffer: gitMaxOutputBytes,
     });
     return stdout.trimEnd();
   } catch (error) {
@@ -214,15 +365,24 @@ async function runGit(cwd: string, args: string[], allowedExitCodes = [0]): Prom
       throw invalidCli(error.stderr.trim() || `git ${args.join(" ")} failed`);
     }
 
+    if (isMaxBufferError(error)) {
+      throw invalidCli(
+        `git ${args.join(" ")} produced more than ${gitMaxOutputBytes / 1024 / 1024} MB; review a smaller target`,
+      );
+    }
+
     throw error;
   }
 }
 
-function lines(text: string): string[] {
-  return text
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
+function isMaxBufferError(error: unknown): boolean {
+  return (
+    error instanceof Error && "code" in error && error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"
+  );
+}
+
+function nulSeparated(text: string): string[] {
+  return text.split("\0").filter((entry) => entry.length > 0);
 }
 
 function uniqueSorted(values: string[]): string[] {

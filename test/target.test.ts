@@ -42,4 +42,9 @@ describe("parseTargetSpec", () => {
   it("rejects unsupported targets", () => {
     expect(() => parseTargetSpec("pr:1")).toThrow("Invalid target");
   });
+
+  it("rejects revisions that Git would read as options", () => {
+    expect(() => parseTargetSpec("base:--output=x")).toThrow("not a Git revision");
+    expect(() => parseTargetSpec("commit:-p")).toThrow("not a Git revision");
+  });
 });

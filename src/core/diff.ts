@@ -5,58 +5,68 @@ export type LineRange = {
 
 export type ChangedLineRanges = Record<string, LineRange[]>;
 
-const hunkHeaderPattern = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/;
+const hunkHeaderPattern = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 
 export function parseChangedLineRanges(diff: string): ChangedLineRanges {
   const ranges: ChangedLineRanges = {};
   let currentFile: string | undefined;
   let newLine = 0;
   let activeRange: LineRange | undefined;
-  let inHunk = false;
+  // Hunk headers state how many lines follow, so content such as an added "++ x" line (rendered
+  // "+++ x") is never mistaken for a file header.
+  let oldRemaining = 0;
+  let newRemaining = 0;
 
   for (const line of diff.split("\n")) {
-    if (line.startsWith("diff --git ")) {
+    if (oldRemaining > 0 || newRemaining > 0) {
+      if (line.startsWith("+")) {
+        extendRange(newLine);
+        newLine += 1;
+        newRemaining -= 1;
+        continue;
+      }
+      if (line.startsWith("\\")) {
+        continue;
+      }
       finishRange();
+      if (line.startsWith("-")) {
+        oldRemaining -= 1;
+        continue;
+      }
+      if (line.startsWith(" ") || line.length === 0) {
+        newLine += 1;
+        oldRemaining -= 1;
+        newRemaining -= 1;
+        continue;
+      }
+      // Truncated hunk: resynchronize on the header below.
+      oldRemaining = 0;
+      newRemaining = 0;
+    }
+
+    finishRange();
+    if (line.startsWith("diff --git ")) {
       currentFile = undefined;
-      inHunk = false;
       continue;
     }
 
     if (line.startsWith("+++ ")) {
-      finishRange();
       currentFile = parseNewFilePath(line);
       continue;
     }
 
     const hunkMatch = hunkHeaderPattern.exec(line);
     if (hunkMatch) {
-      finishRange();
-      newLine = Number(hunkMatch[1]);
-      inHunk = true;
-      continue;
-    }
-
-    if (!inHunk || currentFile === undefined) {
-      continue;
-    }
-
-    if (line.startsWith("+") && !line.startsWith("+++")) {
-      extendRange(currentFile, newLine);
-      newLine += 1;
-      continue;
-    }
-
-    finishRange();
-
-    if (line.startsWith(" ") || line.length === 0) {
-      newLine += 1;
+      oldRemaining = Number(hunkMatch[1] ?? 1);
+      newLine = Number(hunkMatch[2]);
+      newRemaining = Number(hunkMatch[3] ?? 1);
     }
   }
 
   finishRange();
   return ranges;
 
-  function extendRange(file: string, lineNumber: number) {
+  function extendRange(lineNumber: number) {
     if (activeRange === undefined) {
       activeRange = {
         start: lineNumber,
@@ -82,12 +92,40 @@ export function parseChangedLineRanges(diff: string): ChangedLineRanges {
 }
 
 function parseNewFilePath(line: string): string | undefined {
-  const rawPath = line.slice("+++ ".length).trim();
-  if (rawPath === "/dev/null") {
+  // Git appends a tab to names containing spaces and C-quotes names with special characters.
+  const rawPath = line.slice("+++ ".length).replace(/\r?$/, "").replace(/\t$/, "");
+  const filePath =
+    rawPath.length > 1 && rawPath.startsWith('"') && rawPath.endsWith('"')
+      ? unquoteGitPath(rawPath.slice(1, -1))
+      : rawPath;
+  if (filePath === "/dev/null") {
     return undefined;
   }
-  if (rawPath.startsWith("b/")) {
-    return rawPath.slice(2);
+  return filePath.startsWith("b/") ? filePath.slice(2) : filePath;
+}
+
+const gitPathEscapes: Record<string, number> = {
+  a: 7,
+  b: 8,
+  t: 9,
+  n: 10,
+  v: 11,
+  f: 12,
+  r: 13,
+  '"': 34,
+  "\\": 92,
+};
+
+function unquoteGitPath(quoted: string): string {
+  const parts: Buffer[] = [];
+  for (const [token] of quoted.matchAll(/\\[0-7]{3}|\\.|[^\\]+/gs)) {
+    if (!token.startsWith("\\")) {
+      parts.push(Buffer.from(token, "utf8"));
+      continue;
+    }
+    const code = token.slice(1);
+    const byte = /^[0-7]{3}$/.test(code) ? Number.parseInt(code, 8) : gitPathEscapes[code];
+    parts.push(byte === undefined ? Buffer.from(token, "utf8") : Buffer.from([byte]));
   }
-  return rawPath;
+  return Buffer.concat(parts).toString("utf8");
 }

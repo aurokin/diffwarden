@@ -58,4 +58,37 @@ rename to new.ts
       "new.ts": [{ start: 1, end: 1 }],
     });
   });
+
+  it("does not read changed content as file headers", () => {
+    const ranges = parseChangedLineRanges(`diff --git a/a.md b/a.md
+--- a/a.md
++++ b/a.md
+@@ -1,2 +1,3 @@
+ context
+--- old marker
++++ b/other.md
++@@ -1 +1 @@
+@@ -9 +10 @@
+-old
++new
+\\ No newline at end of file
+`);
+
+    expect(ranges).toEqual({
+      "a.md": [
+        { start: 2, end: 3 },
+        { start: 10, end: 10 },
+      ],
+    });
+  });
+
+  it("decodes quoted paths", () => {
+    const ranges = parseChangedLineRanges(
+      ["--- /dev/null", '+++ "b/caf\\303\\251 \\"x\\"\\\\\\t.txt"', "@@ -0,0 +1 @@", "+one"].join(
+        "\n",
+      ),
+    );
+
+    expect(ranges).toEqual({ 'café "x"\\\t.txt': [{ start: 1, end: 1 }] });
+  });
 });

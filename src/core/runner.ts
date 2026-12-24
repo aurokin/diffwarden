@@ -382,7 +382,7 @@ function finalizeBatchArtifact(params: {
     enforceStrictValidation(validation);
   }
 
-  const warnings = batchWarnings(successfulLanes, failedLanes);
+  const warnings = batchWarnings(successfulLanes, failedLanes, options.resolved.warnings ?? []);
 
   return {
     schema_version: 2,
@@ -580,6 +580,10 @@ function finalizeArtifact(params: {
   }
 
   const timingMs = Date.now() - start;
+  const warnings = [
+    ...(options.resolved.warnings ?? []),
+    ...failedReviewerArtifacts.map(formatReviewerFailureWarning),
+  ];
   const result = buildTopLevelResult(successfulReviewerArtifacts, reviewerArtifacts.length);
 
   if (result === undefined) {
@@ -617,9 +621,7 @@ function finalizeArtifact(params: {
       ? { raw_text: successfulReviewerArtifacts[0].raw_text }
       : {}),
     validation,
-    ...(failedReviewerArtifacts.length > 0
-      ? { warnings: failedReviewerArtifacts.map(formatReviewerFailureWarning) }
-      : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
     timing_ms: timingMs,
   };
 }
@@ -1471,11 +1473,16 @@ function aggregateLaneParseMode(lanes: SuccessfulLaneArtifact[]): ParseMode {
 function batchWarnings(
   successfulLanes: SuccessfulLaneArtifact[],
   failedLanes: FailedLaneArtifact[],
+  targetWarnings: readonly string[],
 ): string[] {
   return [
+    ...targetWarnings,
     ...failedLanes.map((lane) => `Lane ${lane.id} failed: ${lane.error.message}`),
     ...successfulLanes.flatMap((lane) =>
-      (lane.artifact.warnings ?? []).map((warning) => `Lane ${lane.id}: ${warning}`),
+      (lane.artifact.warnings ?? [])
+        // Every lane shares the target, so its warnings are reported once above.
+        .filter((warning) => !targetWarnings.includes(warning))
+        .map((warning) => `Lane ${lane.id}: ${warning}`),
     ),
   ];
 }
