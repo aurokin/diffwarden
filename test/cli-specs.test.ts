@@ -838,6 +838,14 @@ describe("cliSpecs", () => {
     await expect(
       cliSpecs.codex.parseOutput(runResult({ stdout: JSON.stringify(codexEvent) }), invocation),
     ).rejects.toThrow("Codex reviewer failed: no assistant text in its output");
+
+    const opencodeEvent = { type: "tool_use", part: { state: { output: planted } } };
+    await expect(
+      cliSpecs.opencode.parseOutput(
+        runResult({ stdout: JSON.stringify(opencodeEvent) }),
+        invocation,
+      ),
+    ).rejects.toThrow("OpenCode reviewer failed: no assistant text in its output");
   });
 
   it("fails closed when configured Copilot MCP config cannot be parsed", async () => {

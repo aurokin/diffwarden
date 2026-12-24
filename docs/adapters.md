@@ -989,7 +989,9 @@ the repository's hooks, MCP servers, plugins, and `.envrc`, so it runs from an
 [empty directory](#empty-working-directory). The `read-only`
 sandbox permits Grok's own `~/.grok` and temp writes but blocks repository writes for review
 runs; the low-tool allowlist keeps the model on file read, directory listing, and grep search
-tools. Diffwarden preflights the selected executable for these policy flags, except `--no-memory`,
+tools. Grok 1.0.13 through 1.0.75 cannot start that sandbox when `/var/run/docker.sock` is a
+symlink, as Docker Desktop makes it on macOS; `grok update` fixes it (checked with 1.0.116).
+Diffwarden preflights the selected executable for these policy flags, except `--no-memory`,
 which many versions accept but leave out of their help text, and does not pass
 `--max-turns`; only a configured reviewer timeout limits the run.
 

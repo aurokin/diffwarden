@@ -74,6 +74,19 @@ export function assertGrokAppliedToolAllowlist(stderr: string): void {
   }
 }
 
+/**
+ * Docker Desktop makes /var/run/docker.sock a symlink on macOS. Grok 1.0.13 through 1.0.75 cannot
+ * start the read-only sandbox then; 1.0.116 can.
+ */
+export function grokSandboxStartError(errorMessage: string): Error | undefined {
+  if (!/could not resolve runtime-socket deny path/.test(errorMessage)) {
+    return undefined;
+  }
+  return reviewerFailed(
+    `This Grok version cannot start its read-only sandbox here because a runtime socket, usually Docker's, is a symlink. Run "grok update" (1.0.116 works). Grok said: ${errorMessage}`,
+  );
+}
+
 const grokEffortTiers = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /**

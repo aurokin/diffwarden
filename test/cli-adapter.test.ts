@@ -349,6 +349,27 @@ describe("createCliAdapter", () => {
     });
   });
 
+  it("explains how to fix a Grok sandbox that cannot start", async () => {
+    const harness = createHarness("grok");
+    const adapter = createCliAdapter("grok");
+    const reviewer = createReviewer("grok", harness.executable);
+
+    await expect(
+      adapter.run({
+        ...createInput(reviewer, harness),
+        env: {
+          ...harness.env,
+          DIFFWARDEN_FAKE_GROK_EXIT: "1",
+          DIFFWARDEN_FAKE_GROK_STDERR:
+            "warning: sandbox could not be applied: socket deny resolution failed: could not resolve runtime-socket deny path /var/run/docker.sock: endpoint is a symlink",
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "reviewer_failed",
+      message: expect.stringContaining('Run "grok update"'),
+    });
+  });
+
   it("rewrites the Opencode invocation for OpenCode 2", async () => {
     const harness = createHarness("opencode");
     const adapter = createCliAdapter("opencode");
@@ -631,7 +652,7 @@ describe("createCliAdapter", () => {
     expect(existsSync(repoTempRoot)).toBe(false);
   });
 
-  it.each(["gemini", "grok", "opencode"] as const)(
+  it.each(["gemini", "grok", "opencode", "cursor"] as const)(
     "rejects repo-local temp roots for %s, whose working directory they would hold",
     async (engine) => {
       const harness = createHarness(engine);
@@ -650,9 +671,9 @@ describe("createCliAdapter", () => {
   );
 
   it("allows repo-local temp roots for CLI transports without isolated homes", async () => {
-    const harness = createHarness("cursor");
-    const adapter = createCliAdapter("cursor");
-    const reviewer = createReviewer("cursor", harness.executable);
+    const harness = createHarness("pi");
+    const adapter = createCliAdapter("pi");
+    const reviewer = createReviewer("pi", harness.executable);
     const repoTempRoot = path.join(harness.cwd, ".tmp");
 
     const output = await adapter.run({
@@ -663,7 +684,7 @@ describe("createCliAdapter", () => {
       },
     });
 
-    expect(output.text).toContain("cursor text");
+    expect(output.text).toContain("pi first");
     expect(existsSync(repoTempRoot)).toBe(true);
   });
 
@@ -3470,6 +3491,7 @@ if (engine === "opencode" && process.argv[2] === "models") {
 }
 if (engine === "grok" && process.env.DIFFWARDEN_FAKE_GROK_STDERR) {
   process.stderr.write(process.env.DIFFWARDEN_FAKE_GROK_STDERR);
+  if (process.env.DIFFWARDEN_FAKE_GROK_EXIT) process.exit(Number(process.env.DIFFWARDEN_FAKE_GROK_EXIT));
 }
 if (engine === "grok" && process.env.DIFFWARDEN_FAKE_GROK_EFFORTS) {
   const effortIndex = process.argv.indexOf("--reasoning-effort");

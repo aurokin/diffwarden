@@ -79,6 +79,7 @@ import {
   assertGrokExecutableSupportsReviewPolicy,
   grokCliSupportsStreamingJsonOutput,
   grokEffortFallback,
+  grokSandboxStartError,
 } from "./grok.js";
 import {
   type ResolutionSource,
@@ -563,6 +564,13 @@ async function runCliWithEffortFallback(
   try {
     return await runCli(invocation, input);
   } catch (error) {
+    const sandboxError =
+      engine === "grok" && error instanceof Error
+        ? grokSandboxStartError(error.message)
+        : undefined;
+    if (sandboxError !== undefined) {
+      throw sandboxError;
+    }
     const fallback =
       engine === "grok" && error instanceof Error
         ? grokEffortFallback(input.reviewer.effort, error.message)

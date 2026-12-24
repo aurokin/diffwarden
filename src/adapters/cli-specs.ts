@@ -1318,7 +1318,7 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
       }
 
       return {
-        text: text || result.stdout.trim(),
+        text: text || stdoutReviewText("OpenCode", result.stdout),
         metadata,
       };
     },
