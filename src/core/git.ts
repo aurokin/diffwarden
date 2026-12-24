@@ -33,8 +33,6 @@ const patchFormatArgs = [
  * the reviewed repository, and its `ignore = all` would hide a submodule update.
  */
 const changeDetectionArgs = ["--find-renames", "--ignore-submodules=untracked"] as const;
-/** Windows limits a command line to 32,767 characters. */
-const attributeQueryCharacters = 24_000;
 
 export type ResolvedDiff = {
   target: ReviewTargetResolved;
@@ -140,7 +138,7 @@ async function resolveUncommittedTarget(
     [
       ...nestedRepos.map((dir) => `Untracked nested Git repository was not reviewed: ${dir}`),
       ...undiffable.map((file) => `Git could not diff an untracked file, not reviewed: ${file}`),
-      ...(await hiddenContentWarnings(repoRoot, changedFiles, git)),
+      ...hiddenContentWarnings(diff),
     ],
   );
   return { ...resolved, ...(locationDiff !== undefined ? { locationDiff } : {}) };
@@ -171,7 +169,7 @@ async function resolveBaseTarget(
       diff_command: `git diff ${mergeBase} HEAD`,
       changed_files: changedFiles,
     },
-    await hiddenContentWarnings(repoRoot, changedFiles, git),
+    hiddenContentWarnings(diff),
   );
 }
 
@@ -202,7 +200,9 @@ async function resolveBaseComparisonRef(
     "--symbolic-full-name",
     `${branch}@{upstream}`,
   ]);
-  if (upstream === undefined || upstream === "") {
+  // A branch that tracks another one, as `git checkout -b topic origin/main` sets up, is its own
+  // base: the upstream lacks its commits.
+  if (!upstream?.endsWith(`/${branch}`)) {
     return branch;
   }
   const [localBase, upstreamBase] = await Promise.all(
@@ -267,7 +267,7 @@ async function resolveCommitTarget(
           : `git diff ${firstParent} ${commitSha}`,
       changed_files: changedFiles,
     },
-    await hiddenContentWarnings(repoRoot, changedFiles, git),
+    hiddenContentWarnings(diff),
   );
 }
 
@@ -334,50 +334,42 @@ async function getRepoRoot(cwd: string, git: GitRunner): Promise<string> {
   }
 }
 
+const mediaFilePattern =
+  /\.(?:avif|bmp|eot|gif|icns|ico|jpe?g|mov|mp3|mp4|ogg|otf|png|tiff?|ttf|wav|webm|webp|woff2?)$/i;
+
 /**
- * `.gitattributes` belongs to the reviewed repository, and `-diff` there turns a readable change
- * into "Binary files differ". Say so, because a reviewer never sees that content.
+ * A reviewer never sees the contents of a file Git calls binary. The repository can cause that for
+ * ordinary code, with a `.gitattributes` entry or a single NUL byte, so say which files those are.
  */
-async function hiddenContentWarnings(
-  repoRoot: string,
-  files: readonly string[],
-  git: GitRunner,
-): Promise<string[]> {
-  const hidden: string[] = [];
-  for (const batch of batchesByLength(files, attributeQueryCharacters)) {
-    const output = await tryGit(git, repoRoot, ["check-attr", "-z", "diff", "--", ...batch]);
-    if (output === undefined) {
-      return ["Git could not read .gitattributes, so changes it hides may be missing."];
-    }
-    const fields = output.split("\0");
-    for (let field = 0; field + 2 < fields.length; field += 3) {
-      if (fields[field + 2] === "unset") {
-        hidden.push(fields[field] ?? "");
-      }
-    }
-  }
-  if (hidden.length === 0) {
-    return [];
-  }
-  const shown = hidden.slice(0, 5).join(", ");
-  const rest = hidden.length > 5 ? ` and ${hidden.length - 5} more` : "";
+function hiddenContentWarnings(diff: string): string[] {
+  const binary = diff
+    // Content lines start with "+", "-" or a space, so these can only come from Git itself.
+    .split("\n")
+    .flatMap((line) => /^Binary files (.+) and (.+) differ$/.exec(line)?.slice(1) ?? [])
+    .filter((name) => name !== "/dev/null")
+    .map((name) => name.replace(/^("?)[ab]\//, "$1"));
+  const conflicted = [...diff.matchAll(/^(?:diff --cc|\* Unmerged path) (.+)$/gm)].map(
+    ([, name]) => name ?? "",
+  );
   return [
-    `Contents not shown to reviewers, because .gitattributes marks them -diff or binary: ${shown}${rest}`,
+    ...fileListWarning(
+      "Git treats these files as binary, so reviewers did not see their contents",
+      binary.filter((name) => !mediaFilePattern.test(name)),
+    ),
+    ...fileListWarning(
+      "Merge conflicts are unresolved, so changes to these files may be missing",
+      conflicted,
+    ),
   ];
 }
 
-function batchesByLength(values: readonly string[], limit: number): string[][] {
-  const batches: string[][] = [];
-  let length = Number.POSITIVE_INFINITY;
-  for (const value of values) {
-    if (length + value.length + 3 > limit) {
-      batches.push([]);
-      length = 0;
-    }
-    batches.at(-1)?.push(value);
-    length += value.length + 3;
+function fileListWarning(message: string, names: readonly string[]): string[] {
+  const files = [...new Set(names)];
+  if (files.length === 0) {
+    return [];
   }
-  return batches;
+  const rest = files.length > 5 ? ` and ${files.length - 5} more` : "";
+  return [`${message}: ${files.slice(0, 5).join(", ")}${rest}`];
 }
 
 /** Git follows a link named on the --no-index command line, so describe the link itself. */

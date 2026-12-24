@@ -476,7 +476,7 @@ describe("project config limits", () => {
     });
   });
 
-  it.each(["../reports", "a/../../reports", "/tmp/reports", ".."])(
+  it.each(["../reports", "a/../../reports", "/tmp/reports", "..", "D:reports", "\\\\host\\share"])(
     "refuses the report directory %s",
     async (dir) => {
       root = mkdtempSync(path.join(tmpdir(), "diffwarden-config-"));
@@ -487,6 +487,15 @@ describe("project config limits", () => {
       ).rejects.toMatchObject({ message: expect.stringContaining("reporting.dir") });
     },
   );
+
+  it.each(["fake", "fake:x", " fake"])("refuses a reviewer set with %j", async (member) => {
+    root = mkdtempSync(path.join(tmpdir(), "diffwarden-config-"));
+    writeConfig(root, { defaultReviewerSet: "2", reviewerSets: { "2": ["codex", member] } });
+
+    await expect(
+      loadDiffwardenConfig({ cwd: root, repoRoot: root, env: {} }),
+    ).rejects.toMatchObject({ message: expect.stringContaining('"fake" reviewer') });
+  });
 
   it("accepts settings that only choose reviewers, models and limits", async () => {
     root = mkdtempSync(path.join(tmpdir(), "diffwarden-config-"));

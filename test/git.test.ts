@@ -231,37 +231,73 @@ describe("resolveGitTarget", () => {
     expect(resolved.diff).toContain("+Subproject commit");
   });
 
-  it("warns when .gitattributes hides contents from reviewers", async () => {
+  it("warns about readable files that Git shows as binary", async () => {
     const repo = createRepo();
-    writeFileSync(path.join(repo, ".gitattributes"), "*.txt -diff\n");
+    commitFile(repo, "old.ts");
+    commitFile(repo, "driver.js");
+    git(repo, ["config", "diff.lock.binary", "true"]);
+    writeFileSync(path.join(repo, ".gitattributes"), "*.txt -diff\nold.ts -diff\n*.js diff=lock\n");
     writeFileSync(path.join(repo, "tracked.txt"), "changed\n");
+    writeFileSync(path.join(repo, "driver.js"), "changed\n");
+    writeFileSync(path.join(repo, "nul.ts"), "evil() // \0\n");
+    writeFileSync(path.join(repo, "logo.png"), "\0");
+    writeFileSync(path.join(repo, "quote.ts"), "Binary files a/x.ts and b/x.ts differ\n");
 
     const resolved = await resolveGitTarget(repo, parseTargetSpec("uncommitted"));
 
     expect(resolved.diff).not.toContain("+changed");
     expect(resolved.warnings).toEqual([
-      expect.stringMatching(/not shown to reviewers.*: tracked.txt$/),
+      expect.stringMatching(/binary.*: driver.js, tracked.txt, nul.ts$/),
     ]);
   });
 
-  it("checks attributes in batches that fit a Windows command line", async () => {
-    const files = Array.from({ length: 1_000 }, (_, index) => `${"d".repeat(60)}/${index}.txt`);
-    const queries: string[][] = [];
-    const resolved = await resolveGitTarget("/repo", parseTargetSpec("commit:abc"), {
-      runGit: async (_cwd, args) => {
-        if (args[0] === "check-attr") {
-          const batch = args.slice(4);
-          queries.push(args);
-          return batch.map((file) => `${file}\0diff\0unset\0`).join("");
-        }
-        if (args.includes("rev-list")) return "commit parent";
-        return args.includes("--name-only") ? files.join("\0") : "/repo";
-      },
-    });
+  it("warns about a renamed file whose old name hides its contents", async () => {
+    const repo = createRepo();
+    const lines = Array.from({ length: 50 }, (_, index) => `line ${index}`);
+    writeFileSync(path.join(repo, ".gitattributes"), "old.ts -diff\n");
+    writeFileSync(path.join(repo, "old.ts"), lines.join("\n"));
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-m", "old"]);
+    git(repo, ["mv", "old.ts", "new.ts"]);
+    writeFileSync(path.join(repo, "new.ts"), [...lines, "evil()"].join("\n"));
+    git(repo, ["add", "."]);
 
-    expect(queries.flatMap((args) => args.slice(4))).toEqual(files);
-    expect(Math.max(...queries.map((args) => args.join(" ").length))).toBeLessThan(32_000);
-    expect(resolved.warnings).toEqual([expect.stringContaining("and 995 more")]);
+    const resolved = await resolveGitTarget(repo, parseTargetSpec("uncommitted"));
+
+    expect(resolved.diff).toContain("rename to new.ts");
+    expect(resolved.diff).not.toContain("+evil()");
+    expect(resolved.warnings).toEqual([expect.stringContaining("new.ts")]);
+  });
+
+  it("warns about unresolved merge conflicts", async () => {
+    const repo = createRepo();
+    commitOnFeature(repo, { "tracked.txt": "theirs\n" });
+    git(repo, ["checkout", "main"]);
+    writeFileSync(path.join(repo, "tracked.txt"), "ours\n");
+    git(repo, ["commit", "-am", "ours"]);
+    expect(() => git(repo, ["merge", "feature"])).toThrow();
+    git(repo, ["checkout", "--theirs", "tracked.txt"]);
+
+    const resolved = await resolveGitTarget(repo, parseTargetSpec("uncommitted"));
+
+    expect(resolved.warnings).toEqual([expect.stringMatching(/conflicts.*: tracked.txt$/)]);
+  });
+
+  it("keeps a stacked base after the feature merged a newer main", async () => {
+    const { repo, origin } = createClonedRepo();
+    git(repo, ["checkout", "--track", "-b", "stack", "origin/main"]);
+    commitFile(repo, "stack.txt");
+    git(repo, ["checkout", "--no-track", "-b", "feature"]);
+    const other = cloneRepo(origin);
+    commitFile(other, "theirs.txt");
+    git(other, ["push", "origin", "main"]);
+    git(repo, ["fetch"]);
+    git(repo, ["merge", "origin/main", "-m", "merge"]);
+
+    const resolved = await resolveGitTarget(repo, parseTargetSpec("base:stack"));
+
+    expect(resolved.target.base_comparison_ref).toBeUndefined();
+    expect(resolved.target.changed_files).toEqual(["theirs.txt"]);
   });
 
   it("ignores diff settings that change context or rename detection", async () => {

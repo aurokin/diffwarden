@@ -246,6 +246,15 @@ describe("diffwarden CLI e2e", () => {
 
       await runDiffwarden(repo, [...review, "--report-dir", "out"]);
       expect(readdirSync(outside)).toHaveLength(1);
+
+      writeFileSync(
+        path.join(repo, "diffwarden.config.json"),
+        JSON.stringify({ reporting: { enabled: true, dir: ".git/refs/heads" } }),
+      );
+      await expect(runDiffwarden(repo, review)).rejects.toMatchObject({
+        code: 2,
+        stderr: expect.stringContaining("inside the .git directory"),
+      });
     },
   );
 

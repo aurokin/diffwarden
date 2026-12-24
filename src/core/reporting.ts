@@ -3,7 +3,11 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { mergeResolutionMetadataRecords } from "../adapters/metadata.js";
-import { isPathInside, pathIsInsideReviewWorkspace } from "../adapters/workspace-paths.js";
+import {
+  isPathInside,
+  pathIsInsideReviewWorkspace,
+  realpathOrResolve,
+} from "../adapters/workspace-paths.js";
 import type { DiffwardenConfig } from "./config.js";
 import { invalidCli, invalidConfig } from "./errors.js";
 import type {
@@ -268,6 +272,10 @@ export async function assertReportDirStaysInRepo(options: {
   dir: string;
 }): Promise<void> {
   const { cwd, repoRoot, dir } = options;
+  const realDir = path.relative(await realpathOrResolve(repoRoot), await realpathOrResolve(dir));
+  if (realDir.split(path.sep).some((segment) => segment.toLowerCase() === ".git")) {
+    throw invalidConfig(`Reports cannot be written inside the .git directory: ${dir}`);
+  }
   const looksInside = [cwd, repoRoot].some((root) => isPathInside(path.resolve(root), dir));
   if (looksInside && !(await pathIsInsideReviewWorkspace([repoRoot, cwd], dir))) {
     throw invalidConfig(

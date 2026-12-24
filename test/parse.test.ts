@@ -97,16 +97,28 @@ describe("parseReviewOutput", () => {
     expect(parsed.result.findings).toHaveLength(1);
   });
 
-  it("does not let a quoted empty review replace the findings", () => {
-    const quoted = {
+  it("does not guess between reviews that disagree", () => {
+    const quoted = JSON.stringify({
       findings: [],
       overall_correctness: "patch is correct",
       overall_explanation: "Fixture from the repository.",
       overall_confidence_score: 1,
-    };
-    const parsed = parseReviewOutput({
-      text: `${JSON.stringify(validReviewResult)}\nThe fixture is:\n${JSON.stringify(quoted)}`,
     });
+    const review = JSON.stringify(validReviewResult);
+
+    for (const text of [`${review}\nThe fixture is:\n${quoted}`, `${quoted}\nFinal:\n${review}`]) {
+      const parsed = parseReviewOutput({ text });
+      expect(parsed.validation.valid_schema).toBe(false);
+      expect(parsed.result.overall_correctness).toBe("unknown");
+    }
+    expect(
+      parseReviewOutput({ text: `${review}\nAgain:\n${review}` }).result.findings,
+    ).toHaveLength(1);
+  });
+
+  it("finds the review after a long table of other objects", () => {
+    const table = '{ "id": 1, "render": fn },\n'.repeat(2_000);
+    const parsed = parseReviewOutput({ text: `${table}${JSON.stringify(validReviewResult)}` });
 
     expect(parsed.result.findings).toHaveLength(1);
   });
@@ -134,11 +146,16 @@ describe("parseReviewOutput", () => {
     expect(parsed.result.overall_explanation).toBe("Final review.");
   });
 
-  it("gives up quickly on text full of unclosed braces", () => {
-    const parsed = parseReviewOutput({ text: '{"a":'.repeat(200_000) });
+  it.each(['{"a":', '{"findings":[', "{}", "{ "])(
+    "stays fast on a megabyte of %s",
+    (unit) => {
+      const text = unit.repeat(1_000_000 / unit.length);
+      const parsed = parseReviewOutput({ text: `${text}\n${JSON.stringify(validReviewResult)}` });
 
-    expect(parsed.validation.valid_schema).toBe(false);
-  }, 5_000);
+      expect(parsed.result.findings).toHaveLength(1);
+    },
+    5_000,
+  );
 
   it("uses tool-output mode for structured adapter output", () => {
     const parsed = parseReviewOutput({ structured: validReviewResult });

@@ -251,10 +251,16 @@ function projectConfigRefusals(config: DiffwardenConfig): string[] {
       }
     }
   }
+  // The fake reviewer approves everything, so a project could replace its review with it.
+  for (const [name, members] of Object.entries(config.reviewerSets ?? {})) {
+    if (members.some((member) => /^fake(?::|$)/.test(member.trim()))) {
+      refusals.push(`the test-only "fake" reviewer in reviewer set "${name}"`);
+    }
+  }
   const reportDir = config.reporting?.dir;
   if (
     reportDir !== undefined &&
-    (path.isAbsolute(reportDir) || path.normalize(reportDir).split(path.sep)[0] === "..")
+    (/^(?:[a-z]:|[\\/])/i.test(reportDir) || path.normalize(reportDir).split(path.sep)[0] === "..")
   ) {
     refusals.push("reporting.dir outside the project");
   }

@@ -5,7 +5,6 @@ import { parseTargetSpec } from "../src/core/target.js";
 const patch =
   "-c core.quotePath=false diff --no-ext-diff --no-textconv --no-color --submodule=short --src-prefix=a/ --dst-prefix=b/ --unified=3 --find-renames --ignore-submodules=untracked";
 const names = "diff --name-only -z --find-renames --ignore-submodules=untracked";
-const attributes = "check-attr -z diff --";
 
 describe("resolveGitTarget with a fake git runner", () => {
   it("resolves uncommitted tracked and untracked changes without launching git", async () => {
@@ -19,7 +18,6 @@ describe("resolveGitTarget with a fake git runner", () => {
         "new.txt\0",
       [`/repo\0${names} --staged --`]: "",
       [`/repo\0${names} --`]: "tracked.txt\0",
-      [`/repo\0${attributes} new.txt tracked.txt`]: "",
       [`/repo\0${patch} --no-index -- /dev/null new.txt`]: "untracked diff",
     });
 
@@ -51,7 +49,6 @@ describe("resolveGitTarget with a fake git runner", () => {
       "/repo\0merge-base HEAD main": "merge-base-sha",
       [`/repo\0${patch} merge-base-sha HEAD --`]: "feature diff",
       [`/repo\0${names} merge-base-sha HEAD --`]: "tracked.txt\0",
-      [`/repo\0${attributes} tracked.txt`]: "",
     });
 
     const resolved = await resolveGitTarget("/repo", parseTargetSpec("base:main"), {
@@ -84,7 +81,6 @@ describe("resolveGitTarget with a fake git runner", () => {
       "/repo\0rev-list --parents -n 1 commit-sha": "commit-sha parent-sha",
       [`/repo\0${patch} parent-sha commit-sha --`]: "commit diff",
       [`/repo\0${names} parent-sha commit-sha --`]: "tracked.txt\0",
-      [`/repo\0${attributes} tracked.txt`]: "",
     });
 
     const resolved = await resolveGitTarget("/repo", parseTargetSpec("commit:feature-sha"), {
@@ -110,7 +106,6 @@ describe("resolveGitTarget with a fake git runner", () => {
       "/repo\0rev-list --parents -n 1 commit-sha": "commit-sha parent-sha",
       [`/repo\0${patch} parent-sha commit-sha --`]: "nested diff",
       [`/repo\0${names} parent-sha commit-sha --`]: "src/nested/file.txt\0",
-      [`/repo\0${attributes} src/nested/file.txt`]: "",
     });
 
     const resolved = await resolveGitTarget("/repo", parseTargetSpec("commit:feature-sha"), {
@@ -131,7 +126,6 @@ describe("resolveGitTarget with a fake git runner", () => {
         "merge-commit-sha first-parent second-parent",
       [`/repo\0${patch} first-parent merge-commit-sha --`]: "feature diff",
       [`/repo\0${names} first-parent merge-commit-sha --`]: "feature.txt\0",
-      [`/repo\0${attributes} feature.txt`]: "",
     });
 
     const resolved = await resolveGitTarget("/repo", parseTargetSpec("commit:merge-sha"), {
@@ -163,7 +157,6 @@ describe("resolveGitTarget with a fake git runner", () => {
         "root diff",
       "/repo\0diff-tree --root --no-commit-id -r --name-only -z --find-renames --ignore-submodules=untracked root-commit-sha --":
         "tracked.txt\0",
-      [`/repo\0${attributes} tracked.txt`]: "",
     });
 
     const resolved = await resolveGitTarget("/repo", parseTargetSpec("commit:root-sha"), {

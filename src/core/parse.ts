@@ -2,6 +2,7 @@ import { examplePath } from "./prompt.js";
 import {
   type ParseMode,
   type ReviewArtifactResult,
+  type ReviewResult,
   type ReviewValidation,
   createFallbackReviewResult,
   reviewResultSchema,
@@ -42,20 +43,14 @@ export function parseReviewOutput(input: ParseReviewOutputInput): ParseReviewOut
     }
   }
 
-  const reviews = extractJsonObjectCandidates(input.text).flatMap((candidate) => {
-    const parsed = reviewResultSchema.safeParse(parseJsonObject(candidate));
-    return parsed.success ? [parsed.data] : [];
+  const reviews = extractJsonObjects(input.text, reviewKeys).flatMap((candidate) => {
+    const parsed = reviewResultSchema.safeParse(candidate);
+    return parsed.success && !isPromptExample(parsed.data) ? [parsed.data] : [];
   });
-  // The last review is the final answer, unless it is empty and an earlier one is not: that is
-  // what quoting a review-shaped fixture from the repository looks like, and it must not erase
-  // the findings. The prompt's own example, echoed back, does not count as findings.
-  const review =
-    reviews
-      .filter(({ findings }) =>
-        findings.some((finding) => finding.code_location.absolute_file_path !== examplePath),
-      )
-      .at(-1) ?? reviews.at(-1);
-  if (review !== undefined) {
+  const review = reviews.at(-1);
+  // Reviews that disagree mean one of them is a draft or a fixture quoted from the repository.
+  // Guessing could drop real findings or invent some, so leave it to the repair and re-run steps.
+  if (review !== undefined && reviews.every((other) => hasSameOutcome(other, review))) {
     return buildParsedResult(review, "extracted-json", input.text);
   }
 
@@ -115,32 +110,44 @@ function stringifyFallback(value: unknown): string {
   }
 }
 
-/** Bounds the rescans that text full of unclosed braces would otherwise cause. */
-const maxAbandonedCandidates = 200;
+const reviewKeys = Object.keys(reviewResultSchema.shape);
 
-export function extractJsonObjectCandidates(text: string): string[] {
-  const candidates: string[] = [];
-  let abandoned = 0;
-  let start = text.indexOf("{");
+function isPromptExample(review: ReviewResult): boolean {
+  return (
+    review.findings.length > 0 &&
+    review.findings.every(({ code_location }) => code_location.absolute_file_path === examplePath)
+  );
+}
 
-  while (start !== -1 && abandoned < maxAbandonedCandidates) {
-    // Prose such as "the new `if (x) {` branch" never opens a JSON object.
-    if (!/^\{\s*["}]/.test(text.slice(start, start + 200))) {
-      start = text.indexOf("{", start + 1);
-      continue;
+function hasSameOutcome(left: ReviewResult, right: ReviewResult): boolean {
+  return (
+    left.overall_correctness === right.overall_correctness &&
+    JSON.stringify(left.findings) === JSON.stringify(right.findings)
+  );
+}
+
+/** Bounds the scans that text full of unclosed objects would otherwise cause. */
+const maxObjectStarts = 200;
+
+/**
+ * Parse the JSON objects in a text that start with one of `keys`, in order. Schemas here are
+ * strict, so a match cannot start with any other key, and other code in the text is skipped.
+ */
+export function extractJsonObjects(text: string, keys: readonly string[]): unknown[] {
+  const starts = [...text.matchAll(new RegExp(`\\{\\s*"(?:${keys.join("|")})"\\s*:`, "g"))]
+    .map((match) => match.index)
+    .slice(-maxObjectStarts);
+  const objects: unknown[] = [];
+  let resumeAt = 0;
+  for (const start of starts) {
+    const end = start < resumeAt ? undefined : jsonObjectEnd(text, start);
+    const object = end === undefined ? undefined : parseJsonObject(text.slice(start, end));
+    if (end !== undefined && object !== undefined) {
+      objects.push(object);
+      resumeAt = end;
     }
-    const end = jsonObjectEnd(text, start);
-    const candidate = end === undefined ? undefined : text.slice(start, end);
-    if (end !== undefined && candidate !== undefined && parseJsonObject(candidate) !== undefined) {
-      candidates.push(candidate);
-      start = text.indexOf("{", end);
-      continue;
-    }
-    abandoned += 1;
-    start = text.indexOf("{", start + 1);
   }
-
-  return candidates;
+  return objects;
 }
 
 /** Index after the brace that closes the object at `start`, or undefined when none does. */

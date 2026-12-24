@@ -30,7 +30,7 @@ import {
   claudeReviewToolList,
   claudeSdkReviewPolicyCliFlags,
 } from "./claude-tool-policy.js";
-import { execCliFile } from "./cli-process.js";
+import { execCliFile, resolveExecutable } from "./cli-process.js";
 import {
   effortResolutionMetadata,
   mergeResolutionMetadataRecords,
@@ -1226,7 +1226,9 @@ async function getClaudeCodeAuthStatus(
     // The answer reflects the settings of the current directory, and a repository's
     // `apiKeyHelper` or Bedrock setting does not apply to the review.
     directory = await mkdtemp(path.join(tmpdir(), "diffwarden-claude-auth-"));
-    const { stdout } = await execCliFile(executable, ["auth", "status", "--json"], {
+    // Resolved first: a relative PATH entry means something else in that directory.
+    const command = path.resolve(await resolveExecutable(executable, env));
+    const { stdout } = await execCliFile(command, ["auth", "status", "--json"], {
       cwd: directory,
       timeout: 5_000,
       ...(env !== undefined ? { env } : {}),

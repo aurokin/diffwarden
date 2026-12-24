@@ -134,8 +134,9 @@ color, and custom path prefixes are ignored.
 - `uncommitted` skips untracked nested Git repositories, and files Git cannot diff, and reports
   each one as a warning. An untracked symlink is reviewed as a link, not as what it points to.
 - A submodule update is always part of the change, whatever `.gitmodules` says.
-- Files that `.gitattributes` marks `-diff` or `binary` show no contents in a patch. Diffwarden
-  names them in a warning, because a change could use that to hide code from reviewers.
+- Reviewers do not see the contents of files Git calls binary, which a `.gitattributes` entry or a
+  single NUL byte can cause for ordinary code. A warning names those files, except common images,
+  fonts, audio, and video. Files with unresolved merge conflicts get a warning too.
 - A target without changes still runs, with a warning in the result.
 
 Focused reviews add repeatable `--focus <text>` instruction lanes on top of one diff-backed
