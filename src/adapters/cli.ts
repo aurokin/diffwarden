@@ -73,6 +73,13 @@ import {
   mergeResolutionMetadataRecords,
   modelResolutionMetadata,
 } from "./metadata.js";
+import {
+  type PiCliSupport,
+  assertPiCliIgnoresRepoConfig,
+  inspectPiCli,
+  piCliNoApproveFlag,
+} from "./pi-cli-policy.js";
+import { currentPiModel } from "./pi-provider.js";
 import type {
   ReviewAdapter,
   ReviewAdapterInput,
@@ -91,7 +98,7 @@ type CliRunContext = {
 
 type CliPolicyCheckEngine = Extract<
   CliEngine,
-  "antigravity" | "claude" | "copilot" | "droid" | "gemini" | "grok"
+  "antigravity" | "claude" | "copilot" | "droid" | "gemini" | "grok" | "pi"
 >;
 type CliExecutableIdentity = {
   realpath: string;
@@ -107,6 +114,7 @@ type PreparedPolicyCheckState = {
   envFingerprint: string;
   policyFingerprint?: string;
   droidPolicySupport?: DroidCliReviewPolicySupport;
+  piSupport?: PiCliSupport;
   claudeOptionalFlags?: string[];
   copilotRemoteOptOutArg?: string;
 };
@@ -225,6 +233,15 @@ export function createCliAdapter(
           );
           await prepareDroidCliInvocation(invocation, input, preparedPolicyCheck);
         }
+        if (engine === "pi") {
+          const preparedPolicyCheck = await hasPreparedPolicyCheck(
+            engine,
+            preparedRunContext,
+            invocation,
+            input,
+          );
+          await preparePiCliInvocation(invocation, input, preparedPolicyCheck);
+        }
         if (engine === "grok") {
           const preparedPolicyCheck = await hasPreparedPolicyCheck(
             engine,
@@ -318,6 +335,7 @@ async function prepareCliAdapter(
   let policyCheckEnvFingerprint: string | undefined;
   let policyCheckFingerprint: string | undefined;
   let droidPolicySupport: DroidCliReviewPolicySupport | undefined;
+  let piSupport: PiCliSupport | undefined;
 
   let copilotRemoteOptOutArg: string | undefined;
   let claudeOptionalFlags: string[] | undefined;
@@ -397,6 +415,19 @@ async function prepareCliAdapter(
       droidLoweredEffortMetadata(input.reviewer, droidPolicySupport),
     );
   }
+  if (engine === "pi") {
+    const policyEnv = input.env ?? process.env;
+    piSupport = await inspectPiCli(resolvedExecutable, policyEnv, input.reviewer, input.signal);
+    await assertPiCliIgnoresRepoConfig(input.cwd, piSupport);
+    policyCheckEnvFingerprint = cliPolicyEnvFingerprint(policyEnv);
+    verifiedPolicyChecks.push(engine);
+    policyChecks.push({
+      name: "pi-policy",
+      status: "passed",
+      detail: "Pi will not load configuration from the reviewed repository.",
+    });
+    Object.assign(metadata, piLoweredEffortMetadata(input.reviewer, piSupport));
+  }
   if (engine === "grok") {
     const policyEnv = input.env ?? process.env;
     await assertGrokExecutableSupportsReviewPolicy(
@@ -439,6 +470,7 @@ async function prepareCliAdapter(
         ? { policyFingerprint: policyCheckFingerprint }
         : {}),
       ...(droidPolicySupport !== undefined ? { droidPolicySupport } : {}),
+      ...(piSupport !== undefined ? { piSupport } : {}),
       ...(claudeOptionalFlags !== undefined ? { claudeOptionalFlags } : {}),
       ...(copilotRemoteOptOutArg !== undefined ? { copilotRemoteOptOutArg } : {}),
       ...(executableIdentity !== undefined
@@ -560,7 +592,8 @@ function isCliPolicyCheckEngine(engine: CliEngine): engine is CliPolicyCheckEngi
     engine === "copilot" ||
     engine === "droid" ||
     engine === "gemini" ||
-    engine === "grok"
+    engine === "grok" ||
+    engine === "pi"
   );
 }
 
@@ -1132,6 +1165,45 @@ function droidLoweredEffortMetadata(
     // From Droid's own model list; must outrank the "requested" value it replaces.
     source: "provider-init",
   });
+}
+
+async function preparePiCliInvocation(
+  invocation: CliInvocation,
+  input: ReviewAdapterInput,
+  preparedPolicyCheck: PreparedPolicyCheckState | undefined,
+): Promise<void> {
+  const env = cliInvocationEnv(invocation, input);
+  invocation.resolvedExecutable =
+    invocation.resolvedExecutable ?? (await resolveExecutable(invocation.executable, env));
+  const support =
+    preparedPolicyCheck?.piSupport ??
+    (await inspectPiCli(invocation.resolvedExecutable, env, input.reviewer, input.signal));
+  await assertPiCliIgnoresRepoConfig(input.cwd, support);
+  if (support.noApprove) {
+    invocation.args.push(piCliNoApproveFlag);
+  }
+  const effortIndex = invocation.args.indexOf("--thinking");
+  if (invocation.args[effortIndex + 1] === "max" && !support.maxEffort) {
+    invocation.args[effortIndex + 1] = "xhigh";
+    invocation.metadata = {
+      ...invocation.metadata,
+      ...piLoweredEffortMetadata(input.reviewer, support),
+    };
+  }
+  const modelIndex = invocation.args.indexOf("--model");
+  const model = modelIndex === -1 ? undefined : invocation.args[modelIndex + 1];
+  if (model !== undefined && support.azureRenamed) {
+    invocation.args[modelIndex + 1] = currentPiModel(model);
+  }
+}
+
+function piLoweredEffortMetadata(
+  reviewer: ReviewReviewerConfig,
+  support: PiCliSupport,
+): Record<string, string> {
+  return reviewer.effort === "max" && !support.maxEffort
+    ? effortResolutionMetadata({ requested: "max", resolved: "xhigh", source: "provider-init" })
+    : {};
 }
 
 function droidStreamingRequested(input: ReviewAdapterInput): boolean {

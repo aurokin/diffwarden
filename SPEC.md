@@ -305,7 +305,7 @@ Rules:
 
 Pi effort handling is the reference implementation:
 
-- Pi exposes `ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh"` in `/Users/auro/code/upstream/pi-mono/packages/agent/src/types.ts`.
+- Pi exposes `ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"` in `/Users/auro/code/upstream/pi-mono/packages/agent/src/types.ts`.
 - Pi model metadata includes `reasoning` and optional `thinkingLevelMap` values.
 - Pi's `getSupportedThinkingLevels()` and `clampThinkingLevel()` in `/Users/auro/code/upstream/pi-mono/packages/ai/src/models.ts` compute model-supported levels and map unsupported requests to a nearby supported value.
 - `diffwarden` passes Pi profiles a requested thinking level, clamps it through model metadata, sends the effective `thinkingLevel`, and records requested/effective/supported effort metadata. Provider-specific effort tables must stay inside the adapter/SDK metadata path.
@@ -1031,8 +1031,8 @@ Findings:
 - Model selection uses `getModel(...)` and `ModelRegistry`; `modelRegistry.find(...)` can include custom models, and `modelRegistry.getAvailable()` filters to models with valid credentials.
 - Auth resolution flows through `AuthStorage`: runtime overrides, stored `auth.json`, environment variables, then custom provider fallback.
 - `AuthStorage` offers `inMemory()` (isolated, env-only) and `create(authPath?)` (file-backed, reads the CLI's `auth.json`, auto-refreshes OAuth with file locking). The Pi adapter defaults to `inMemory()` and switches to `create(authPath?)` when a reviewer sets `sdkOptions.authSource: "shared"`, with optional `sdkOptions.authPath`. This shares the CLI login (including OAuth providers like `openai-codex`) without spawning the executable; the isolated default keeps tests credential-free.
-- Pi supports `thinkingLevel`: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`.
-- Pi computes supported thinking levels from model metadata. Non-reasoning models support only `off`; models with `thinkingLevelMap` can disable levels with `null` or map `xhigh` to provider-specific values such as `max`.
+- Pi supports `thinkingLevel`: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
+- Pi computes supported thinking levels from model metadata. Non-reasoning models support only `off`; models with `thinkingLevelMap` can disable levels with `null` and must map `xhigh` and `max` to offer them.
 - Pi exposes `clampThinkingLevel(model, level)`, which maps unsupported requested levels to the nearest supported level. `diffwarden` mirrors that behavior through the Pi adapter and records requested/effective effort values.
 - The lower-level agent package supports TypeBox-schema tools, validated tool arguments, `beforeToolCall`, `afterToolCall`, and tool results with `terminate: true`.
 - A typed terminating `review_output` tool is the preferred structured-output path for Pi.
@@ -1330,9 +1330,9 @@ Rules:
 - Secrets in config must be env var references only. Do not support literal API keys in committed or user config.
 - Pi is the recommended default reviewer profile because it supports the broadest provider surface. Claude subscription users should configure a Claude profile, Cursor subscription users should configure a Cursor profile, and other provider routes should generally use Pi profiles.
 
-The public `effort` vocabulary follows Pi thinking levels plus Claude's top tier: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. Engines without a distinct `max` level treat `max` as `xhigh`; Copilot does so only for models that do not advertise `max` (OpenCode passes it through verbatim because its effort values are model variant names). Adapter mappings are:
+The public `effort` vocabulary follows Pi thinking levels plus Claude's top tier: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. Engines without a distinct `max` level treat `max` as `xhigh`; Copilot, Droid, and Pi do so only for models that do not advertise `max` (OpenCode passes it through verbatim because its effort values are model variant names). Adapter mappings are:
 
-- Pi: treat `max` as `xhigh`, clamp the requested level through model metadata, send the effective `thinkingLevel`, and record requested/effective/supported effort metadata.
+- Pi: clamp the requested level through model metadata, send the effective `thinkingLevel`, and record requested/effective/supported effort metadata.
 - Claude: `off` disables thinking where the model allows it and otherwise runs as `low`; `minimal` maps to `low`; `low` through `max` pass through natively, with SDK preflight substituting within the top tier (`xhigh`/`max`) when the model catalog exposes only one of the two.
 - Cursor: match the requested level to the model's effort parameter; reject unlisted levels, and record the value as ignored for models without the parameter.
 - Droid: omit `off`, map `minimal` to `low`, lower `max` to `xhigh` on the CLI when the model does not list `max`, and pass other supported values through as `specModeReasoningEffort` for spec-mode reviews.

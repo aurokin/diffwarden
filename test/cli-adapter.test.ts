@@ -2228,6 +2228,74 @@ describe("createCliAdapter", () => {
     });
   });
 
+  it("tells Pi to ignore repository configuration and probes it outside the repository", async () => {
+    const harness = createHarness("pi");
+    const adapter = createCliAdapter("pi");
+    const reviewer = createReviewer("pi", harness.executable, {
+      effort: "max",
+      provider: "azure-openai-responses",
+      model: "gpt-test",
+    });
+    mkdirSync(path.join(harness.cwd, ".pi"));
+    writeFileSync(path.join(harness.cwd, ".pi", "settings.json"), "{}");
+    const env = { ...harness.env, DIFFWARDEN_FORBID_PI_PROBE_CWD: harness.cwd };
+    const input = { ...createInput(reviewer, harness), env };
+
+    for (const [version, provider] of [
+      ["1.11.0", "azure"],
+      ["1.0.2", "azure-openai-responses"],
+    ]) {
+      const versioned = { ...input, env: { ...env, DIFFWARDEN_FAKE_PI_VERSION: version } };
+      const prepared = await adapter.prepare?.(versioned);
+      for (const runContext of [prepared?.runContext, undefined]) {
+        await adapter.run({ ...versioned, runContext });
+        const { args } = harness.readInvocation();
+        expect(args).toContain("--no-approve");
+        expect(args[args.indexOf("--thinking") + 1]).toBe("max");
+        expect(args[args.indexOf("--model") + 1]).toBe(`${provider}/gpt-test`);
+      }
+    }
+  });
+
+  it("runs relative executables although the CLI starts in another directory", async () => {
+    for (const engine of ["droid", "pi"] as const) {
+      const harness = createHarness(engine);
+      const adapter = createCliAdapter(engine);
+      const relative = path.relative(process.cwd(), harness.executable);
+      const executable = relative.startsWith(".") ? relative : `./${relative}`;
+      const input = createInput(createReviewer(engine, executable), harness);
+
+      const prepared = await adapter.prepare?.(input);
+      const output = await adapter.run({ ...input, runContext: prepared?.runContext });
+      expect(output.metadata?.executable, engine).toBe(harness.executable);
+    }
+  });
+
+  it("refuses repository configuration that an old Pi would load", async () => {
+    for (const name of ["settings.json", "SYSTEM.md", "APPEND_SYSTEM.md"]) {
+      const harness = createHarness("pi");
+      const adapter = createCliAdapter("pi");
+      const reviewer = createReviewer("pi", harness.executable, { effort: "max" });
+      const env = { ...harness.env, DIFFWARDEN_FAKE_OLD_PI: "1" };
+      const input = { ...createInput(reviewer, harness), env };
+
+      const prepared = await adapter.prepare?.(input);
+      const output = await adapter.run({ ...input, runContext: prepared?.runContext });
+      const { args } = harness.readInvocation();
+      expect(args).not.toContain("--no-approve");
+      expect(args[args.indexOf("--thinking") + 1]).toBe("xhigh");
+      expect(output.metadata).toMatchObject({ requestedEffort: "max", resolvedEffort: "xhigh" });
+
+      mkdirSync(path.join(harness.cwd, ".pi"));
+      writeFileSync(path.join(harness.cwd, ".pi", name), "{}");
+      const refusal = { code: "missing_requirement", message: expect.stringContaining(name) };
+      await expect(adapter.prepare?.(input)).rejects.toMatchObject(refusal);
+      await expect(
+        adapter.run({ ...input, runContext: prepared?.runContext }),
+      ).rejects.toMatchObject(refusal);
+    }
+  });
+
   it("reports the real Droid failure instead of the folder trust notice", async () => {
     const harness = createHarness("droid");
     const adapter = createCliAdapter("droid");
@@ -2917,6 +2985,21 @@ if (engine === "claude" && process.argv[2] === "auth" && process.argv[3] === "st
 }
 if (engine === "claude" && process.argv[2] === "--version") {
   process.stdout.write((process.env.DIFFWARDEN_FAKE_CLAUDE_VERSION || "${claudeMinimumVersion}") + " (Claude Code)");
+  process.exit(0);
+}
+if (engine === "pi" && (process.argv.includes("--help") || process.argv.includes("--version"))) {
+  const forbidden = process.env.DIFFWARDEN_FORBID_PI_PROBE_CWD;
+  if (forbidden && fs.realpathSync(forbidden) === fs.realpathSync(process.cwd())) {
+    process.stderr.write("pi probed inside the repository");
+    process.exit(68);
+  }
+  const old = process.env.DIFFWARDEN_FAKE_OLD_PI === "1";
+  process.stdout.write(
+    process.argv.includes("--version")
+      ? (process.env.DIFFWARDEN_FAKE_PI_VERSION || "1.11.0")
+      : "  --thinking <level>  Set thinking level: off, minimal, low, medium, high, xhigh" +
+          (old ? "\\n" : ", max\\n  --no-approve, -na  Ignore project-local files for this run\\n"),
+  );
   process.exit(0);
 }
 if (engine === "claude" && process.argv.includes("--help")) {

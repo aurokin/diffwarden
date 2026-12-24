@@ -105,6 +105,7 @@ import {
   grokCliReviewToolsArg,
 } from "./grok-tool-policy.js";
 import { effortResolutionMetadata, modelResolutionMetadata } from "./metadata.js";
+import { piCliErrorMessage } from "./pi-cli-policy.js";
 import { piCliReviewSurfaceArgs } from "./pi-tool-policy.js";
 import type { ReviewAdapterInput } from "./types.js";
 
@@ -1262,7 +1263,7 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
         args.push("--model", model);
       }
       if (input.reviewer.effort !== undefined) {
-        args.push("--thinking", input.reviewer.effort === "max" ? "xhigh" : input.reviewer.effort);
+        args.push("--thinking", input.reviewer.effort);
       }
 
       return {
@@ -1276,8 +1277,14 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
       };
     },
     async parseOutput(result) {
+      const text = collectJsonLinesText(result.stdout);
+      if (!text) {
+        // The rest of stdout is the prompt and tool results, which are not a review.
+        const detail = piCliErrorMessage(result.stdout) ?? "no assistant text in Pi output";
+        throw reviewerFailed(`Pi reviewer failed: ${detail}`);
+      }
       return {
-        text: collectJsonLinesText(result.stdout) || result.stdout.trim(),
+        text,
         metadata: {
           captureMode: "text",
           readonlyCapability: "tool-restricted",

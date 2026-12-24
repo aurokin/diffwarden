@@ -19,7 +19,7 @@ These are repository SDK versions, independent of installed CLIs and review-prom
 | --- | --- | --- |
 | Claude | 0.3.167 | 0.3.261 |
 | Cursor | 1.0.18 | 1.0.31 (1.7.0 since Diffwarden 0.6.1) |
-| Pi | 0.75.3 | 0.84.4, exact pin |
+| Pi | 0.75.3 | 0.84.4 (1.11 since Diffwarden 0.6.1) |
 | Droid | 0.3.0 | 0.9.1 |
 | Copilot | 1.0.0 | 1.0.13 |
 | Codex | No SDK dependency | App-server protocol checked against CLI 0.153.4; 0.177.3 and 0.180.0 since 0.6.1 |
@@ -226,7 +226,7 @@ Catalog invariants:
   values (`none`/`off`) are surfaced as diffwarden `off` only where the transport can
   actually deliver disabling for that model; `minimal` appears whenever `low` is deliverable
   (delivery maps minimal → low); native `max` survives only where it is passed verbatim
-  (codex, droid) and is dropped where delivery collapses max → xhigh. Models with no
+  (codex, droid, pi) and is dropped where delivery collapses max → xhigh. Models with no
   effort signal stay un-narrowed rather than collapsing the effort menu.
 - Provider-scoped reviewers (pi, opencode) list bare model ids; the provider rides in the
   reviewer's `provider` field, so values never double-qualify.
@@ -620,8 +620,14 @@ credential-free. Note that shared mode writes to `auth.json` on disk: it creates
 and its parent directory if absent, and rewrites the file when refreshing an expired OAuth
 token, so it is the one path where a review run mutates state outside the repository.
 
-Pi is pinned to SDK 0.84.4. Published 0.85.0 imports an undeclared
-`@earendil-works/pi-server` dependency and fails during module loading in a clean install.
+Diffwarden uses Pi SDK 1.11 and accepts only its patch releases, because Pi makes breaking
+changes in minor releases. After each use it waits for Pi to finish saving credentials, so an
+OAuth token refreshed during a review is not lost. SDK reviews report the session's `tokens` and
+`cost` as `usage`. The cost is in US dollars and can be Pi's estimate from its model catalog.
+
+Pi 1.0.3 renamed the `azure-openai-responses` provider to `azure`. Reviewers configured with the old
+name keep working on both transports. Pi does not rename the entry in its own `auth.json`: rename
+the key there, or run `/login` again. The `AZURE_OPENAI_*` variables did not change.
 
 The Pi path reports a tool-restricted read-only capability. It passes only `read`, `grep`,
 `find`, `ls`, and `review_output` as active tools, uses an extension-free resource loader,
@@ -648,6 +654,13 @@ agents files, system prompt, or appended system prompts. CLI runs use `--no-sess
 `--no-extensions`, `--no-skills`, `--no-prompt-templates`, `--no-themes`, and
 `--no-context-files`.
 
+Those switches do not cover `.pi/settings.json`, which can name a command that Pi executes, or
+`.pi/SYSTEM.md` and `.pi/APPEND_SYSTEM.md`, which change the system prompt. Pi loads them from a
+folder you have trusted. CLI runs therefore also pass `--no-approve`, which ignores saved trust for
+that run. Pi versions before 0.79.0 have no such flag and always load these files, so Diffwarden
+refuses to review a repository that contains one of them with those versions. SDK runs never read
+them.
+
 Diffwarden passes `SettingsManager.inMemory()` to Pi SDK review sessions. This prevents
 global or project Pi `settings.json` files from changing review runtime behavior. Review
 sessions use explicit Pi defaults for `transport: "auto"`, `steeringMode: "one-at-a-time"`,
@@ -657,7 +670,7 @@ settings files; unsupported keys are rejected rather than ignored. Preflight and
 metadata report those runtime fields plus the Pi-native settings that can affect runtime
 duration: agent retry enabled/max retries/base delay, provider
 request timeout/retry/max retry delay, compaction enabled/reserve/keep-recent tokens, and
-HTTP idle timeout. SDK 0.84.4 exposes `getHttpIdleTimeoutMs()` with a default of 300000 ms. These are
+HTTP idle timeout, 300000 ms by default. These are
 Pi-native/provider-native controls, not Diffwarden tool-call or step caps. A configured reviewer
 timeout, when set, is the Diffwarden-owned run-level circuit breaker.
 
@@ -690,8 +703,8 @@ pnpm vitest run --config vitest.unit.config.ts test/pi-comparison.test.ts
 The fixture keeps the expected transport differences explicit. The SDK path uses `read`,
 `grep`, `find`, `ls`, and terminating `review_output` tool-call capture; output metadata
 reports `captureMode: "tool-call"`. The CLI path runs `pi --print --mode json`, disables
-sessions, extensions, skills, prompt templates, themes, and context files, restricts tools to
-`read,grep,find,ls`, and parses JSONL/text output; output metadata reports
+sessions, extensions, skills, prompt templates, themes, context files, and project files under
+`.pi`, restricts tools to `read,grep,find,ls`, and parses JSONL/text output; output metadata reports
 `captureMode: "text"`.
 
 Optional live comparison runs are separate from the default loop and must keep the spend guard.
@@ -1013,10 +1026,10 @@ for values it explicitly passes, including provider-qualified model strings such
 `openrouter/anthropic/claude-sonnet`. Effort mappings follow the invocation arguments: Claude
 maps `minimal` to `low` and passes `low` through `max` verbatim on the CLI transport (the SDK
 transport resolves `xhigh`/`max` against the model catalog at preflight); Droid and Grok map
-`minimal` to `low`; engines without a distinct `max` level (Grok, Pi) treat
-`max` as `xhigh`; Copilot and Droid send `max` only for models that list it and `xhigh`
-otherwise, while Codex passes `max` through verbatim — a distinct native level above
-`xhigh` in current codex-cli; models that do not advertise it reject the value with Codex's
+`minimal` to `low`; Grok has no distinct `max` level and treats `max` as `xhigh`; Copilot,
+Droid, and Pi send `max` only for models that support it and lower it otherwise, while Codex
+passes `max` through verbatim — a distinct native level above `xhigh` in current codex-cli;
+models that do not advertise it reject the value with Codex's
 own error rather than being silently downgraded. Codex, Pi, OpenCode, Gemini, and Cursor
 otherwise record exact requested values where those overrides are supported.
 If stdout contains stable JSON or JSONL runtime fields such as `model`, `modelId`,
