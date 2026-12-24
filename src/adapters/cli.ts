@@ -29,11 +29,18 @@ import type { CliEngine, CliInvocation, CliRunResult } from "./cli-types.js";
 import { applyCodexExecFlags, codexExecFlagSupport } from "./codex-exec-flags.js";
 import { codexCliWebSearchPolicy, codexWebSearchMetadata } from "./codex-options.js";
 import {
+  copilotCliEffortFlag,
   copilotCliReviewPolicyCliFlags,
   copilotCliReviewPolicyFlagsForArgs,
   copilotReviewPolicyMetadata,
+  copilotUnsafeEnvKeys,
 } from "./copilot-tool-policy.js";
-import { assertCopilotExecutableSupportsReviewPolicy } from "./copilot.js";
+import {
+  assertCopilotExecutableSupportsReviewPolicy,
+  copilotAdapter,
+  copilotCliRemoteOptOutArg,
+  copilotModelAdvertisesMaxEffort,
+} from "./copilot.js";
 import { cursorCliSupportsStreamJsonOutput } from "./cursor-policy.js";
 import {
   type DroidCliReviewPolicyOptions,
@@ -94,20 +101,20 @@ type PreparedPolicyCheckState = {
   policyFingerprint?: string;
   droidPolicySupport?: DroidCliReviewPolicySupport;
   claudeOptionalFlags?: string[];
+  copilotRemoteOptOutArg?: string;
 };
 
 const preparedPolicyChecks = new WeakMap<object, PreparedPolicyCheckState>();
+const copilotCatalogTimeoutMs = 20_000;
 const copilotCliNodeBootstrapEnvKeys = ["NODE_OPTIONS", "NODE_PATH"];
 const copilotCliPolicyEnvIgnoredKeys = [
+  ...copilotUnsafeEnvKeys,
   "APPDATA",
-  "COPILOT_ALLOW_ALL",
   "COPILOT_AUTO_UPDATE",
   "COPILOT_CACHE_HOME",
-  "COPILOT_CUSTOM_INSTRUCTIONS_DIRS",
   "COPILOT_HOME",
   "COPILOT_OTEL_ENABLED",
   "GH_CONFIG_DIR",
-  "GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS",
   "HOME",
   "HOMEDRIVE",
   "HOMEPATH",
@@ -124,7 +131,18 @@ const copilotCliPolicyEnvIgnoredKeys = [
   "XDG_STATE_HOME",
 ];
 
-export function createCliAdapter(engine: CliEngine): ReviewAdapter {
+type CliAdapterDependencies = {
+  listCopilotModels: NonNullable<ReviewAdapter["listModels"]>;
+};
+
+const defaultCliAdapterDependencies: CliAdapterDependencies = {
+  listCopilotModels: async (input) => (await copilotAdapter.listModels?.(input)) ?? [],
+};
+
+export function createCliAdapter(
+  engine: CliEngine,
+  dependencies: CliAdapterDependencies = defaultCliAdapterDependencies,
+): ReviewAdapter {
   const spec = cliSpecs[engine];
   const capability = cliCapability(engine);
   return {
@@ -188,7 +206,8 @@ export function createCliAdapter(engine: CliEngine): ReviewAdapter {
             invocation,
             input,
           );
-          await prepareCopilotCliInvocation(invocation, input, preparedPolicyCheck !== undefined);
+          await prepareCopilotCliInvocation(invocation, input, preparedPolicyCheck);
+          await applyCopilotCliMaxEffort(dependencies, invocation, input);
         }
         if (engine === "droid") {
           const preparedPolicyCheck = await hasPreparedPolicyCheck(
@@ -293,6 +312,7 @@ async function prepareCliAdapter(
   let policyCheckFingerprint: string | undefined;
   let droidPolicySupport: DroidCliReviewPolicySupport | undefined;
 
+  let copilotRemoteOptOutArg: string | undefined;
   let claudeOptionalFlags: string[] | undefined;
   if (engine === "claude") {
     const policyEnv = input.env ?? process.env;
@@ -326,14 +346,15 @@ async function prepareCliAdapter(
     const requiredFlags = copilotCliReviewPolicyFlagsForArgs([
       ...copilotCliReviewPolicyCliFlags,
       ...(input.reviewer.model !== undefined ? ["--model"] : []),
-      ...(input.reviewer.effort !== undefined ? ["--effort"] : []),
+      ...(input.reviewer.effort !== undefined ? [copilotCliEffortFlag] : []),
     ]);
     await assertCopilotCliExecutableOutsideWorkspace(resolvedExecutable, input);
-    policyCheckEnvFingerprint = await assertCopilotExecutableSupportsReviewPolicyWithIsolatedHome(
-      resolvedExecutable,
-      input,
-      requiredFlags,
-    );
+    ({ envFingerprint: policyCheckEnvFingerprint, remoteOptOutArg: copilotRemoteOptOutArg } =
+      await assertCopilotExecutableSupportsReviewPolicyWithIsolatedHome(
+        resolvedExecutable,
+        input,
+        requiredFlags,
+      ));
     verifiedPolicyChecks.push(engine);
     policyChecks.push({
       name: "copilot-policy",
@@ -403,6 +424,7 @@ async function prepareCliAdapter(
         : {}),
       ...(droidPolicySupport !== undefined ? { droidPolicySupport } : {}),
       ...(claudeOptionalFlags !== undefined ? { claudeOptionalFlags } : {}),
+      ...(copilotRemoteOptOutArg !== undefined ? { copilotRemoteOptOutArg } : {}),
       ...(executableIdentity !== undefined
         ? { executableIdentity: { ...executableIdentity } }
         : {}),
@@ -637,14 +659,21 @@ async function assertCopilotExecutableSupportsReviewPolicyWithIsolatedHome(
   resolvedExecutable: string,
   input: ReviewAdapterPreflightInput,
   requiredFlags: readonly string[],
-): Promise<string> {
+): Promise<{ envFingerprint: string; remoteOptOutArg: string }> {
   const tempDir = await createCliTempDir(input, "diffwarden-copilot-preflight-", {
     requireOutsideWorkspace: true,
   });
   try {
     const env = await copilotCliPolicyProbeEnv(input, tempDir);
-    await assertCopilotExecutableSupportsReviewPolicy(resolvedExecutable, env, requiredFlags);
-    return cliPolicyEnvFingerprint(env, cliPolicyEnvIgnoredKeys("copilot"));
+    const help = await assertCopilotExecutableSupportsReviewPolicy(
+      resolvedExecutable,
+      env,
+      requiredFlags,
+    );
+    return {
+      envFingerprint: cliPolicyEnvFingerprint(env, cliPolicyEnvIgnoredKeys("copilot")),
+      remoteOptOutArg: copilotCliRemoteOptOutArg(help),
+    };
   } finally {
     await rm(tempDir, { force: true, recursive: true });
   }
@@ -693,14 +722,7 @@ async function copilotCliPolicyProbeEnv(
       TMP: toolOutputTempDir,
       TEMP: toolOutputTempDir,
     },
-    [
-      "COPILOT_ALLOW_ALL",
-      "COPILOT_CUSTOM_INSTRUCTIONS_DIRS",
-      "GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS",
-      "HOMEDRIVE",
-      "HOMEPATH",
-      ...copilotCliNodeBootstrapEnvKeys,
-    ],
+    [...copilotUnsafeEnvKeys, "HOMEDRIVE", "HOMEPATH", ...copilotCliNodeBootstrapEnvKeys],
   );
 }
 
@@ -962,21 +984,65 @@ async function prepareDroidCliInvocation(
 async function prepareCopilotCliInvocation(
   invocation: CliInvocation,
   input: ReviewAdapterInput,
-  policyAlreadyChecked = false,
+  preparedPolicyCheck: PreparedPolicyCheckState | undefined,
 ): Promise<void> {
   const env = cliInvocationEnv(invocation, input);
   invocation.resolvedExecutable =
     invocation.resolvedExecutable ?? (await resolveExecutable(invocation.executable, env));
   await assertCopilotCliExecutableOutsideWorkspace(invocation.resolvedExecutable, input);
   const requiredFlags = copilotCliReviewPolicyFlagsForArgs(invocation.args);
-  if (policyAlreadyChecked && requiredFlags.length === copilotCliReviewPolicyCliFlags.length) {
+  let remoteOptOutArg = preparedPolicyCheck?.copilotRemoteOptOutArg;
+  if (
+    remoteOptOutArg === undefined ||
+    requiredFlags.length !== copilotCliReviewPolicyCliFlags.length
+  ) {
+    remoteOptOutArg = copilotCliRemoteOptOutArg(
+      await assertCopilotExecutableSupportsReviewPolicy(
+        invocation.resolvedExecutable,
+        env,
+        requiredFlags,
+      ),
+    );
+  }
+  invocation.args.splice(invocation.args.indexOf("--no-auto-update"), 0, remoteOptOutArg);
+}
+
+/**
+ * buildInvocation maps "max" to "xhigh" because not every Copilot model accepts native max.
+ * Restore max when the catalog says the model does; a failed lookup keeps the safe downgrade.
+ */
+async function applyCopilotCliMaxEffort(
+  dependencies: CliAdapterDependencies,
+  invocation: CliInvocation,
+  input: ReviewAdapterInput,
+): Promise<void> {
+  const { reviewer } = input;
+  const model = providerQualifiedModel(reviewer);
+  const effortIndex = invocation.args.indexOf(copilotCliEffortFlag);
+  if (reviewer.effort !== "max" || model === undefined || effortIndex === -1) {
     return;
   }
-  await assertCopilotExecutableSupportsReviewPolicy(
-    invocation.resolvedExecutable,
-    env,
-    requiredFlags,
-  );
+  const timeout = AbortSignal.timeout(copilotCatalogTimeoutMs);
+  const models = await dependencies
+    .listCopilotModels({
+      reviewer,
+      cwd: input.cwd,
+      ...(input.env !== undefined ? { env: input.env } : {}),
+      signal: input.signal === undefined ? timeout : AbortSignal.any([input.signal, timeout]),
+    })
+    .catch(() => []);
+  if (!copilotModelAdvertisesMaxEffort(models, model)) {
+    return;
+  }
+  invocation.args[effortIndex + 1] = "max";
+  invocation.metadata = {
+    ...invocation.metadata,
+    ...effortResolutionMetadata({
+      requested: "max",
+      resolved: "max",
+      source: reviewer.effortSource ?? "requested",
+    }),
+  };
 }
 
 function applyDroidCliPolicySupport(

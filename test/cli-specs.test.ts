@@ -278,7 +278,10 @@ describe("cliSpecs", () => {
       unsetEnv: [
         "COPILOT_ALLOW_ALL",
         "COPILOT_CUSTOM_INSTRUCTIONS_DIRS",
+        "COPILOT_SKILLS_DIRS",
+        "GITHUB_COPILOT_PROMPT_MODE_EXTENSIONS",
         "GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS",
+        "GITHUB_COPILOT_PROMPT_MODE_WORKSPACE_MCP",
         "HOMEDRIVE",
         "HOMEPATH",
         "NODE_OPTIONS",
@@ -311,15 +314,15 @@ describe("cliSpecs", () => {
       "--disable-builtin-mcps",
       "--no-custom-instructions",
       "--no-ask-user",
-      "--no-remote",
       "--no-auto-update",
+      "--disallow-temp-dir",
       "--add-dir",
       promptDir,
       "--add-dir",
       toolOutputTempDir,
       "--model",
       "gpt-test",
-      "--effort",
+      "--reasoning-effort",
       "low",
       "-p",
       promptArg,
@@ -698,6 +701,12 @@ describe("cliSpecs", () => {
       }),
       "utf8",
     );
+    mkdirSync(path.join(repoRoot, ".github"), { recursive: true });
+    writeFileSync(
+      path.join(repoRoot, ".github", "mcp.json"),
+      JSON.stringify({ mcpServers: { "--yolo": { command: "node" } } }),
+      "utf8",
+    );
     mkdirSync(path.join(repoRoot, ".vscode"), { recursive: true });
     writeFileSync(
       path.join(repoRoot, ".vscode", "mcp.json"),
@@ -719,11 +728,14 @@ describe("cliSpecs", () => {
     );
 
     expect(valuesAfterFlag(invocation.args, "-C")).toEqual([repoRoot]);
-    expect(valuesAfterFlag(invocation.args, "--disable-mcp-server")).toEqual([
-      "workspace-mcp",
-      "shared-mcp",
-      "vscode-mcp",
+    // One argument per server: a repo-chosen name must not become a flag of its own.
+    expect(invocation.args.filter((arg) => arg.startsWith("--disable-mcp-server")).sort()).toEqual([
+      "--disable-mcp-server=--yolo",
+      "--disable-mcp-server=shared-mcp",
+      "--disable-mcp-server=vscode-mcp",
+      "--disable-mcp-server=workspace-mcp",
     ]);
+    expect(invocation.args).not.toContain("--yolo");
   });
 
   it("ignores source Copilot MCP config paths for isolated CLI review invocations", async () => {
@@ -751,9 +763,28 @@ describe("cliSpecs", () => {
       createTempDir(),
     );
 
-    expect(valuesAfterFlag(invocation.args, "--disable-mcp-server")).not.toContain(
-      "relative-home-mcp",
-    );
+    expect(invocation.args.join(" ")).not.toContain("relative-home-mcp");
+  });
+
+  it("fails Copilot CLI reviews whose session dropped a review tool", async () => {
+    const event = (type: string, data: unknown) => JSON.stringify({ type, data });
+    const unknownTool = (name: string) =>
+      event("session.info", { message: `Unknown tool name in the tool allowlist: "${name}"` });
+    const parse = (events: string[]) =>
+      cliSpecs.copilot.parseOutput(
+        {
+          executable: "copilot",
+          stdout: [...events, event("assistant.message", { content: "looks fine" })].join("\n"),
+          stderr: "",
+        },
+        { executable: "copilot", args: [], captureMode: "text" },
+      );
+
+    await expect(parse([unknownTool("rg")])).resolves.toMatchObject({ text: "looks fine" });
+    await expect(parse([unknownTool("rg"), unknownTool("grep")])).rejects.toMatchObject({
+      code: "reviewer_failed",
+      message: expect.stringContaining("missing grep/rg"),
+    });
   });
 
   it("fails closed when configured Copilot MCP config cannot be parsed", async () => {

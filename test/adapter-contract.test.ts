@@ -208,7 +208,7 @@ for arg in "$@"; do
   elif [ "$executable" = "droid" ]; then
     printf '%s' '${droidCliReviewPolicyCliFlags.join(" ")}'
   elif [ "$executable" = "copilot" ]; then
-    printf '%s' '${copilotCliReviewPolicyCliFlags.join(" ")}'
+    printf '%s' '${[...copilotCliReviewPolicyCliFlags, "--sync-session"].join(" ")}'
   elif [ "$executable" = "gemini" ]; then
     printf '%s' '${geminiCliReviewPolicyCliFlags.join(" ")}'
   elif [ "$executable" = "grok" ]; then

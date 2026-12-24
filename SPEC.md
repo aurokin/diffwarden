@@ -1328,7 +1328,7 @@ Rules:
 - Secrets in config must be env var references only. Do not support literal API keys in committed or user config.
 - Pi is the recommended default reviewer profile because it supports the broadest provider surface. Claude subscription users should configure a Claude profile, Cursor subscription users should configure a Cursor profile, and other provider routes should generally use Pi profiles.
 
-The public `effort` vocabulary follows Pi thinking levels plus Claude's top tier: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. Engines without a distinct `max` level treat `max` as `xhigh` (OpenCode passes it through verbatim because its effort values are model variant names). Adapter mappings are:
+The public `effort` vocabulary follows Pi thinking levels plus Claude's top tier: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. Engines without a distinct `max` level treat `max` as `xhigh`; Copilot does so only for models that do not advertise `max` (OpenCode passes it through verbatim because its effort values are model variant names). Adapter mappings are:
 
 - Pi: treat `max` as `xhigh`, clamp the requested level through model metadata, send the effective `thinkingLevel`, and record requested/effective/supported effort metadata.
 - Claude: `off` disables thinking where the model allows it and otherwise runs as `low`; `minimal` maps to `low`; `low` through `max` pass through natively, with SDK preflight substituting within the top tier (`xhigh`/`max`) when the model catalog exposes only one of the two.

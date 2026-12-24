@@ -179,7 +179,7 @@ Current SDK coverage:
 | Claude SDK | Reports the model that answered (`provider-result`), or the model Diffwarden passes to the SDK before the run, using `sonnet` when no override is configured. | Maps public effort values to Claude native effort. `off` disables thinking where the model allows it and otherwise runs as `low`. |
 | Pi SDK | Reports the selected authenticated provider/model from Pi's model registry. | Reports the requested and clamped Pi thinking level. |
 | Droid SDK | Reads the effective spec-mode model from `session.settings`. | Reads the effective spec-mode reasoning effort from `session.settings`. |
-| Copilot SDK | Reports the requested model and promotes provider-result model metadata from `assistant.usage` / `assistant.message` events when available. | Maps `minimal` to `low`, omits SDK reasoning effort for `off`, and promotes provider-result effort metadata when available. |
+| Copilot SDK | Reports the requested model and promotes provider-result model metadata from `assistant.usage` / `assistant.message` events when available. | Maps `minimal` to `low`, sends `max` when the model advertises it and `xhigh` otherwise, omits SDK reasoning effort for `off`, and promotes provider-result effort metadata when available. |
 
 CLI transports always report deterministic values that Diffwarden passes on the command line:
 `requestedModel` / `requestedEffort` preserve configured or per-run overrides, and
@@ -779,10 +779,13 @@ and an empty `mcp-config.json`, because the SDK only serializes explicit `mcpSer
 not expose the CLI's `--disable-mcp-server` switch. Infinite sessions are disabled so review
 runs do not create persistent workspace checkpoints/history. The session exposes only
 Copilot's read/search tools:
-`builtin:view`, `builtin:read_file`, `builtin:file_search`, and `builtin:grep_search`.
-In Copilot naming, `file_search` is the glob-style file finder and `grep_search` is text search.
-Diffwarden also scrubs the Copilot repo-hook override environment variable before starting the
-SDK runtime.
+`builtin:view`, `builtin:glob`, and content search, which Copilot names `builtin:rg` for GPT
+models and `builtin:grep` for others. Copilot silently ignores unknown tool names, so preflight
+starts the runtime offline without credentials, reads back the resolved tools, and fails when
+viewing, content search, or file search is missing. Each run checks its own session again before
+sending the prompt. Diffwarden also scrubs the Copilot environment variables that load
+repository hooks, extensions, MCP servers, skills, or instructions before starting the SDK
+runtime.
 The SDK permission handler
 approves `read` permission requests and rejects shell, write, URL, MCP, memory, custom-tool,
 hook, extension, and other permission kinds.
@@ -796,7 +799,8 @@ By default the SDK path reads Copilot auth from `sdkOptions.baseDirectory`, then
 and points the runtime at that staged home. Diffwarden rejects SDK reviews when the source
 Copilot home resolves inside the reviewed workspace, because Copilot's read/search tools are
 intentionally allowed to inspect repository files. Explicit `sdkOptions.executable` runtime
-overrides and GitHub CLI auth directories derived from `GH_CONFIG_DIR`, `XDG_CONFIG_HOME`,
+overrides must speak the SDK's protocol (3 for `@github/copilot-sdk` 1.0.x; CLI 1.0.129 speaks 4
+and is rejected with instructions). They and GitHub CLI auth directories derived from `GH_CONFIG_DIR`, `XDG_CONFIG_HOME`,
 `HOME`, `USERPROFILE`, or Windows AppData must also resolve outside the reviewed workspace.
 Set `sdkOptions.executable` to force the SDK runtime to spawn a Copilot-named runtime binary
 or readable `.js` runtime entry. Diffwarden launches `.js` entries through Node. Otherwise,
@@ -809,9 +813,10 @@ repository itself.
 Copilot CLI transport uses `-p/--prompt` for non-interactive mode, writes the large assembled
 review prompt to a run-scoped prompt file, requests JSONL output, and uses the same read/search
 tool list. The CLI currently requires `--allow-all-tools` in non-interactive mode. Diffwarden
-pairs it with `--available-tools view,read_file,file_search,grep_search`, explicit
+pairs it with `--available-tools view,grep,rg,glob`, explicit
 write/shell/URL denials, disabled built-in and repo-configured MCP servers, disabled custom
-instructions, disabled ask-user, disabled remote control, explicit `--add-dir` roots for the
+instructions, disabled ask-user, disabled remote sessions (`--sync-session=off` or, on older
+CLIs, `--no-remote`), `--disallow-temp-dir`, explicit `--add-dir` roots for the
 prompt directory and a run-scoped tool-output temp directory, `COPILOT_ALLOW_ALL` scrubbing,
 Node loader env scrubbing, and repo-hook override env scrubbing. Each CLI run receives a
 temporary `HOME`/`COPILOT_HOME`, isolated `GH_CONFIG_DIR`, and Windows `APPDATA`/`LOCALAPPDATA`
@@ -972,8 +977,9 @@ for values it explicitly passes, including provider-qualified model strings such
 `openrouter/anthropic/claude-sonnet`. Effort mappings follow the invocation arguments: Claude
 maps `minimal` to `low` and passes `low` through `max` verbatim on the CLI transport (the SDK
 transport resolves `xhigh`/`max` against the model catalog at preflight); Droid and Grok map
-`minimal` to `low`; engines without a distinct `max` level (Droid, Grok, Copilot, Pi) treat
-`max` as `xhigh`, while Codex passes `max` through verbatim — a distinct native level above
+`minimal` to `low`; engines without a distinct `max` level (Droid, Grok, Pi) treat
+`max` as `xhigh`; Copilot sends `max` only when its catalog lists it for the model and `xhigh`
+otherwise, while Codex passes `max` through verbatim — a distinct native level above
 `xhigh` in current codex-cli; models that do not advertise it reject the value with Codex's
 own error rather than being silently downgraded. Codex, Pi, OpenCode, Gemini, and Cursor
 otherwise record exact requested values where those overrides are supported.

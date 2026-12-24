@@ -3,8 +3,16 @@ import path from "node:path";
 import type { PermissionRequest, PermissionRequestResult } from "@github/copilot-sdk";
 import type { PermissionHandler } from "@github/copilot-sdk";
 
-export const copilotReviewReadTools = ["view", "read_file"] as const;
-export const copilotReviewSearchTools = ["file_search", "grep_search"] as const;
+// Verified with session.tools.getCurrentMetadata on SDK runtime 1.0.83 and with CLI 1.0.79 and
+// 1.0.129: content search is named `rg` for GPT models and `grep` for every other model. A
+// session therefore resolves only one of the two and reports the other as unknown.
+export const copilotReviewReadTools = ["view"] as const;
+export const copilotReviewContentSearchTools = ["grep", "rg"] as const;
+export const copilotReviewFileSearchTools = ["glob"] as const;
+export const copilotReviewSearchTools = [
+  ...copilotReviewContentSearchTools,
+  ...copilotReviewFileSearchTools,
+] as const;
 export const copilotReviewAvailableTools = [
   ...copilotReviewReadTools,
   ...copilotReviewSearchTools,
@@ -31,6 +39,24 @@ export const copilotReviewExcludedTools = [
 
 export const copilotCliReviewDeniedToolPatterns = ["write", "shell", "url"] as const;
 export const copilotCliDisableMcpServerFlag = "--disable-mcp-server";
+// CLI 1.0.129 help lists only the long name; 1.0.79 lists both, so the long name works for each.
+export const copilotCliEffortFlag = "--reasoning-effort";
+// Remote-session opt-outs, newest first. CLI 1.0.129 dropped --no-remote from its help in favor
+// of --sync-session, while older CLIs only document --no-remote. Pass the documented one.
+export const copilotCliRemoteOptOuts = [
+  { flag: "--sync-session", arg: "--sync-session=off" },
+  { flag: "--no-remote", arg: "--no-remote" },
+] as const;
+
+/** Ambient variables that let the reviewed workspace load code, config, or broader access. */
+export const copilotUnsafeEnvKeys = [
+  "COPILOT_ALLOW_ALL",
+  "COPILOT_CUSTOM_INSTRUCTIONS_DIRS",
+  "COPILOT_SKILLS_DIRS",
+  "GITHUB_COPILOT_PROMPT_MODE_EXTENSIONS",
+  "GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS",
+  "GITHUB_COPILOT_PROMPT_MODE_WORKSPACE_MCP",
+] as const;
 
 export const copilotCliReviewPolicyCliFlags = [
   "-C",
@@ -44,15 +70,15 @@ export const copilotCliReviewPolicyCliFlags = [
   "--disable-builtin-mcps",
   "--no-custom-instructions",
   "--no-ask-user",
-  "--no-remote",
   "--no-auto-update",
+  "--disallow-temp-dir",
   "--add-dir",
 ] as const;
 
 export function copilotCliReviewPolicyFlagsForArgs(args: readonly string[]): string[] {
   const flags: string[] = [...copilotCliReviewPolicyCliFlags];
-  for (const optionalFlag of [copilotCliDisableMcpServerFlag, "--model", "--effort"]) {
-    if (args.includes(optionalFlag)) {
+  for (const optionalFlag of [copilotCliDisableMcpServerFlag, "--model", copilotCliEffortFlag]) {
+    if (args.some((arg) => arg === optionalFlag || arg.startsWith(`${optionalFlag}=`))) {
       flags.push(optionalFlag);
     }
   }
@@ -71,6 +97,28 @@ export function copilotReviewAvailableToolsArg(): string {
 
 export function copilotReviewExcludedToolsArg(): string {
   return copilotReviewExcludedTools.join(",");
+}
+
+/**
+ * Explain what a resolved tool list lacks, or return undefined when a review can read, search
+ * contents, and find files. Copilot silently drops allowlisted names it does not know, so a
+ * renamed tool would otherwise leave reviews without search.
+ */
+export function copilotReviewToolGap(resolvedTools: readonly string[]): string | undefined {
+  const missing = [
+    copilotReviewReadTools,
+    copilotReviewContentSearchTools,
+    copilotReviewFileSearchTools,
+  ].filter((group) => !group.some((tool) => resolvedTools.includes(tool)));
+  if (missing.length === 0) {
+    return undefined;
+  }
+  const available = resolvedTools.length === 0 ? "none" : resolvedTools.join(", ");
+  return `missing ${missing.map((group) => group.join("/")).join(", ")} (resolved: ${available})`;
+}
+
+export function copilotToolGapMessage(source: string, gap: string): string {
+  return `${source} did not expose the tools a review needs: ${gap}. Copilot may have renamed its built-in tools; update Diffwarden or use a compatible Copilot runtime.`;
 }
 
 export function copilotReviewPolicyMetadata(): Record<string, unknown> {

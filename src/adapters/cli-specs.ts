@@ -56,10 +56,16 @@ import {
   codexCliReviewBaseArgs,
 } from "./codex-tool-policy.js";
 import {
+  copilotCliDisableMcpServerFlag,
+  copilotCliEffortFlag,
   copilotCliReviewDeniedToolPatterns,
+  copilotReviewAvailableTools,
   copilotReviewAvailableToolsArg,
   copilotReviewExcludedToolsArg,
   copilotReviewPolicyMetadata,
+  copilotReviewToolGap,
+  copilotToolGapMessage,
+  copilotUnsafeEnvKeys,
 } from "./copilot-tool-policy.js";
 import { cursorCliReviewMode, cursorCliSandboxMode } from "./cursor-policy.js";
 import { droidSessionTag } from "./droid-session.js";
@@ -241,7 +247,7 @@ function copilotReviewPrompt(prompt: string): string {
   return [
     "GitHub Copilot transport note:",
     "- The complete patch is included below; treat it as the source of truth for diff-backed reviews.",
-    "- Only view/read_file/file_search/grep_search are available for local context.",
+    "- Only view, glob, and grep (named rg on some models) are available for local context.",
     "- Do not edit files, run shell commands, fetch URLs, use MCP tools, store memory, spawn tasks, or delegate to subagents.",
     "- Return the final ReviewResult JSON as soon as you have enough evidence.",
     "",
@@ -258,7 +264,9 @@ function copilotReviewPromptFileInstruction(promptPath: string): string {
 
 async function copilotMcpDisableArgs(input: ReviewAdapterInput): Promise<string[]> {
   const names = await copilotConfiguredMcpServerNames(input);
-  return names.flatMap((name) => ["--disable-mcp-server", name]);
+  // Names come from the reviewed repo: the single-argument form keeps a name such as "--yolo"
+  // from being parsed as a flag of its own.
+  return names.map((name) => `${copilotCliDisableMcpServerFlag}=${name}`);
 }
 
 async function copilotConfiguredMcpServerNames(input: ReviewAdapterInput): Promise<string[]> {
@@ -274,7 +282,11 @@ async function copilotConfiguredMcpServerNames(input: ReviewAdapterInput): Promi
 function copilotMcpConfigPaths(input: ReviewAdapterInput): string[] {
   const reviewRoot = copilotCliReviewRoot(input);
   // CLI runs stage an empty Copilot home MCP config, so only repo-local MCP configs can apply.
-  return [path.join(reviewRoot, ".mcp.json"), path.join(reviewRoot, ".vscode", "mcp.json")];
+  return [
+    path.join(reviewRoot, ".mcp.json"),
+    path.join(reviewRoot, ".github", "mcp.json"),
+    path.join(reviewRoot, ".vscode", "mcp.json"),
+  ];
 }
 
 function copilotCliReviewRoot(input: ReviewAdapterInput): string {
@@ -755,6 +767,28 @@ function copilotReviewSettings(): Record<string, unknown> {
 
 async function writeCopilotJson(filePath: string, value: Record<string, unknown>): Promise<void> {
   await writeFile(filePath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+}
+
+/**
+ * The CLI has no command that lists tools, but each run reports the allowlisted names it did not
+ * recognize. What remains is what the reviewer could use.
+ */
+function copilotResolvedCliTools(raw: string): string[] {
+  const unknown = new Set<string>();
+  for (const event of copilotJsonLineEvents(raw)) {
+    if (!isRecord(event) || event.type !== "session.info" || !isRecord(event.data)) {
+      continue;
+    }
+    const message = event.data.message;
+    const name =
+      typeof message === "string"
+        ? /^Unknown tool name in the tool allowlist: "([^"]+)"/.exec(message)?.[1]
+        : undefined;
+    if (name !== undefined) {
+      unknown.add(name);
+    }
+  }
+  return copilotReviewAvailableTools.filter((tool) => !unknown.has(tool));
 }
 
 function copilotStructuredReview(raw: string): unknown | undefined {
@@ -1327,8 +1361,10 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
         ...(await copilotMcpDisableArgs(input)),
         "--no-custom-instructions",
         "--no-ask-user",
-        "--no-remote",
+        // cli.ts inserts the remote-session opt-out that this executable documents.
         "--no-auto-update",
+        // The CLI otherwise lets search tools read the shared system temp directory.
+        "--disallow-temp-dir",
         "--add-dir",
         promptDir,
         "--add-dir",
@@ -1336,7 +1372,7 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
       );
       pushModel(args, input.reviewer);
       if (input.reviewer.effort !== undefined) {
-        args.push("--effort", copilotCliEffort(input.reviewer.effort));
+        args.push(copilotCliEffortFlag, copilotCliEffort(input.reviewer.effort));
       }
       args.push("-p", copilotReviewPromptFileInstruction(promptPath));
 
@@ -1362,15 +1398,7 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
           TMP: toolOutputTempDir,
           TEMP: toolOutputTempDir,
         },
-        unsetEnv: [
-          "COPILOT_ALLOW_ALL",
-          "COPILOT_CUSTOM_INSTRUCTIONS_DIRS",
-          "GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS",
-          "HOMEDRIVE",
-          "HOMEPATH",
-          "NODE_OPTIONS",
-          "NODE_PATH",
-        ],
+        unsetEnv: [...copilotUnsafeEnvKeys, "HOMEDRIVE", "HOMEPATH", "NODE_OPTIONS", "NODE_PATH"],
         // --output-format json always emits JSONL on stdout (byte-identical
         // with --stream on/off, live-verified 2026-07-15); the dialect only
         // shapes debug summaries. parseOutput is untouched.
@@ -1389,6 +1417,11 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
       const errorMessage = copilotFatalErrorMessage(result.stdout);
       if (errorMessage !== undefined) {
         throw reviewerFailed(`Copilot reviewer failed: ${errorMessage}`);
+      }
+
+      const toolGap = copilotReviewToolGap(copilotResolvedCliTools(result.stdout));
+      if (toolGap !== undefined) {
+        throw reviewerFailed(copilotToolGapMessage("Copilot CLI session", toolGap));
       }
 
       const structured = copilotStructuredReview(result.stdout);

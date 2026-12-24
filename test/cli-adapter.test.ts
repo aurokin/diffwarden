@@ -346,7 +346,7 @@ describe("createCliAdapter", () => {
       captureMode: "text",
       readonlyCapability: "tool-restricted",
       copilotToolPolicy: "read-search-allowlist",
-      copilotAllowedTools: ["view", "read_file", "file_search", "grep_search"],
+      copilotAllowedTools: ["view", "grep", "rg", "glob"],
       requestedModel: "gpt-test",
       resolvedModel: "gpt-test",
       requestedEffort: "off",
@@ -369,12 +369,13 @@ describe("createCliAdapter", () => {
         "--disable-builtin-mcps",
         "--no-custom-instructions",
         "--no-ask-user",
-        "--no-remote",
+        "--sync-session=off",
         "--no-auto-update",
+        "--disallow-temp-dir",
         "--add-dir",
         "--model",
         "gpt-test",
-        "--effort",
+        "--reasoning-effort",
         "none",
         "-p",
       ]),
@@ -404,7 +405,6 @@ describe("createCliAdapter", () => {
       ]),
     );
     expect(invocation.args).not.toContain("--attachment");
-    expect(invocation.args).not.toContain("--disallow-temp-dir");
     expect(invocation.stdin).toBe("");
     expect(invocation.args).not.toContain("--allow-all");
     expect(invocation.args).not.toContain("--yolo");
@@ -646,6 +646,53 @@ describe("createCliAdapter", () => {
       code: "missing_requirement",
       message: expect.stringContaining("--model"),
     });
+  });
+
+  it("uses the remote-session opt-out older Copilot CLIs document", async () => {
+    const harness = createHarness("copilot");
+    const adapter = createCliAdapter("copilot");
+    const reviewer = createReviewer("copilot", harness.executable);
+    const env = { ...harness.env, DIFFWARDEN_FAKE_COPILOT_REMOTE_FLAG: "--no-remote" };
+
+    await adapter.run({ ...createInput(reviewer, harness), env });
+
+    expect(harness.readInvocation().args).toContain("--no-remote");
+    expect(harness.readInvocation().args).not.toContain("--sync-session=off");
+  });
+
+  it("fails Copilot CLI preflight when no remote-session opt-out is documented", async () => {
+    const harness = createHarness("copilot");
+    await expect(
+      createCliAdapter("copilot").preflight?.({
+        cwd: harness.cwd,
+        reviewer: createReviewer("copilot", harness.executable),
+        readonly: true,
+        env: { ...harness.env, DIFFWARDEN_FAKE_COPILOT_REMOTE_FLAG: "" },
+      }),
+    ).rejects.toMatchObject({
+      code: "missing_requirement",
+      message: expect.stringContaining("disable remote sessions"),
+    });
+  });
+
+  it.each([
+    [["low", "high", "max"], "max"],
+    [["low", "high", "xhigh"], "xhigh"],
+  ])("maps Copilot CLI max effort through catalog levels %j", async (levels, expected) => {
+    const harness = createHarness("copilot");
+    const adapter = createCliAdapter("copilot", {
+      listCopilotModels: async () => [{ value: "gpt-test", supportedEffortLevels: levels }],
+    });
+    const reviewer = createReviewer("copilot", harness.executable, {
+      model: "gpt-test",
+      effort: "max",
+    });
+
+    const output = await adapter.run(createInput(reviewer, harness));
+
+    const { args } = harness.readInvocation();
+    expect(args[args.indexOf("--reasoning-effort") + 1]).toBe(expected);
+    expect(output.metadata).toMatchObject({ requestedEffort: "max", resolvedEffort: expected });
   });
 
   it("reuses Copilot CLI policy preflight checks during prepared runs", async () => {
@@ -2594,7 +2641,7 @@ describe("cli adapter always-JSONL debug summaries", () => {
     const { stdoutText } = await runWithAndWithoutDebug("copilot");
 
     expect(stdoutText).toContain("[session.started]");
-    expect(stdoutText).toContain("copilot streaming\n[tool_use grep_search]");
+    expect(stdoutText).toContain("copilot streaming\n[tool_use grep]");
     // The legacy assistant event renders as a payload-free marker.
     expect(stdoutText).toContain("[assistant]");
     // message_delta events are skipped entirely (duplication hazard).
@@ -2827,12 +2874,14 @@ if (engine === "copilot" && process.argv.includes("--help")) {
   if (process.env.DIFFWARDEN_FAKE_OLD_COPILOT_HELP === "1") {
     process.stdout.write("-p -C --output-format");
   } else {
-    let flagsHelp = ${JSON.stringify([...copilotCliReviewPolicyCliFlags, "--model", "--effort"])};
+    let flagsHelp = ${JSON.stringify([...copilotCliReviewPolicyCliFlags, "--model", "--reasoning-effort"])};
+    const remoteFlag = process.env.DIFFWARDEN_FAKE_COPILOT_REMOTE_FLAG ?? "--sync-session";
+    if (remoteFlag) flagsHelp.push(remoteFlag);
     if (process.env.DIFFWARDEN_FAKE_COPILOT_NO_PROMPT_HELP === "1") {
       flagsHelp = flagsHelp.filter((flag) => flag !== "-p");
     }
     if (process.env.DIFFWARDEN_FAKE_COPILOT_NO_MODEL_EFFORT_HELP === "1") {
-      flagsHelp = flagsHelp.filter((flag) => flag !== "--model" && flag !== "--effort");
+      flagsHelp = flagsHelp.filter((flag) => flag !== "--model" && flag !== "--reasoning-effort");
     }
     process.stdout.write(flagsHelp.join(" "));
   }
@@ -3077,7 +3126,7 @@ if (engine === "codex") {
   }
   process.stdout.write(JSON.stringify({ type: "session.started", sessionId: "sess-1" }) + "\\n");
   process.stdout.write(JSON.stringify({ type: "assistant.message_delta", data: { content: "secret partial", requestId: "req-1" } }) + "\\n");
-  process.stdout.write(JSON.stringify({ type: "assistant.message", data: { content: "copilot streaming", toolRequests: [{ name: "grep_search" }], sessionId: "sess-1", requestId: "req-1", apiCallId: "call-1" } }) + "\\n");
+  process.stdout.write(JSON.stringify({ type: "assistant.message", data: { content: "copilot streaming", toolRequests: [{ name: "grep" }], sessionId: "sess-1", requestId: "req-1", apiCallId: "call-1" } }) + "\\n");
   process.stdout.write(JSON.stringify({ type: "assistant", message: { result: review } }) + "\\n");
 } else if (engine === "opencode" || engine === "pi") {
   process.stdout.write(JSON.stringify({ type: "tool_use", content: "ignored tool output" }) + "\\n");
