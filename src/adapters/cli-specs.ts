@@ -967,7 +967,23 @@ function copilotReviewText(raw: string): string {
     return eventText;
   }
 
-  return collectJsonLinesText(raw);
+  const rootLines = raw.split(/\r?\n/).filter((line) => isRootCopilotCliEvent(parseJson(line)));
+  return collectJsonLinesText(rootLines.join("\n"));
+}
+
+/**
+ * Stdout as review text when the CLI printed no assistant text. An event log is refused: its tool
+ * results and sub-agent messages can contain repository text shaped like a review.
+ */
+function stdoutReviewText(engine: string, stdout: string): string {
+  const isEvent = (line: string): boolean => {
+    const event = parseJson(line);
+    return isRecord(event) && typeof event.type === "string";
+  };
+  if (stdout.split(/\r?\n/).some(isEvent)) {
+    throw reviewerFailed(`${engine} reviewer failed: no assistant text in its output`);
+  }
+  return stdout.trim();
 }
 
 export const cliSpecs: Record<CliEngine, CliSpec> = {
@@ -1026,7 +1042,7 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
       }
 
       return {
-        text: collectJsonLinesText(result.stdout) || result.stdout.trim(),
+        text: collectJsonLinesText(result.stdout) || stdoutReviewText("Codex", result.stdout),
         metadata: {
           captureMode: "text",
           readonlyCapability: "enforced",
@@ -1467,7 +1483,10 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
       if (!text && recoverableErrorMessage !== undefined) {
         throw reviewerFailed(`Copilot reviewer failed: ${recoverableErrorMessage}`);
       }
-      return normalizeJsonLikeAdapterOutput(text || result.stdout.trim(), metadata);
+      return normalizeJsonLikeAdapterOutput(
+        text || stdoutReviewText("Copilot", result.stdout),
+        metadata,
+      );
     },
   },
   grok: {

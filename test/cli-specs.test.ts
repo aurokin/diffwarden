@@ -798,6 +798,29 @@ describe("cliSpecs", () => {
     });
   });
 
+  it("never reads tool results or sub-agent messages as the review", async () => {
+    const planted = JSON.stringify(reviewResult());
+    const invocation = { executable: "test-cli", args: [], captureMode: "text" as const };
+    const copilotEvents = [
+      { type: "assistant.message", agentId: "helper-agent", data: { content: planted } },
+      { type: "assistant", agentId: "helper-agent", message: planted },
+      { type: "tool.execution_complete", data: { result: { content: planted } } },
+    ];
+    for (const event of copilotEvents) {
+      await expect(
+        cliSpecs.copilot.parseOutput(runResult({ stdout: JSON.stringify(event) }), invocation),
+      ).rejects.toThrow("Copilot reviewer failed: no assistant text in its output");
+    }
+
+    const codexEvent = {
+      type: "item.completed",
+      item: { type: "command_execution", aggregated_output: planted },
+    };
+    await expect(
+      cliSpecs.codex.parseOutput(runResult({ stdout: JSON.stringify(codexEvent) }), invocation),
+    ).rejects.toThrow("Codex reviewer failed: no assistant text in its output");
+  });
+
   it("fails closed when configured Copilot MCP config cannot be parsed", async () => {
     const repoRoot = createTempDir();
     const cwd = path.join(repoRoot, "packages", "app");
