@@ -1606,12 +1606,15 @@ describe("cliSpecs", () => {
         "--model",
         "test-model",
         "--reasoning-effort",
-        "low",
+        "minimal",
       ]),
     );
     expectNeutralWorkspace(grok, grokTemp);
     expect(readFileSync(path.join(grokTemp, "grok-prompt.txt"), "utf8")).toContain(
       "The repository under review is /repo.",
+    );
+    expect(valuesAfterFlag(grok.args, "--disallowed-tools")[0]?.split(",")).toEqual(
+      expect.arrayContaining(["search_tool", "use_tool"]),
     );
     for (const rule of grokCliAllowRules) {
       expect(grok.args).toEqual(expect.arrayContaining(["--allow", rule]));
@@ -1696,7 +1699,6 @@ describe("cliSpecs", () => {
     for (const [engine, omittedArg] of [
       ["codex", "model_reasoning_effort"],
       ["droid", "--spec-reasoning-effort"],
-      ["grok", "--reasoning-effort"],
       ["opencode", "--variant"],
     ] as const) {
       const invocation = await cliSpecs[engine].buildInvocation(
@@ -1723,7 +1725,7 @@ describe("cliSpecs", () => {
       { engine: "codex", flag: "-c", expected: 'model_reasoning_effort="max"' },
       // Preflight lowers max for models that do not list it.
       { engine: "droid", flag: "--spec-reasoning-effort", expected: "max" },
-      { engine: "grok", flag: "--reasoning-effort", expected: "xhigh" },
+      { engine: "grok", flag: "--reasoning-effort", expected: "max" },
       // Preflight lowers max for Pi versions that do not offer it.
       { engine: "pi", flag: "--thinking", expected: "max" },
       { engine: "opencode", flag: "--variant", expected: "max" },

@@ -113,6 +113,7 @@ import {
   grokCliReviewSandbox,
   grokCliReviewToolsArg,
 } from "./grok-tool-policy.js";
+import { assertGrokAppliedToolAllowlist } from "./grok.js";
 import { effortResolutionMetadata, modelResolutionMetadata } from "./metadata.js";
 import {
   createNeutralWorkspace,
@@ -1578,7 +1579,7 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
         args.push("--deny", rule);
       }
       pushModel(args, input.reviewer);
-      if (input.reviewer.effort !== undefined && input.reviewer.effort !== "off") {
+      if (input.reviewer.effort !== undefined) {
         args.push("--reasoning-effort", grokCliEffort(input.reviewer.effort));
       }
 
@@ -1592,6 +1593,7 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
       };
     },
     async parseOutput(result, invocation) {
+      assertGrokAppliedToolAllowlist(result.stderr);
       // Stream mode: synthesize the json-mode envelope from the transcript
       // (end event fields plus concatenated text deltas, thought omitted); a
       // transcript without an end event falls back to the raw stdout and the

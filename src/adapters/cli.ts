@@ -66,6 +66,7 @@ import { grokCliReviewPolicyCliFlags } from "./grok-tool-policy.js";
 import {
   assertGrokExecutableSupportsReviewPolicy,
   grokCliSupportsStreamingJsonOutput,
+  grokEffortFallback,
 } from "./grok.js";
 import {
   type ResolutionSource,
@@ -289,7 +290,11 @@ export function createCliAdapter(
         const transcriptTail = antigravityTranscriptDebugCapture(invocation, input);
         let result: CliRunResult;
         try {
-          result = await runCli(invocation, streamCapture?.input ?? input);
+          result = await runCliWithEffortFallback(
+            engine,
+            invocation,
+            streamCapture?.input ?? input,
+          );
         } finally {
           streamCapture?.flush();
           // stop() never throws; the final drain catches transcript lines the
@@ -540,6 +545,39 @@ async function prepareCliAdapter(
     },
     runContext,
   };
+}
+
+async function runCliWithEffortFallback(
+  engine: CliEngine,
+  invocation: CliInvocation,
+  input: ReviewAdapterInput,
+): Promise<CliRunResult> {
+  try {
+    return await runCli(invocation, input);
+  } catch (error) {
+    const fallback =
+      engine === "grok" && error instanceof Error
+        ? grokEffortFallback(input.reviewer.effort, error.message)
+        : undefined;
+    const flagIndex = invocation.args.indexOf("--reasoning-effort");
+    if (fallback === undefined || flagIndex === -1) {
+      throw error;
+    }
+    invocation.args.splice(
+      flagIndex,
+      2,
+      ...(fallback.effort === undefined ? [] : ["--reasoning-effort", fallback.effort]),
+    );
+    invocation.metadata = {
+      ...invocation.metadata,
+      ...effortResolutionMetadata({
+        requested: input.reviewer.effort,
+        resolved: fallback.effort ?? "default",
+        source: "provider-init",
+      }),
+    };
+    return await runCli(invocation, input);
+  }
 }
 
 function cliRunContext(value: unknown): CliRunContext | undefined {
@@ -1515,7 +1553,7 @@ function cliEffortResolution(
 }
 
 function cliOmitsOffEffort(engine: CliEngine): boolean {
-  return ["codex", "droid", "grok", "opencode"].includes(engine);
+  return ["codex", "droid", "opencode"].includes(engine);
 }
 
 function cliResolvedEffort(engine: CliEngine, effort: string, model?: string): string {
@@ -1529,7 +1567,7 @@ function cliResolvedEffort(engine: CliEngine, effort: string, model?: string): s
     return copilotCliEffort(effort);
   }
   if (engine === "grok") {
-    return effort === "off" ? "off" : grokCliEffort(effort);
+    return grokCliEffort(effort);
   }
   return effort;
 }

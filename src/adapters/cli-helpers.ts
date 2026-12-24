@@ -150,11 +150,9 @@ export function pushClaudeModelAndEffort(args: string[], reviewer: ReviewReviewe
   args.push("--effort", effort);
 }
 
+/** Every level is its own tier in Grok; which ones a model accepts is up to the model. */
 export function grokCliEffort(effort: string): string {
-  if (effort === "minimal") {
-    return "low";
-  }
-  return effort === "max" ? "xhigh" : effort;
+  return effort === "off" ? "none" : effort;
 }
 
 /** Preflight lowers `max` to `xhigh` for models that do not list it. */

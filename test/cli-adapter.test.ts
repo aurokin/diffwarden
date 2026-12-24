@@ -276,7 +276,9 @@ describe("createCliAdapter", () => {
         "--model",
         "grok-test",
         "--reasoning-effort",
-        "low",
+        "minimal",
+        "--cwd",
+        invocation.cwd,
       ]),
     );
     expect(path.relative(harness.cwd, invocation.cwd)).toMatch(/^\.\./);
@@ -285,6 +287,66 @@ describe("createCliAdapter", () => {
     expect(invocation.args).toEqual(expect.arrayContaining(["--deny", "Bash"]));
     expect(invocation.args).toEqual(expect.arrayContaining(["--deny", "MCPTool"]));
     expect(invocation.args).not.toContain("--max-turns");
+  });
+
+  it("accepts Grok versions that leave --no-memory out of their help", async () => {
+    expect(grokCliReviewPolicyCliFlags).not.toContain("--no-memory");
+  });
+
+  it.each([
+    ["max", "low, medium, high", ["--reasoning-effort", "high"], "high"],
+    ["minimal", "low, medium, high", ["--reasoning-effort", "low"], "low"],
+    ["off", "low, medium, high", [], "default"],
+  ] as const)(
+    "falls back to a Grok effort the model accepts for %s",
+    async (effort, offered, expectedArgs, resolvedEffort) => {
+      const harness = createHarness("grok");
+      const adapter = createCliAdapter("grok");
+      const reviewer = createReviewer("grok", harness.executable, { effort });
+
+      const output = await adapter.run({
+        ...createInput(reviewer, harness),
+        env: { ...harness.env, DIFFWARDEN_FAKE_GROK_EFFORTS: offered },
+      });
+      const { args } = harness.readInvocation();
+      const flagIndex = args.indexOf("--reasoning-effort");
+
+      expect(flagIndex === -1 ? [] : args.slice(flagIndex, flagIndex + 2)).toEqual(expectedArgs);
+      expect(output.metadata).toMatchObject({ requestedEffort: effort, resolvedEffort });
+    },
+  );
+
+  it("reports a Grok effort the model rejects instead of picking another", async () => {
+    const harness = createHarness("grok");
+    const adapter = createCliAdapter("grok");
+    const reviewer = createReviewer("grok", harness.executable, { effort: "xhigh" });
+
+    await expect(
+      adapter.run({
+        ...createInput(reviewer, harness),
+        env: { ...harness.env, DIFFWARDEN_FAKE_GROK_EFFORTS: "low, medium, high" },
+      }),
+    ).rejects.toMatchObject({ message: expect.stringContaining("use one of: low, medium, high") });
+  });
+
+  it("discards a Grok review that ran with an unrestricted toolset", async () => {
+    const harness = createHarness("grok");
+    const adapter = createCliAdapter("grok");
+    const reviewer = createReviewer("grok", harness.executable);
+
+    await expect(
+      adapter.run({
+        ...createInput(reviewer, harness),
+        env: {
+          ...harness.env,
+          DIFFWARDEN_FAKE_GROK_STDERR:
+            'warning: --tools "list_dir" names no tool, so other tools stay available',
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "reviewer_failed",
+      message: expect.stringContaining('review tool "list_dir"'),
+    });
   });
 
   it("rewrites the Opencode invocation for OpenCode 2", async () => {
