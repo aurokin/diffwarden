@@ -213,8 +213,8 @@ keeps the full free-text escape hatch. A failed fetch (no auth, offline, timeout
 text with a one-line notice naming the engine and its login command, and logging in then
 re-entering the field recovers without restarting. When the fetched catalog lists a model's
 supported effort levels, the effort menu narrows to exactly the efforts diffwarden can deliver to
-that model over the configured transport, plus `default`. Gemini, grok, and antigravity have no
-listing surface and keep plain free text. A bare `reviewers edit` (or `edit <id>` with no field flags) opens
+that model over the configured transport, plus `default`. Diffwarden does not list models for gemini,
+grok, or antigravity, so they keep plain free text. A bare `reviewers edit` (or `edit <id>` with no field flags) opens
 a field editor for an existing reviewer's transport, model, effort, and enabled state, and a bare
 `reviewers remove` lets you pick a reviewer and confirm (default No). In any menu, Esc or Ctrl-C steps back one level and cancels at the top, while
 a `✕ quit` choice exits immediately. In the field editor, submitting a blank model clears the model
@@ -658,6 +658,11 @@ run. Set `cliOptions.agent` to select an existing primary OpenCode agent. If
 `cliOptions.agent` is set, or if `OPENCODE_CONFIG_CONTENT`, `OPENCODE_CONFIG`, or
 `OPENCODE_CONFIG_DIR` is already present in the effective environment passed to OpenCode,
 Diffwarden does not inject the generated agent config.
+
+OpenCode runs from an empty directory, so agents defined in the reviewed repository are not
+available, and `OPENCODE_CONFIG` or `OPENCODE_CONFIG_DIR` must point outside it. OpenCode 2 reviews
+always use the generated agent: Diffwarden refuses `cliOptions.agent`, an inherited
+`OPENCODE_CONFIG_CONTENT`, and `effort` without a `model` there.
 
 ```json
 {

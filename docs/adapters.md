@@ -215,7 +215,9 @@ Per-engine listing surfaces:
 | copilot | Staged isolated SDK runtime (same staging as reviews, scoped to the setup cwd) → `client.listModels()` | sdk + cli (same backend catalog) |
 | droid | SDK `DroidClient.listModels()` over an owned client and process transport; requires `FACTORY_API_KEY` | sdk + cli |
 
-gemini, grok, and antigravity have no listing surface and stay free-text.
+Diffwarden does not list models for gemini, grok, or antigravity, so their model field stays
+free-text. Their CLIs can print a catalog (`gemini models`, `grok models`, `agy models`), but no
+adapter reads it yet.
 
 Catalog invariants:
 
@@ -929,8 +931,8 @@ review runs, Diffwarden writes a temporary Policy Engine admin policy that allow
 `read_file`, `list_directory`, `glob`, and Gemini's grep tool names (`grep_search` plus legacy
 alias `search_file_content`), denies every MCP tool at a higher priority than the built-in allow
 rule, denies every other built-in tool across all approval modes, passes the same file through
-`--policy` and `--admin-policy`, passes
-`--allowed-mcp-server-names ""`, and passes `--extensions none`. The duplicated policy path
+`--policy` and `--admin-policy`, passes an MCP allowlist that names no real server (Gemini crashes
+on an empty one), and passes `--extensions none`. The duplicated policy path
 preserves Diffwarden's user-tier policy when Gemini ignores supplemental admin policies because a
 standard system admin policy directory already exists; a centrally configured admin policy can
 still override lower-tier user policies if it explicitly conflicts with Diffwarden's review
@@ -940,7 +942,10 @@ Diffwarden also unsets any inherited `GEMINI_CLI_TRUST_WORKSPACE`, points
 `--skip-trust`. Gemini currently loads workspace settings before `--skip-trust` sets session
 trust, so the isolated trust database prevents a review from inheriting repository workspace
 settings or hooks from the user's persistent trusted-folders state while still allowing headless
-prompt mode to start. Gemini CLI policy preflight uses the same inherited-trust scrub and
+prompt mode to start. Folder trust can also be switched off in user settings, so the run starts in
+an [empty directory](#empty-working-directory) and adds the repository with
+`--include-directories`, whose settings Gemini does not load. Gemini CLI policy preflight uses the
+same inherited-trust scrub and
 temporary trusted-folders isolation for its `--help` capability probe. Gemini may downgrade
 approval mode for untrusted startup phases, which is why Diffwarden's generated policy applies
 across all approval modes instead of only Plan Mode.
@@ -959,14 +964,33 @@ policy for the spawned process. Diffwarden does not inject an OpenCode step cap;
 configured reviewer timeout limits the run. Set `cliOptions.agent` to use an existing
 primary OpenCode agent.
 
+OpenCode 1 loads a repository's plugins and MCP servers even with `--pure` and
+`OPENCODE_DISABLE_PROJECT_CONFIG` (checked on 1.19.6), so reviews and model listing run from an
+[empty directory](#empty-working-directory). Agents defined in the repository are therefore not
+available to `cliOptions.agent`. Diffwarden refuses to run when `OPENCODE_CONFIG` or
+`OPENCODE_CONFIG_DIR` points inside the repository.
+
+OpenCode 2 (`@opencode/cli`, checked on 2.6.7) has no `--pure`, ignores `OPENCODE_PERMISSION`, and
+allows every tool by default. Diffwarden detects it with `--version` and runs it with `--standalone`
+and a generated agent that denies everything except `read`, `glob`, and `grep` in the repository.
+Three settings cannot be combined with that and are refused: `cliOptions.agent`, an inherited
+`OPENCODE_CONFIG_CONTENT`, and `effort` without a `model`, because OpenCode 2 sets effort as
+`model#variant`. Other major versions are refused.
+
 Grok CLI writes the prompt to a temp file and runs headless with JSON output,
 `--permission-mode dontAsk`, `--tools read_file,grep,list_dir`, `--disallowed-tools` for
 web/search-replace/write/shell/subagent surfaces, explicit allow rules for `Read` and `Grep`,
 explicit deny rules for `Bash`, `Edit`, `Write`, `WebFetch`, and `MCPTool`,
-`--sandbox read-only`, `--no-subagents`, `--no-memory`, and `--disable-web-search`. The `read-only`
+`--sandbox read-only`, `--no-subagents`, `--no-memory`, and `--disable-web-search`. Grok adds
+`search_tool` and `use_tool`, which reach MCP tools, to any allowlist, so both are denied by name.
+Grok offers its full toolset when `--tools` holds a name it does not know; versions from 1.0.55 on
+warn about it, and Diffwarden then discards the result. In a folder the user has trusted, Grok runs
+the repository's hooks, MCP servers, plugins, and `.envrc`, so it runs from an
+[empty directory](#empty-working-directory). The `read-only`
 sandbox permits Grok's own `~/.grok` and temp writes but blocks repository writes for review
 runs; the low-tool allowlist keeps the model on file read, directory listing, and grep search
-tools. Diffwarden preflights the selected executable for these policy flags and does not pass
+tools. Diffwarden preflights the selected executable for these policy flags, except `--no-memory`,
+which many versions accept but leave out of their help text, and does not pass
 `--max-turns`; only a configured reviewer timeout limits the run.
 
 SDK-backed families, including Droid and Copilot, can use `transport: "cli"` from config.
@@ -982,11 +1006,12 @@ prompt telling `agy` to read that file, keeping the diff out of process argv whi
 print-mode behavior. Review runs use `--sandbox` and a temporary `HOME`/`USERPROFILE` with an
 isolated `~/.gemini/antigravity-cli/settings.json`; Windows `HOMEDRIVE` and `HOMEPATH` are
 removed from the child environment so they cannot point back to the real profile. If the source
-Antigravity profile has valid non-policy settings, Diffwarden copies them as the base after
-filtering policy/control keys and then overwrites the review policy: `toolPermission` is `strict`,
+Antigravity profile has valid settings, Diffwarden copies only the ones that select the model and
+account (`model`, `modelProvider`, `customModelsConfig`, `customModels`, `gcp`, `orchestrator`, and
+`useG1Credits`) and then writes the review policy: `toolPermission` is `strict`,
 terminal sandboxing is enabled, the artifact review policy asks for review, MCP config is empty,
 and permissions deny `write_file(*)`, `command(*)`, `unsandboxed(*)`, `read_url(*)`,
-`execute_url(*)`, and `mcp(*)`.
+`execute_url(*)`, `download_url(*)`, and `mcp(*)`.
 The temporary profile allows `read_file(*)`, disables non-workspace access, and trusts only the
 reviewed repository plus a dedicated temp prompt directory for that run. `agy` runs from that
 prompt directory, while the isolated home used for copied Antigravity auth identity files is a
@@ -999,9 +1024,26 @@ native roots for `--add-dir` and `trustedWorkspaces` so Windows drive-specific p
 distinct. Review runs do not inherit
 permissive user settings such as `always-proceed`; explicitly sanitized home
 environment variables, including an explicit child environment with no home path, are respected
-and do not fall back to host credentials. Preflight requires `agy --version` to report `1.0.6`
-or newer, because that release fixed sandbox propagation for headless print mode after the
-permission system was introduced in `1.0.5`.
+and do not fall back to host credentials. Preflight requires `agy --version` to report `1.1.18`
+or newer: 1.1.9 added `--disable-slash-commands`, and 1.1.18 stopped the prompt flag from swallowing
+the flags after it.
+
+`agy --print` runs hooks from the repository as shell commands without a trust prompt, and its
+sandbox and permission settings do not cover them
+([google-antigravity/antigravity-cli#1400](https://github.com/google-antigravity/antigravity-cli/issues/1400)).
+It has no option to turn them off, and starting in another directory does not help because it also
+reads them from every added directory. Diffwarden therefore refuses to run Antigravity when the
+reviewed repository, or a parent directory `agy` searches, holds config it could execute: hooks, MCP
+servers, plugins, custom agents, or Python workflows in `.agents`, `_agents`, `.agent`, or `_agent`,
+or a `.gemini/config.json`. Rules, skills, and Markdown workflows are allowed. Use another reviewer
+for such a repository. The check runs just before `agy` starts, so config added after that moment
+is not caught.
+
+Antigravity keeps its login in the system keychain, or in
+`~/.gemini/antigravity-cli/antigravity-oauth-token` where there is none. Diffwarden copies the token
+file into the isolated home and, on macOS, links the user's `Library/Keychains` directory there so
+`agy` can find its login. From 1.5.28 on it asks `agy login --status` before the review and reports
+a missing login as an auth error. Discovery reports a keychain login as unverified.
 
 Claude CLI transport uses the same `sdkOptions.authMode` values as the Claude SDK adapter.
 In `auto` mode, Diffwarden checks the selected Claude executable for logged-in Claude Code
@@ -1018,20 +1060,23 @@ flags. Prompts and results always use stream-json, because verbatim prompts requ
 
 Capability metadata is conservative. Cursor CLI and OpenCode CLI currently report
 prompt-only read-only behavior when hard enforcement is not proven. Antigravity CLI reports
-tool-restricted behavior because Diffwarden supplies an isolated strict permissions profile, but
-the guarantees still depend on Antigravity's settings and permission engine.
+tool-restricted behavior because Diffwarden supplies an isolated strict permissions profile and
+refuses repositories whose config `agy` would execute outside its permission engine, but the
+guarantees still depend on Antigravity's settings and permission engine.
 
 CLI model and effort metadata is conservative. Diffwarden records requested and resolved fields
 for values it explicitly passes, including provider-qualified model strings such as
 `openrouter/anthropic/claude-sonnet`. Effort mappings follow the invocation arguments: Claude
 maps `minimal` to `low` and passes `low` through `max` verbatim on the CLI transport (the SDK
-transport resolves `xhigh`/`max` against the model catalog at preflight); Droid and Grok map
-`minimal` to `low`; Grok has no distinct `max` level and treats `max` as `xhigh`; Copilot,
-Droid, and Pi send `max` only for models that support it and lower it otherwise, while Codex
-passes `max` through verbatim — a distinct native level above `xhigh` in current codex-cli;
-models that do not advertise it reject the value with Codex's
-own error rather than being silently downgraded. Codex, Pi, OpenCode, Gemini, and Cursor
-otherwise record exact requested values where those overrides are supported.
+transport resolves `xhigh`/`max` against the model catalog at preflight); Droid maps
+`minimal` to `low`; Copilot, Droid, and Pi send `max` only for models that support it and lower it
+otherwise, while Codex passes `max` through verbatim — a distinct native level above `xhigh` in
+current codex-cli; models that do not advertise it reject the value with Codex's
+own error rather than being silently downgraded. Grok receives every level as its own tier, with
+`off` as `none`. When the model does not offer the level, Grok exits before contacting it and lists
+the ones it accepts; Diffwarden then retries `minimal` with the lowest, `max` with the highest, and
+`off` with the model's default, and records what was used. Other levels keep Grok's error. Codex,
+Pi, OpenCode, Gemini, and Cursor otherwise record exact requested values where those overrides are supported.
 If stdout contains stable JSON or JSONL runtime fields such as `model`, `modelId`,
 `reasoningEffort`, or `model_reasoning_effort`, those provider-observed values replace the
 deterministic resolved values. Droid CLI stdout does not currently include these fields, so
@@ -1043,12 +1088,23 @@ Claude CLI reports the model named by its assistant messages; Diffwarden strips 
 formatting such as a trailing context-window suffix before reporting it. Pi CLI reports the runtime model in assistant message records. Claude and Pi CLI
 values are runtime-result evidence, not startup configuration proof.
 Diffwarden does not infer effort for Claude or Pi CLI unless the CLI emits an explicit runtime
-effort field. Gemini remains supported for enterprise and paid API-key users after Google's
-June 18, 2026 consumer/free Gemini CLI transition to Antigravity CLI, but new runtime-metadata
-extraction work should not build additional Gemini-specific behavior. Antigravity accepts
-`--model` and `--effort low|medium|high`; other effort values are rejected. Diffwarden also
-passes `--disable-slash-commands`, which requires Antigravity 1.1.9 or newer. The updated
-invocation was checked against 1.1.26.
+effort field. Gemini remains supported for enterprise and paid API-key users. Google stopped serving
+Gemini CLI to free, Pro, and Ultra logins on June 18, 2026 in favor of Antigravity CLI, so a saved
+Google login does not prove that reviews work, and discovery reports it as unverified. New
+runtime-metadata extraction work should not build additional Gemini-specific behavior. Antigravity
+accepts `--model` and `--effort`. `low`, `medium`, and `high` work on every supported version; `max`
+needs 1.2.11, and `xhigh` and `off` (sent as `none`) need a newer build, which Diffwarden reads from
+`agy --help`. `minimal` is rejected.
+
+### Empty working directory
+
+Gemini, Grok, and OpenCode can run commands that the current directory configures: hooks, MCP
+servers, plugins, or tool-discovery commands. None of them has a flag that turns all of this off,
+and Grok and Gemini do it without asking in a folder the user has trusted before. Diffwarden starts
+these engines in an empty temporary directory and gives them the repository by absolute path, so
+the reviewed code is never loaded as engine config. The prompt names the repository root and tells
+the reviewer to read the applicable `AGENTS.md` files itself. A temp directory inside the reviewed
+repository would defeat this, so Diffwarden refuses to run these engines when `TMPDIR` points there.
 
 ### Stream-mode research caveats
 
