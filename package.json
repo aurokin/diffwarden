@@ -64,7 +64,7 @@
     "node": ">=22.19.0"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "^0.3.261",
+    "@anthropic-ai/claude-agent-sdk": "0.3.357",
     "@clack/prompts": "^1.6.0",
     "@cursor/sdk": "^1.0.31",
     "@earendil-works/pi-coding-agent": "0.84.4",
