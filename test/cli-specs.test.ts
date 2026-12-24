@@ -1515,6 +1515,7 @@ describe("cliSpecs", () => {
         expect.stringMatching(/^diffwarden-droid-[0-9a-f-]{36}$/),
       ]),
     );
+    expect(droid.cwd).toBe(droidTemp);
     expect(droid.args).not.toContain("--disabled-tools");
     expect(droid.droidSessionDirectory).toBe(path.join(homeDir, ".factory", "sessions", "-repo"));
     expect(droid.args).not.toContain("--auto");
@@ -1648,7 +1649,8 @@ describe("cliSpecs", () => {
     const cases = [
       // codex accepts max as a distinct native level above xhigh (codex-cli 0.144.5).
       { engine: "codex", flag: "-c", expected: 'model_reasoning_effort="max"' },
-      { engine: "droid", flag: "--spec-reasoning-effort", expected: "xhigh" },
+      // Preflight lowers max for models that do not list it.
+      { engine: "droid", flag: "--spec-reasoning-effort", expected: "max" },
       { engine: "grok", flag: "--reasoning-effort", expected: "xhigh" },
       { engine: "pi", flag: "--thinking", expected: "xhigh" },
       { engine: "opencode", flag: "--variant", expected: "max" },

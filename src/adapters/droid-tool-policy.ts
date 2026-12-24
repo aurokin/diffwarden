@@ -1,5 +1,10 @@
-import { missingRequirement } from "../core/errors.js";
+import { DiffwardenError, missingRequirement } from "../core/errors.js";
 import { execCliFile } from "./cli-process.js";
+import {
+  droidFolderTrustFlag,
+  droidGuardedEnv,
+  withDroidNeutralDirectory,
+} from "./droid-repo-config.js";
 
 export const droidCliReviewAllowedTools = [
   "read-cli",
@@ -9,6 +14,21 @@ export const droidCliReviewAllowedTools = [
   "exit-spec-mode",
 ] as const;
 export const droidSdkReviewAllowedTools = ["Read", "Glob", "Grep", "LS", "ExitSpecMode"] as const;
+
+/**
+ * Harness tools Droid keeps available whatever the tool controls say: "Droid also
+ * keeps `ToolSearch`, to load listed tools on demand"
+ * (https://docs.factory.ai/sdk/typescript, "Tool controls", read 2026-12-24).
+ * Probed 0.218.0 through 1.41.0: it is the only tool that survives `disabledToolIds`.
+ * The docs also exempt Script, WaitForScript, and AskUser, but those can be disabled
+ * here, so they stay violations.
+ */
+export const droidSdkExemptHarnessTools = ["ToolSearch"] as const;
+
+/** 0.212.0 renamed `--enabled-tools`; the old spelling became a hidden alias. */
+const droidToolAllowlistFlags = ["--only-tools", "--enabled-tools"] as const;
+/** Hidden from help. Accepted from 0.251.0; 0.230.0 and older reject it. */
+const droidDirectToolsArgs = ["--tool-execution-mode", "direct-only"] as const;
 
 export const droidCliReviewPolicyCliFlags = [
   "--cwd",
@@ -29,12 +49,16 @@ const droidCliRequiredReviewPolicyCliFlags = [
   "--use-spec",
   "--file",
   "--tag",
-  "--enabled-tools",
   "--list-tools",
 ] as const;
 
 export type DroidCliReviewPolicySupport = {
   logGroupId: boolean;
+  /** Allowlist flag and any companion flags, as verified against `--list-tools`. */
+  toolArgs: readonly string[];
+  folderTrust: boolean;
+  /** The effort to pass, after lowering `max` for models that do not list it. */
+  effort?: string;
   /** Present only when the stream-json probe ran (streaming was requested). */
   streamJson?: boolean;
 };
@@ -43,7 +67,6 @@ export type DroidCliReviewPolicyOptions = {
   cwd?: string;
   model?: string;
   effort?: string;
-  requiredFlags?: readonly string[];
   /** Set true only when stream output was requested; adds the stream-json probe. */
   streamJson?: boolean;
 };
@@ -80,38 +103,84 @@ export async function assertDroidExecutableSupportsReviewPolicy(
   env: NodeJS.ProcessEnv | undefined,
   options: DroidCliReviewPolicyOptions = {},
 ): Promise<DroidCliReviewPolicySupport> {
-  const requiredFlags = options.requiredFlags ?? droidCliReviewPolicyCliFlags;
-  let output: string;
+  const guardedEnv = droidGuardedEnv(env ?? process.env);
+  // Droid starts the MCP servers of its working directory even to list tools, so
+  // no probe may run in, or point --cwd at, the repository under review.
+  return await withDroidNeutralDirectory(
+    { cwd: options.cwd ?? process.cwd(), env: guardedEnv },
+    async (neutralCwd) => {
+      const output = await droidExecHelp(executable, guardedEnv, neutralCwd);
+      const missingFlags = requiredDroidCliReviewPolicyFlags(options).filter(
+        (flag) => !helpOutputHasFlag(output, flag),
+      );
+      const toolFlag = droidToolAllowlistFlags.find((flag) => helpOutputHasFlag(output, flag));
+      if (toolFlag === undefined) missingFlags.push(droidToolAllowlistFlags.join(" or "));
+      if (missingFlags.length || toolFlag === undefined) {
+        throw missingRequirement(
+          `Droid executable does not support Diffwarden review policy flags: ${missingFlags.join(", ")}. Upgrade Droid CLI or configure a newer executable.`,
+        );
+      }
+
+      const effort = supportedDroidEffort(output, options);
+      const toolArgs = await assertDroidToolAllowlist(
+        executable,
+        guardedEnv,
+        { ...options, ...(effort !== undefined ? { effort } : {}) },
+        neutralCwd,
+        toolFlag,
+      );
+
+      return {
+        logGroupId: helpOutputHasFlag(output, "--log-group-id"),
+        toolArgs,
+        folderTrust: helpOutputHasFlag(output, droidFolderTrustFlag),
+        ...(effort !== undefined ? { effort } : {}),
+        ...(options.streamJson === true
+          ? {
+              streamJson: await droidCliSupportsStreamJsonOutput(
+                executable,
+                guardedEnv,
+                neutralCwd,
+              ),
+            }
+          : {}),
+      };
+    },
+  );
+}
+
+/** Whether Droid can be told to ignore the repository's own configuration. */
+export async function droidSupportsFolderTrust(
+  executable: string,
+  input: { cwd: string; env: NodeJS.ProcessEnv; signal?: AbortSignal | undefined },
+): Promise<boolean> {
+  return await withDroidNeutralDirectory(input, async (neutralCwd) =>
+    helpOutputHasFlag(
+      await droidExecHelp(executable, droidGuardedEnv(input.env), neutralCwd, input.signal),
+      droidFolderTrustFlag,
+    ),
+  );
+}
+
+async function droidExecHelp(
+  executable: string,
+  env: NodeJS.ProcessEnv,
+  cwd: string,
+  signal?: AbortSignal,
+): Promise<string> {
   try {
     const { stdout, stderr } = await execCliFile(executable, ["exec", "--help"], {
-      ...(env !== undefined ? { env } : {}),
+      cwd,
+      env,
       maxBuffer: 1024 * 1024,
       timeout: 10_000,
+      ...(signal !== undefined ? { signal } : {}),
     });
-    output = `${stdout}${stderr}`;
+    return `${stdout}${stderr}`;
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     throw missingRequirement(`Droid executable policy preflight failed: ${detail}`);
   }
-
-  const missingFlags = requiredDroidCliReviewPolicyFlags(options, requiredFlags).filter(
-    (flag) => !helpOutputHasFlag(output, flag),
-  );
-  if (missingFlags.length) {
-    throw missingRequirement(
-      `Droid executable does not support Diffwarden review policy flags: ${missingFlags.join(", ")}. Upgrade Droid CLI or configure a newer executable.`,
-    );
-  }
-
-  assertDroidModelAndEffortSupported(output, options);
-  await assertDroidToolAllowlist(executable, env, options);
-
-  return {
-    logGroupId: helpOutputHasFlag(output, "--log-group-id"),
-    ...(options.streamJson === true
-      ? { streamJson: await droidCliSupportsStreamJsonOutput(executable, env) }
-      : {}),
-  };
 }
 
 /**
@@ -124,14 +193,16 @@ export async function assertDroidExecutableSupportsReviewPolicy(
  */
 async function droidCliSupportsStreamJsonOutput(
   executable: string,
-  env: NodeJS.ProcessEnv | undefined,
+  env: NodeJS.ProcessEnv,
+  cwd: string,
 ): Promise<boolean> {
   try {
     const { stdout, stderr } = await execCliFile(
       executable,
       ["exec", "--output-format", "stream-json"],
       {
-        ...(env !== undefined ? { env } : {}),
+        cwd,
+        env,
         maxBuffer: 1024 * 1024,
         timeout: 10_000,
         // Droid treats piped stdin as a prompt source and waits for EOF
@@ -181,41 +252,64 @@ function execCliErrorText(error: unknown): string {
     .join("\n");
 }
 
+/** Returns the tool flags that produced exactly the review allowlist. */
 async function assertDroidToolAllowlist(
   executable: string,
-  env: NodeJS.ProcessEnv | undefined,
+  env: NodeJS.ProcessEnv,
   options: DroidCliReviewPolicyOptions,
-): Promise<void> {
-  const args = [
-    "exec",
-    "--list-tools",
-    ...(options.cwd !== undefined ? ["--cwd", options.cwd] : []),
-    "--output-format",
-    "json",
-    "--use-spec",
-    "--enabled-tools",
-    droidCliReviewAllowedToolsArg(),
-  ];
-  if (options.model !== undefined) {
-    args.push("--spec-model", options.model);
-  }
-  if (options.effort !== undefined) {
-    args.push("--spec-reasoning-effort", options.effort);
-  }
-
-  let stdout: string;
-  try {
-    ({ stdout } = await execCliFile(executable, args, {
-      ...(env !== undefined ? { env } : {}),
+  neutralCwd: string,
+  toolFlag: string,
+): Promise<string[]> {
+  const listTools = async (toolArgs: readonly string[]): Promise<Set<string>> => {
+    const args = [
+      "exec",
+      "--list-tools",
+      "--cwd",
+      neutralCwd,
+      "--output-format",
+      "json",
+      "--use-spec",
+      ...toolArgs,
+      ...(options.model !== undefined ? ["--spec-model", options.model] : []),
+      ...(options.effort !== undefined ? ["--spec-reasoning-effort", options.effort] : []),
+    ];
+    const { stdout } = await execCliFile(executable, args, {
+      cwd: neutralCwd,
+      env,
       maxBuffer: 1024 * 1024,
       timeout: 10_000,
-    }));
+    });
+    return droidAllowedToolIdsFromListToolsJson(stdout);
+  };
+
+  let toolArgs: string[] = [toolFlag, droidCliReviewAllowedToolsArg()];
+  let actualTools: Set<string>;
+  try {
+    // Without direct-only, newer versions add Script tools that run model-written
+    // code. Help never mentions the flag, so try it and fall back when rejected.
+    const directArgs = [...toolArgs, ...droidDirectToolsArgs];
+    const direct =
+      toolFlag === "--only-tools"
+        ? await listTools(directArgs).catch((error: unknown) => {
+            if (/unknown option|invalid flags/i.test(execCliErrorText(error))) return undefined;
+            throw error;
+          })
+        : undefined;
+    if (direct !== undefined) toolArgs = directArgs;
+    actualTools = direct ?? (await listTools(toolArgs));
   } catch (error) {
+    if (error instanceof DiffwardenError) throw error;
+    // Droid checks the model here and, unlike its help text, knows aliases such as
+    // claude-opus-*, custom models, and models added after the release.
+    if (options.model !== undefined && /invalid model/i.test(execCliErrorText(error))) {
+      throw missingRequirement(
+        `Droid executable does not accept requested model: ${options.model}.`,
+      );
+    }
     const detail = error instanceof Error ? error.message : String(error);
     throw missingRequirement(`Droid executable tool allowlist preflight failed: ${detail}`);
   }
 
-  const actualTools = droidAllowedToolIdsFromListToolsJson(stdout);
   const expectedTools = new Set<string>(droidCliReviewAllowedTools);
   const missingTools = [...expectedTools].filter((tool) => !actualTools.has(tool));
   const unexpectedTools = [...actualTools].filter((tool) => !expectedTools.has(tool));
@@ -224,6 +318,7 @@ async function assertDroidToolAllowlist(
       `Droid executable does not enforce Diffwarden review tool allowlist. Missing: ${formatList(missingTools)}. Unexpected: ${formatList(unexpectedTools)}.`,
     );
   }
+  return toolArgs;
 }
 
 function droidAllowedToolIdsFromListToolsJson(stdout: string): Set<string> {
@@ -254,44 +349,30 @@ function droidAllowedToolIdsFromListToolsJson(stdout: string): Set<string> {
   return tools;
 }
 
-function assertDroidModelAndEffortSupported(
+/** Droid accepts any effort for any model, so check it against the help text. */
+function supportedDroidEffort(
   helpOutput: string,
   options: DroidCliReviewPolicyOptions,
-): void {
+): string | undefined {
+  const { effort } = options;
   const models = parseDroidCliModels(helpOutput);
-  const modelId = droidCliModelIdForHelpLookup(options.model, models);
-  if (
-    options.model !== undefined &&
-    models.size > 0 &&
-    !options.model.startsWith("custom:") &&
-    modelId === undefined
-  ) {
-    throw missingRequirement(`Droid executable does not list requested model: ${options.model}.`);
+  const modelId =
+    options.model === undefined
+      ? models.defaultModelId
+      : droidCliModelIdForHelpLookup(options.model, models);
+  const supported = modelId === undefined ? undefined : models.get(modelId)?.supportedEfforts;
+  if (effort === undefined || !supported?.size || supported.has(effort)) {
+    return effort;
   }
-  const effortModelId = modelId ?? models.defaultModelId;
-  if (options.effort === undefined || effortModelId === undefined) {
-    return;
+  if (effort === "max" && supported.has("xhigh")) {
+    return "xhigh";
   }
-
-  const model = models.get(effortModelId);
-  if (model === undefined || model.supportedEfforts.size === 0) {
-    return;
-  }
-  if (!model.supportedEfforts.has(options.effort)) {
-    throw missingRequirement(
-      `Droid executable model ${effortModelId} does not support reasoning effort ${options.effort}. Supported efforts: ${[...model.supportedEfforts].join(", ")}.`,
-    );
-  }
+  throw missingRequirement(
+    `Droid executable model ${modelId} does not support reasoning effort ${effort}. Supported efforts: ${[...supported].join(", ")}.`,
+  );
 }
 
-function requiredDroidCliReviewPolicyFlags(
-  options: DroidCliReviewPolicyOptions,
-  requiredFlags: readonly string[],
-): string[] {
-  if (options.requiredFlags !== undefined) {
-    return [...requiredFlags];
-  }
-
+function requiredDroidCliReviewPolicyFlags(options: DroidCliReviewPolicyOptions): string[] {
   return [
     ...droidCliRequiredReviewPolicyCliFlags,
     ...(options.model !== undefined ? ["--spec-model"] : []),

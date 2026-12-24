@@ -11,6 +11,8 @@ export type CliInvocation = {
   env?: NodeJS.ProcessEnv;
   unsetEnv?: string[];
   stdin?: string;
+  /** Harmless stderr output to leave out of failure messages. */
+  stderrNotice?: RegExp;
   outputPath?: string;
   /** End helper processes the CLI leaves running in its process group (POSIX only). */
   terminateProcessGroupOnExit?: boolean;

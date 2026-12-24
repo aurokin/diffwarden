@@ -622,7 +622,8 @@ SDK-backed families can be configured to use a CLI transport.
 Droid users should prefer the CLI profile for routine reviews when Factory UI session
 history matters. Droid CLI uses `droid exec --use-spec`, keeps Droid's default read-only
 autonomy by leaving mission/unsafe autonomy flags unset, uses an explicit read/spec-control
-tool allowlist, verifies that allowlist with `--list-tools`, adds a Diffwarden log group ID,
+tool allowlist, verifies that allowlist with `--list-tools`, never runs hooks or MCP servers from
+the repository's `.factory` directory (see [Droid](adapters.md#droid)), adds a Diffwarden log group ID,
 and relies only on an explicitly configured reviewer timeout rather than tool-call, turn, step,
 or retry caps.
 Codex CLI disables Codex web search by default with

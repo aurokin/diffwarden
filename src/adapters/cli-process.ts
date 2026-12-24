@@ -13,6 +13,7 @@ const defaultWindowsPathExt = ".COM;.EXE;.BAT;.CMD";
 const execFileAsync = promisify(execFile);
 
 type ExecCliFileOptions = {
+  cwd?: string;
   env?: NodeJS.ProcessEnv;
   maxBuffer?: number;
   signal?: AbortSignal;
@@ -121,7 +122,11 @@ export async function runCli(
         return;
       }
       if (code !== 0) {
-        const detail = result.stderr.trim() || result.stdout.trim() || `signal ${signal ?? "none"}`;
+        const stderrDetail =
+          invocation.stderrNotice === undefined
+            ? result.stderr
+            : result.stderr.replace(invocation.stderrNotice, "");
+        const detail = stderrDetail.trim() || result.stdout.trim() || `signal ${signal ?? "none"}`;
         rejectOnce(classifyCliExit(invocation.executable, code, detail));
         return;
       }

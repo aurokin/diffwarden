@@ -947,8 +947,10 @@ Implemented CLI families:
 - Droid CLI uses `droid exec --use-spec`, default read-only autonomy with no mission/unsafe
   autonomy flags, an explicit `read-cli`/`glob-search-cli`/`grep_tool_cli`/`ls-cli`/
   `exit-spec-mode` tool allowlist verified with `--list-tools`, JSON output, Diffwarden session
-  tags/log group IDs, model/effort help validation where Droid exposes it, and no
+  tags/log group IDs, model validation by Droid itself, effort help validation, and no
   Diffwarden-owned tool-call, turn, step, retry, or equivalent cap.
+- Both Droid transports start Droid outside the repository and require its folder trust. They
+  refuse the review when Droid would still load hooks, MCP servers, or plugins from the repository.
 - Droid CLI streamed capture (`stream-json` / raw JSON-RPC) is not part of the current review
   contract; reviewer debug streaming should be designed as an explicit opt-in cross-adapter
   feature if needed.
@@ -1333,7 +1335,7 @@ The public `effort` vocabulary follows Pi thinking levels plus Claude's top tier
 - Pi: treat `max` as `xhigh`, clamp the requested level through model metadata, send the effective `thinkingLevel`, and record requested/effective/supported effort metadata.
 - Claude: `off` disables thinking where the model allows it and otherwise runs as `low`; `minimal` maps to `low`; `low` through `max` pass through natively, with SDK preflight substituting within the top tier (`xhigh`/`max`) when the model catalog exposes only one of the two.
 - Cursor: match the requested level to the model's effort parameter; reject unlisted levels, and record the value as ignored for models without the parameter.
-- Droid: omit `off`, map `minimal` to `low`, and pass other supported values through as `specModeReasoningEffort` for spec-mode reviews.
+- Droid: omit `off`, map `minimal` to `low`, lower `max` to `xhigh` on the CLI when the model does not list `max`, and pass other supported values through as `specModeReasoningEffort` for spec-mode reviews.
 
 ## 16. Security and side effects
 

@@ -226,7 +226,7 @@ Catalog invariants:
   values (`none`/`off`) are surfaced as diffwarden `off` only where the transport can
   actually deliver disabling for that model; `minimal` appears whenever `low` is deliverable
   (delivery maps minimal → low); native `max` survives only where it is passed verbatim
-  (codex, droid sdk) and is dropped where delivery collapses max → xhigh. Models with no
+  (codex, droid) and is dropped where delivery collapses max → xhigh. Models with no
   effort signal stay un-narrowed rather than collapsing the effort menu.
 - Provider-scoped reviewers (pi, opencode) list bare model ids; the provider rides in the
   reviewer's `provider` field, so values never double-qualify.
@@ -714,12 +714,34 @@ diffwarden review --target uncommitted --reviewer droid-cli
 
 Prefer Droid's CLI transport for routine reviews. It follows the current `droid exec`
 surface, uses `--use-spec`, leaves `--auto` unset so Droid Exec stays in its documented
-default read-only autonomy mode, and passes an explicit `--enabled-tools` allowlist:
+default read-only autonomy mode, and passes an explicit tool allowlist:
 `read-cli`, `glob-search-cli`, `grep_tool_cli`, `ls-cli`, and Droid's spec-control
-`exit-spec-mode` tool. Diffwarden preflights the installed CLI for those review-policy flags
+`exit-spec-mode` tool. The allowlist flag is `--only-tools`, or `--enabled-tools` on Droid
+versions before 0.212.0. Versions that accept `--tool-execution-mode` also get `direct-only`, so
+no script tool can call other tools. Diffwarden preflights the installed CLI for those flags
 and runs `droid exec --list-tools --output-format json` with the same allowlist before running a
-review, so Droid CLI tool ID changes fail closed. Droid CLI invocations also receive a
-Diffwarden-scoped `--log-group-id` for Factory log filtering.
+review, so Droid CLI tool ID changes fail closed. The same call validates the model, so aliases
+such as `claude-opus-*` work when the installed Droid accepts them. Droid CLI invocations also
+receive a Diffwarden-scoped `--log-group-id` for Factory log filtering.
+
+### Repository configuration
+
+Droid starts the hooks, MCP servers, and plugins in a repository's `.factory` directory, and in
+those of its parent directories up to the git root. `droid exec --list-tools` starts the MCP
+servers too. Both Droid transports therefore:
+
+- start every Droid process in an empty temporary directory and name the repository separately;
+- require Droid's folder trust (`--require-folder-trust`), which makes Droid skip the repository's
+  hooks, MCP servers, plugins, skills, custom droids, and `AGENTS.md`;
+- refuse the review when Droid would not skip them and the repository has `.factory/hooks.json`,
+  `mcp.json`, `settings.json`, `settings.local.json`, `droids`, or `plugins`.
+
+The refusal applies to Droid versions without `--require-folder-trust` (1.28.0 and earlier do not
+have it, 1.34.0 does), and to repositories you have trusted: a `trustedFolders` entry for the
+repository or a parent in `~/.factory/settings.json`, `FACTORY_COMPUTER_ID`,
+`REMOTE_MACHINE_ID`, or `FACTORY_MACHINE_TYPE=ephemeral`. The error names the file and the reason.
+Upgrade Droid, remove the trust entry, or use another reviewer. Your own `~/.factory`
+configuration still applies.
 
 The Droid CLI JSON result includes a `session_id` but not model or effort fields. When the
 local session settings file is available under `~/.factory/sessions`, Diffwarden reads that
@@ -745,9 +767,10 @@ session history and may be grouped differently from CLI-created Droid Computer s
 `FACTORY_API_KEY` for SDK reviews. Local Droid CLI login remains available through CLI
 transport. The SDK no longer falls back to local CLI authentication. Diffwarden applies the
 tool policy through session settings: it inventories tools, disables every tool outside the
-review allowlist, and verifies the exact effective set with `listTools()` before sending the
-prompt. It disables built-in skills and rejects permission requests. JSON-RPC sessions ignore
-the CLI `--enabled-tools` argument, so the SDK adapter does not rely on that flag.
+review allowlist, and verifies the effective set with `listTools()` before sending the
+prompt. The only extra tool it tolerates is `ToolSearch`, which Droid documents as exempt from
+tool controls. It disables built-in skills and rejects permission requests. JSON-RPC sessions ignore
+the CLI tool allowlist arguments, so the SDK adapter does not rely on that flag.
 
 Set `sdkOptions.machineId` on a Droid reviewer to target a specific Droid Computer. For live
 SDK smoke tests, set `DIFFWARDEN_LIVE_DROID_MACHINE_ID` to the ID from
@@ -990,8 +1013,8 @@ for values it explicitly passes, including provider-qualified model strings such
 `openrouter/anthropic/claude-sonnet`. Effort mappings follow the invocation arguments: Claude
 maps `minimal` to `low` and passes `low` through `max` verbatim on the CLI transport (the SDK
 transport resolves `xhigh`/`max` against the model catalog at preflight); Droid and Grok map
-`minimal` to `low`; engines without a distinct `max` level (Droid, Grok, Pi) treat
-`max` as `xhigh`; Copilot sends `max` only when its catalog lists it for the model and `xhigh`
+`minimal` to `low`; engines without a distinct `max` level (Grok, Pi) treat
+`max` as `xhigh`; Copilot and Droid send `max` only for models that list it and `xhigh`
 otherwise, while Codex passes `max` through verbatim — a distinct native level above
 `xhigh` in current codex-cli; models that do not advertise it reject the value with Codex's
 own error rather than being silently downgraded. Codex, Pi, OpenCode, Gemini, and Cursor

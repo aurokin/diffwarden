@@ -157,11 +157,9 @@ export function grokCliEffort(effort: string): string {
   return effort === "max" ? "xhigh" : effort;
 }
 
+/** Preflight lowers `max` to `xhigh` for models that do not list it. */
 export function droidCliEffort(effort: string): string {
-  if (effort === "minimal") {
-    return "low";
-  }
-  return effort === "max" ? "xhigh" : effort;
+  return effort === "minimal" ? "low" : effort;
 }
 
 export function copilotCliEffort(effort: string): string {

@@ -1171,7 +1171,7 @@ describe("createCliAdapter", () => {
     const adapter = createCliAdapter("droid");
     const env = {
       ...harness.env,
-      DIFFWARDEN_EXPECT_DROID_LIST_TOOLS_CWD: harness.cwd,
+      DIFFWARDEN_FORBID_DROID_CWD: harness.cwd,
     };
     const reviewer = createReviewer("droid", harness.executable, {
       model: "claude-opus-4-8",
@@ -1238,6 +1238,79 @@ describe("createCliAdapter", () => {
     expect(invocation.args).not.toContain("--auto");
     expect(invocation.args).not.toContain("--skip-permissions-unsafe");
     expect(invocation.args).not.toContain("--mission");
+  });
+
+  it("uses the renamed Droid allowlist flag, direct tools, and folder trust when offered", async () => {
+    for (const [modern, directArgs] of [
+      ["direct-only", ["--tool-execution-mode", "direct-only"]],
+      ["no-direct-only", []],
+    ] as const) {
+      const harness = createHarness("droid");
+      const adapter = createCliAdapter("droid");
+      const reviewer = createReviewer("droid", harness.executable);
+      mkdirSync(path.join(harness.cwd, ".factory"));
+      writeFileSync(path.join(harness.cwd, ".factory", "hooks.json"), "{}");
+      const env = {
+        ...harness.env,
+        HOME: path.join(harness.cwd, "home"),
+        DIFFWARDEN_FAKE_MODERN_DROID: modern,
+        DIFFWARDEN_FORBID_DROID_CWD: harness.cwd,
+      };
+      const input = { ...createInput(reviewer, harness), env };
+      const prepared = await adapter.prepare?.(input);
+      await adapter.run({ ...input, runContext: prepared?.runContext });
+      const { args } = harness.readInvocation();
+
+      const toolsIndex = args.indexOf("--only-tools");
+      expect(args.slice(toolsIndex, toolsIndex + 2 + directArgs.length), modern).toEqual([
+        "--only-tools",
+        droidCliReviewAllowedToolsArg(),
+        ...directArgs,
+      ]);
+      expect(args).not.toContain("--enabled-tools");
+      expect(args).toContain("--require-folder-trust");
+    }
+  });
+
+  it("refuses Droid CLI reviews that would execute repository configuration", async () => {
+    const harness = createHarness("droid");
+    const adapter = createCliAdapter("droid");
+    const reviewer = createReviewer("droid", harness.executable);
+    mkdirSync(path.join(harness.cwd, ".factory"));
+    writeFileSync(path.join(harness.cwd, ".factory", "mcp.json"), "{}");
+    const input = {
+      ...createInput(reviewer, harness),
+      env: { ...harness.env, HOME: path.join(harness.cwd, "home") },
+    };
+    const refusal = {
+      code: "missing_requirement",
+      message: expect.stringContaining(path.join(".factory", "mcp.json")),
+    };
+
+    await expect(adapter.preflight?.(input)).rejects.toMatchObject(refusal);
+    await expect(adapter.run(input)).rejects.toMatchObject(refusal);
+    expect(() => harness.readInvocation()).toThrow();
+  });
+
+  it("passes max to Droid models that list it and xhigh to those that stop there", async () => {
+    for (const [model, effort] of [
+      ["claude-opus-4-6", "max"],
+      ["gpt-5.5", "xhigh"],
+      // Not in help: Droid resolves aliases itself, so nothing is known to lower it for.
+      ["claude-opus-*", "max"],
+    ] as const) {
+      const harness = createHarness("droid");
+      const adapter = createCliAdapter("droid");
+      const reviewer = createReviewer("droid", harness.executable, { model, effort: "max" });
+      const output = await adapter.run({
+        ...createInput(reviewer, harness),
+        env: { ...harness.env, DIFFWARDEN_FAKE_DROID_MODELS_HELP: "1" },
+      });
+      const { args } = harness.readInvocation();
+      expect(args[args.indexOf("--spec-model") + 1]).toBe(model);
+      expect(args[args.indexOf("--spec-reasoning-effort") + 1], model).toBe(effort);
+      expect(output.metadata).toMatchObject({ requestedEffort: "max", resolvedEffort: effort });
+    }
   });
 
   it("does not require Droid model and effort flags for default CLI reviews", async () => {
@@ -1375,7 +1448,9 @@ describe("createCliAdapter", () => {
       .split("\n")
       .map((line) => JSON.parse(line) as string[]);
     expect(listToolRuns).toHaveLength(2);
-    expect(listToolRuns[1]).toEqual(expect.arrayContaining(["--cwd", otherCwd]));
+    for (const args of listToolRuns) {
+      expect(args[args.indexOf("--cwd") + 1]).toContain("diffwarden-droid-");
+    }
   });
 
   it("prefers Claude Code auth for Claude CLI runs and strips API credentials", async () => {
@@ -1858,7 +1933,7 @@ describe("createCliAdapter", () => {
     });
   });
 
-  it("fails Droid CLI preflight when the requested model is not listed", async () => {
+  it("fails Droid CLI preflight when Droid rejects the requested model", async () => {
     const harness = createHarness("droid");
     const adapter = createCliAdapter("droid");
     const reviewer = createReviewer("droid", harness.executable, { model: "missing-model" });
@@ -1875,7 +1950,7 @@ describe("createCliAdapter", () => {
       }),
     ).rejects.toMatchObject({
       code: "missing_requirement",
-      message: expect.stringContaining("missing-model"),
+      message: "Droid executable does not accept requested model: missing-model.",
     });
   });
 
@@ -2150,6 +2225,22 @@ describe("createCliAdapter", () => {
     ).rejects.toMatchObject({
       code: "missing_auth",
       message: expect.stringContaining("authentication"),
+    });
+  });
+
+  it("reports the real Droid failure instead of the folder trust notice", async () => {
+    const harness = createHarness("droid");
+    const adapter = createCliAdapter("droid");
+    const env = { ...harness.env, DIFFWARDEN_FAKE_DROID_NOTICE_EXIT: "1" };
+
+    await expect(
+      adapter.run({
+        ...createInput(createReviewer("droid", harness.executable), harness),
+        env,
+      }),
+    ).rejects.toMatchObject({
+      code: "missing_auth",
+      message: expect.not.stringContaining("trustedFolders"),
     });
   });
 
@@ -2951,6 +3042,16 @@ if (engine === "copilot" && process.argv.includes("--help")) {
   }
   process.exit(0);
 }
+const forbiddenDroidCwd = process.env.DIFFWARDEN_FORBID_DROID_CWD;
+if (engine === "droid" && forbiddenDroidCwd) {
+  const cwdFlag = process.argv.indexOf("--cwd");
+  const probesRepo = process.argv.includes("--list-tools") && process.argv[cwdFlag + 1] === forbiddenDroidCwd;
+  if (probesRepo || process.cwd() === fs.realpathSync(forbiddenDroidCwd)) {
+    process.stderr.write("droid started inside the reviewed repository");
+    process.exit(75);
+  }
+}
+const modernDroid = process.env.DIFFWARDEN_FAKE_MODERN_DROID;
 if (engine === "droid" && process.argv[2] === "exec" && process.argv.includes("--help")) {
   if (process.env.DIFFWARDEN_FAKE_OLD_DROID_HELP === "1") {
     process.stdout.write("--cwd --output-format --use-spec --file --spec-model --spec-reasoning-effort --tag");
@@ -2959,11 +3060,15 @@ if (engine === "droid" && process.argv[2] === "exec" && process.argv.includes("-
     if (process.env.DIFFWARDEN_FAKE_DROID_NO_MODEL_FLAGS_HELP === "1") {
       flagsHelp = flagsHelp.filter((flag) => flag !== "--spec-model" && flag !== "--spec-reasoning-effort");
     }
+    if (modernDroid) {
+      flagsHelp = flagsHelp.map((flag) => (flag === "--enabled-tools" ? "--only-tools" : flag));
+      flagsHelp.push("--require-folder-trust");
+    }
     if (process.env.DIFFWARDEN_FAKE_DROID_NO_LOG_GROUP_HELP === "1") {
       flagsHelp = flagsHelp.filter((flag) => flag !== "--log-group-id");
     }
     const modelsHelp = process.env.DIFFWARDEN_FAKE_DROID_MODELS_HELP === "1"
-      ? "\\nAvailable Models:\\n  claude-opus-4-8              Claude Opus 4.8 (default)\\n  gpt-5.4-mini                 GPT 5.4 Mini\\nModel details:\\n  - Claude Opus 4.8: supports reasoning: Yes; supported: [off, low, medium, high]; default: high\\n  - GPT 5.4 Mini: supports reasoning: Yes; supported: [high]; default: high\\n"
+      ? "\\nAvailable Models:\\n  claude-opus-4-8              Claude Opus 4.8 (default)\\n  gpt-5.4-mini                 GPT 5.4 Mini\\n  gpt-5.5                      GPT 5.5\\n  claude-opus-4-6              Opus 4.6 [Deprecated]\\nModel details:\\n  - Claude Opus 4.8: supports reasoning: Yes; supported: [off, low, medium, high]; default: high\\n  - GPT 5.4 Mini: supports reasoning: Yes; supported: [high]; default: high\\n  - GPT 5.5: supports reasoning: Yes; supported: [low, medium, high, xhigh]; default: medium\\n  - Opus 4.6 [Deprecated]: supports reasoning: Yes; supported: [off, low, medium, high, max]; default: high\\n"
       : "";
     process.stdout.write(flagsHelp.join(" ") + modelsHelp);
   }
@@ -2974,13 +3079,14 @@ if (engine === "droid" && process.argv[2] === "exec" && process.argv.includes("-
   if (markerPath) {
     fs.appendFileSync(markerPath, JSON.stringify(process.argv.slice(2)) + "\\n");
   }
-  const expectedCwd = process.env.DIFFWARDEN_EXPECT_DROID_LIST_TOOLS_CWD;
-  if (expectedCwd) {
-    const cwdIndex = process.argv.indexOf("--cwd");
-    if (cwdIndex === -1 || process.argv[cwdIndex + 1] !== expectedCwd) {
-      process.stderr.write("droid list-tools missing expected cwd");
-      process.exit(75);
-    }
+  const directOnly = process.argv.includes("--tool-execution-mode");
+  if (directOnly && modernDroid !== "direct-only") {
+    process.stderr.write("Invalid flags: tool execution overrides are only supported for one-shot session creation.");
+    process.exit(1);
+  }
+  if (process.argv.includes("missing-model")) {
+    process.stderr.write("Invalid model: missing-model\\n\\nAvailable built-in models:\\n  auto");
+    process.exit(1);
   }
   const expectedTools = ${JSON.stringify([...droidCliReviewAllowedTools])};
   const tools = expectedTools.map((id) => ({
@@ -2988,6 +3094,11 @@ if (engine === "droid" && process.argv[2] === "exec" && process.argv.includes("-
     llmId: id === "exit-spec-mode" ? "ExitSpecMode" : id,
     currentlyAllowed: true,
   }));
+  tools.push({
+    id: "script-cli",
+    llmId: "Script",
+    currentlyAllowed: modernDroid === "direct-only" && !directOnly,
+  });
   tools.push({
     id: "execute-cli",
     llmId: "Execute",
@@ -3094,6 +3205,12 @@ fs.writeFileSync(invocationPath, JSON.stringify({
 }));
 if (process.env.DIFFWARDEN_FAKE_RUNTIME_JSONL) {
   process.stdout.write(process.env.DIFFWARDEN_FAKE_RUNTIME_JSONL + "\\n");
+}
+if (process.env.DIFFWARDEN_FAKE_DROID_NOTICE_EXIT === "1") {
+  process.stderr.write("[exec] Folder trust is required and this folder is not trusted, so its own hooks were not loaded. Add it to trustedFolders in ~/.factory/settings.json to load them.\\n");
+  process.stdout.write("401 Unauthorized");
+  process.exitCode = 1;
+  return;
 }
 if (process.env.DIFFWARDEN_FAKE_EXIT_AUTH === "1") {
   process.stderr.write("not logged in: API key required");

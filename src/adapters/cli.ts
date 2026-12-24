@@ -44,6 +44,12 @@ import {
 } from "./copilot.js";
 import { cursorCliSupportsStreamJsonOutput } from "./cursor-policy.js";
 import {
+  assertDroidIgnoresRepoConfig,
+  assertDroidNeutralDirectory,
+  droidFolderTrustFlag,
+  droidGuardedEnv,
+} from "./droid-repo-config.js";
+import {
   type DroidCliReviewPolicyOptions,
   type DroidCliReviewPolicySupport,
   assertDroidExecutableSupportsReviewPolicy,
@@ -365,13 +371,18 @@ async function prepareCliAdapter(
     Object.assign(metadata, copilotReviewPolicyMetadata());
   }
   if (engine === "droid") {
-    const policyEnv = input.env ?? process.env;
+    const policyEnv = droidGuardedEnv(input.env ?? process.env);
     const droidPolicyOptions = droidCliReviewPolicyOptions(input.reviewer, input.cwd);
     droidPolicySupport = await assertDroidExecutableSupportsReviewPolicy(
       resolvedExecutable,
       policyEnv,
       droidPolicyOptions,
     );
+    await assertDroidIgnoresRepoConfig({
+      cwd: input.cwd,
+      env: policyEnv,
+      folderTrustSupported: droidPolicySupport.folderTrust,
+    });
     policyCheckEnvFingerprint = cliPolicyEnvFingerprint(policyEnv);
     policyCheckFingerprint = droidCliReviewPolicyOptionsFingerprint(droidPolicyOptions);
     verifiedPolicyChecks.push(engine);
@@ -380,7 +391,11 @@ async function prepareCliAdapter(
       status: "passed",
       detail: "Droid executable supports Diffwarden review policy flags and tool allowlist.",
     });
-    Object.assign(metadata, droidCliReviewPolicyMetadata());
+    Object.assign(
+      metadata,
+      droidCliReviewPolicyMetadata(),
+      droidLoweredEffortMetadata(input.reviewer, droidPolicySupport),
+    );
   }
   if (engine === "grok") {
     const policyEnv = input.env ?? process.env;
@@ -979,6 +994,14 @@ async function prepareDroidCliInvocation(
       env,
       droidCliReviewPolicyOptions(input.reviewer, input.cwd, droidStreamingRequested(input)),
     ));
+  await assertDroidIgnoresRepoConfig({
+    cwd: input.cwd,
+    env,
+    folderTrustSupported: support.folderTrust,
+  });
+  if (invocation.cwd !== undefined) {
+    await assertDroidNeutralDirectory(invocation.cwd, env);
+  }
   applyDroidCliPolicySupport(invocation, input, support);
 }
 
@@ -1051,6 +1074,22 @@ function applyDroidCliPolicySupport(
   input: ReviewAdapterInput,
   support: DroidCliReviewPolicySupport,
 ): void {
+  const toolsIndex = invocation.args.indexOf("--enabled-tools");
+  if (toolsIndex !== -1) {
+    invocation.args.splice(toolsIndex, 2, ...support.toolArgs);
+  }
+  if (support.folderTrust) {
+    invocation.args.push(droidFolderTrustFlag);
+  }
+  const effortIndex = invocation.args.indexOf("--spec-reasoning-effort");
+  if (effortIndex !== -1 && support.effort !== undefined) {
+    invocation.args[effortIndex + 1] = support.effort;
+    invocation.metadata = {
+      ...invocation.metadata,
+      ...droidLoweredEffortMetadata(input.reviewer, support),
+    };
+  }
+
   if (droidStreamingRequested(input)) {
     if (support.streamJson === true) {
       const formatIndex = invocation.args.indexOf("--output-format");
@@ -1073,6 +1112,26 @@ function applyDroidCliPolicySupport(
     invocation.args.splice(index, 2);
   }
   invocation.droidLogGroupId = undefined;
+}
+
+/** Report the effort actually passed when the model does not offer the requested one. */
+function droidLoweredEffortMetadata(
+  reviewer: ReviewReviewerConfig,
+  support: DroidCliReviewPolicySupport,
+): Record<string, string> {
+  if (
+    reviewer.effort === undefined ||
+    support.effort === undefined ||
+    support.effort === droidCliEffort(reviewer.effort)
+  ) {
+    return {};
+  }
+  return effortResolutionMetadata({
+    requested: reviewer.effort,
+    resolved: support.effort,
+    // From Droid's own model list; must outrank the "requested" value it replaces.
+    source: "provider-init",
+  });
 }
 
 function droidStreamingRequested(input: ReviewAdapterInput): boolean {

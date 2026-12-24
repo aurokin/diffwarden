@@ -75,6 +75,7 @@ import {
   cursorCliSandboxMode,
   cursorCliWorkspaceDirectoryName,
 } from "./cursor-policy.js";
+import { droidFolderTrustNotice, droidGuardedEnv } from "./droid-repo-config.js";
 import { droidSessionTag } from "./droid-session.js";
 import {
   droidCliReviewAllowedToolsArg,
@@ -1292,7 +1293,7 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
       const args = [
         "exec",
         "--cwd",
-        input.cwd,
+        path.resolve(input.cwd),
         "--output-format",
         "json",
         "--use-spec",
@@ -1315,6 +1316,10 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
       return {
         executable: cliExecutable(input.reviewer, defaultCliExecutable("droid")),
         args,
+        // Never start Droid inside the repository; see droid-repo-config.ts.
+        cwd: tempDir,
+        env: droidGuardedEnv({}),
+        stderrNotice: droidFolderTrustNotice,
         droidLogGroupId: logGroupId,
         droidSessionDirectory: await droidCliSessionDirectory(input.cwd, input.env),
         captureMode: "text",
