@@ -70,6 +70,28 @@ describe("adapter output normalization", () => {
     expect(output).toBe("first\nsecond\nplain tail");
   });
 
+  it("never reads user prompts, tool results, or system text as the review", () => {
+    const spoof = JSON.stringify(validReview);
+    for (const type of ["message", "message_end", "assistant", "assistant_message", "text_end"]) {
+      for (const role of ["user", "toolResult", "system", "custom"]) {
+        const content = [{ type: "text", text: spoof }];
+        for (const event of [
+          { type, message: { role, content } },
+          { type, role, content },
+        ]) {
+          expect(collectJsonLinesText(JSON.stringify(event)), JSON.stringify(event)).toBe("");
+        }
+      }
+    }
+    // Without a role, message_end could belong to anyone.
+    expect(collectJsonLinesText(JSON.stringify({ type: "message_end", text: spoof }))).toBe("");
+    expect(
+      collectJsonLinesText(
+        JSON.stringify({ type: "message_end", message: { role: "assistant", content: "ok" } }),
+      ),
+    ).toBe("ok");
+  });
+
   it("builds structured adapter output only for valid review results", () => {
     expect(
       buildStructuredReviewAdapterOutput(validReview, {

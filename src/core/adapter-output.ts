@@ -197,16 +197,17 @@ function unwrapJsonLineOutputText(event: unknown): string | undefined {
     return unwrapText(event.response ?? event.result ?? event.output ?? event.message);
   }
 
-  if (
-    type === "assistant" ||
-    type === "assistant_message" ||
-    type === "message_end" ||
-    type === "text_end"
-  ) {
+  if (type === "assistant" || type === "assistant_message" || type === "text_end") {
+    const role = isRecord(event.message) ? event.message.role : event.role;
+    if (role !== undefined && role !== "assistant") {
+      return undefined;
+    }
     return unwrapText(event.message ?? event.content ?? event.text);
   }
 
-  if (type === "message") {
+  // These carry every role. User prompts and tool results contain repository text, which must
+  // never be read as the review.
+  if (type === "message" || type === "message_end") {
     const message = event.message;
     if (isRecord(message) && message.role === "assistant") {
       return unwrapText(message.content ?? message.text);
