@@ -274,13 +274,11 @@ describe("reviewerCapabilities", () => {
       credentialFile: { baseEnvVar: "CODEX_HOME", homeSubdir: ".codex", file: "auth.json" },
     });
     expect(getReviewerAuthSignal("antigravity")).toEqual({
-      credentialFile: { homeSubdir: ".gemini", file: "oauth_creds.json" },
+      credentialFile: { homeSubdir: ".gemini/antigravity-cli", file: "antigravity-oauth-token" },
       loginDelegated: true,
     });
-    expect(getReviewerAuthSignal("gemini")).toEqual({
-      credentialFile: { homeSubdir: ".gemini", file: "oauth_creds.json" },
-      loginDelegated: true,
-    });
+    // Gemini's oauth_creds.json may hold a login Google no longer serves.
+    expect(getReviewerAuthSignal("gemini")).toEqual({ loginDelegated: true });
 
     expect(getReviewerAuthSignal("opencode")).toEqual({
       credentialFile: { homeSubdir: ".local/share/opencode", file: "auth.json" },

@@ -304,7 +304,8 @@ const reviewerCapabilityDefinitions = {
     sdk: "gemini",
     defaultTransport: "cli",
     auth: {
-      credentialFile: { homeSubdir: ".gemini", file: "oauth_creds.json" },
+      // oauth_creds.json is no proof of access: Google stopped serving free, Pro, and Ultra
+      // logins on 2026-06-18, and the file does not say which kind it holds.
       loginDelegated: true,
     },
     transports: {
@@ -367,7 +368,9 @@ const reviewerCapabilityDefinitions = {
     sdk: "antigravity",
     defaultTransport: "cli",
     auth: {
-      credentialFile: { homeSubdir: ".gemini", file: "oauth_creds.json" },
+      // Written where there is no system keychain. With a keychain (macOS, most Linux desktops)
+      // there is no file to check, so those logins stay unverified.
+      credentialFile: { homeSubdir: ".gemini/antigravity-cli", file: "antigravity-oauth-token" },
       loginDelegated: true,
     },
     transports: {
