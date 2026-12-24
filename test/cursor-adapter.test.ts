@@ -389,6 +389,14 @@ describe("cursorAdapter", () => {
       }
     });
 
+    it("reports where a configured effort came from", async () => {
+      const { adapter } = effortAdapter();
+      const output = await adapter.run(
+        input({ reviewer: { ...effortReviewer("high"), effortSource: "config" }, env }),
+      );
+      expect(output.metadata).toMatchObject({ effortResolutionSource: "config" });
+    });
+
     it("rejects levels the model does not offer before starting an agent", async () => {
       const { adapter, created } = effortAdapter();
       const reviewer = effortReviewer("max");

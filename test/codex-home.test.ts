@@ -47,6 +47,16 @@ async function isolatedConfig(
 }
 
 describe("createIsolatedCodexHome", () => {
+  it("anchors a relative cwd in an inline provider auth table", async () => {
+    const auth = async (cwd: string) =>
+      await isolatedConfig(
+        `model_provider = "mock"\n[model_providers.mock]\nauth = { command = "./token.sh", cwd = ${cwd} }\n`,
+      );
+
+    expect(await auth('"bin"')).toContain(`cwd = ${JSON.stringify(path.join(sourceHome, "bin"))}`);
+    expect(await auth("'/opt/bin'")).toContain("cwd = '/opt/bin'");
+  });
+
   it("drops trust, MCP servers, hooks, plugins, and policy from the source config", async () => {
     const config = await isolatedConfig(`
 approval_policy = "on-request"
@@ -242,6 +252,18 @@ trust_level = "trusted"
       writeFileSync(path.join(sourceHome, "auth.json"), "{}");
     }
     expect((await prepare(config, extra)).codexHome).not.toBe(sourceHome);
+  });
+
+  it("never puts inline shell environment values in arguments", async () => {
+    await expect(
+      prepare(`
+cli_auth_credentials_store = "keyring"
+shell_environment_policy = { inherit = "core", set = { TOKEN = "secret" } }
+`),
+    ).rejects.toMatchObject({
+      code: "invalid_cli",
+      message: expect.stringContaining("[shell_environment_policy.set]"),
+    });
   });
 
   it("refuses a custom provider that needs the keyring login", async () => {

@@ -444,6 +444,17 @@ describe("createCliAdapter", () => {
     expect(args).toBe("models --standalone");
   });
 
+  it("refuses to list Opencode models with a config from the current repository", async () => {
+    const harness = createHarness("opencode");
+    const list = opencodeListModels({
+      cwd: harness.cwd,
+      reviewer: createReviewer("opencode", harness.executable),
+      env: { ...harness.env, OPENCODE_CONFIG: "opencode.json" },
+    });
+
+    await expect(list).rejects.toThrow("OPENCODE_CONFIG points inside the repository");
+  });
+
   it("runs Copilot CLI with read/search tool allowlisting", async () => {
     const harness = createHarness("copilot");
     const tempRoot = mkdtempSync(path.join(tmpdir(), "diffwarden-copilot-cli-temp-"));
@@ -652,7 +663,7 @@ describe("createCliAdapter", () => {
     expect(existsSync(repoTempRoot)).toBe(false);
   });
 
-  it.each(["gemini", "grok", "opencode", "cursor"] as const)(
+  it.each(["codex", "cursor", "gemini", "grok", "opencode"] as const)(
     "rejects repo-local temp roots for %s, whose working directory they would hold",
     async (engine) => {
       const harness = createHarness(engine);

@@ -908,10 +908,14 @@ async function runSingleReviewer(options: SingleReviewerOptions): Promise<Review
   }
 
   const failureReason = attemptFailureReason(first.output);
+  const followUp = withRemainingBudget(options, first.output.metadata);
+  if (followUp === undefined) {
+    return buildReviewerArtifact(options, first, Date.now() - start);
+  }
   const material = repairMaterial(first.output);
   if (material !== undefined && options.adapter.runStructured !== undefined) {
     const repaired = await tryStructuredRepair({
-      options,
+      options: followUp,
       material,
       remainingTimeoutMs: remainingAfter(options, start),
     });
@@ -926,17 +930,40 @@ async function runSingleReviewer(options: SingleReviewerOptions): Promise<Review
         timingMs: Date.now() - start,
       });
     }
+    if (options.reviewer.maxBudgetUsd !== undefined) {
+      // What the failed repair cost is unknown, so the rest of the budget is too.
+      return buildReviewerArtifact(options, first, Date.now() - start);
+    }
   }
 
   // Labeled full re-run: attempt 1 failed schema parsing and could not be repaired. The label
   // (attempts/firstAttemptFailureReason) is the signal that the engine/model is not reliably
   // producing valid output — a silent second run would hide exactly that.
-  const second = await runReviewerAttempt(options, remainingAfter(options, start));
+  const second = await runReviewerAttempt(followUp, remainingAfter(options, start));
   return buildReviewerArtifact(options, second, Date.now() - start, {
     ...summedInvocationMetadata(first.output.metadata, second.output.metadata),
     attempts: 2,
     firstAttemptFailureReason: failureReason,
   });
+}
+
+/**
+ * `maxBudgetUsd` caps the whole reviewer, but each invocation enforces only its own. Give a
+ * follow-up what is left, or return undefined when nothing is or the spend is unknown.
+ */
+function withRemainingBudget(
+  options: SingleReviewerOptions,
+  spent: Record<string, unknown> | undefined,
+): SingleReviewerOptions | undefined {
+  const cap = options.reviewer.maxBudgetUsd;
+  if (cap === undefined) {
+    return options;
+  }
+  const cost = spent?.totalCostUsd;
+  if (typeof cost !== "number" || cost >= cap) {
+    return undefined;
+  }
+  return { ...options, reviewer: { ...options.reviewer, maxBudgetUsd: cap - cost } };
 }
 
 type ReviewerAttempt = {

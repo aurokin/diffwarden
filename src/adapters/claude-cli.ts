@@ -55,7 +55,9 @@ export function parseClaudeCliOutput(
   // The terminal result event has the envelope of --output-format json. Without
   // one, the raw stdout goes through the normal parse and repair pipeline.
   const envelope = extractClaudeStreamResultStdout(result.stdout) ?? result.stdout;
+  const outcome = observation.result;
   const metadata = {
+    ...(outcome?.total_cost_usd !== undefined ? { totalCostUsd: outcome.total_cost_usd } : {}),
     readonlyCapability: "tool-restricted" as const,
     // The first record reads modelUsage; the model that answered outranks it.
     ...mergeResolutionMetadataRecords(
@@ -64,7 +66,6 @@ export function parseClaudeCliOutput(
     ),
   };
 
-  const outcome = observation.result;
   if (outcome?.subtype === "error_max_structured_output_retries") {
     // As on the SDK transport: labeled empty output lets core run its one retry.
     return {

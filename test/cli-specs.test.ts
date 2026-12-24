@@ -150,6 +150,17 @@ describe("cliSpecs", () => {
     );
   });
 
+  it("gives Cursor the repository root when a review starts in a subdirectory", async () => {
+    const input = createInput(createReviewer("cursor"));
+    const { args } = await cliSpecs.cursor.buildInvocation(
+      { ...input, cwd: "packages/foo", target: { ...input.target, repo_root: "/repo" } },
+      createTempDir(),
+    );
+
+    expect(args[args.indexOf("--add-dir") + 1]).toBe("/repo");
+    expect(args.at(-1)).toContain("The repository under review is /repo;");
+  });
+
   it("builds Cursor text CLI invocations", async () => {
     const tempDir = createTempDir();
     const invocation = await cliSpecs.cursor.buildInvocation(

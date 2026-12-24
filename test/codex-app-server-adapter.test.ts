@@ -129,6 +129,19 @@ describe("createCodexAppServerAdapter", () => {
     expect(harness.readInvocation().env.CODEX_HOME).not.toBe(harness.authHome);
   });
 
+  it("never stages the isolated home inside the reviewed repository", async () => {
+    const harness = createHarness();
+    vi.stubEnv("TMPDIR", harness.cwd);
+    try {
+      const input = createInput(createReviewer(harness.executable), harness);
+      await expect(createCodexAppServerAdapter().run(input)).rejects.toThrow(
+        "Codex temporary directory resolved inside the review workspace",
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("disables MCP servers that a trusted repository adds to a shared app-server", async () => {
     const harness = createSocketHarness({
       configLayers: [

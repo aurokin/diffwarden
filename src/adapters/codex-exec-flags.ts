@@ -32,7 +32,8 @@ export function applyCodexExecFlags(
   supported: ReadonlySet<string>,
 ): string[] {
   const globalArgs: string[] = [];
-  const execFlags: string[] = [];
+  // The flags reject repetition, whereas the last `-c` for a key wins.
+  const execFlags = new Map<string, string>();
   const execIndex = args.indexOf("exec");
   for (let index = 0; index < execIndex; index += 1) {
     const arg = args[index] ?? "";
@@ -44,8 +45,8 @@ export function applyCodexExecFlags(
       globalArgs.push(arg);
       continue;
     }
-    execFlags.push(replacement.flag, JSON.parse(next.slice(replacement.key.length + 1)) as string);
+    execFlags.set(replacement.flag, JSON.parse(next.slice(replacement.key.length + 1)) as string);
     index += 1;
   }
-  return [...globalArgs, "exec", ...execFlags, ...args.slice(execIndex + 1)];
+  return [...globalArgs, "exec", ...[...execFlags].flat(), ...args.slice(execIndex + 1)];
 }

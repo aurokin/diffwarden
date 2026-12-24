@@ -35,6 +35,7 @@ import type {
   ReviewAdapterOutput,
   ReviewAdapterPreflightInput,
   ReviewAdapterPreflightResult,
+  ReviewReviewerConfig,
 } from "./types.js";
 
 const defaultCursorModel = "composer-2.5";
@@ -116,7 +117,7 @@ export function createCursorAdapter(
                   ? (input.reviewer.modelSource ?? "requested")
                   : "adapter-selection",
           }),
-          ...cursorEffortMetadata(input.reviewer.effort, selection),
+          ...cursorEffortMetadata(input.reviewer, selection),
         }),
       };
     },
@@ -249,7 +250,7 @@ export function createCursorAdapter(
                   : "provider-result",
             }),
             durationMs: result.durationMs,
-            ...cursorEffortMetadata(input.reviewer.effort, selection),
+            ...cursorEffortMetadata(input.reviewer, selection),
           }),
         };
       } catch (error) {
@@ -380,9 +381,10 @@ function cursorModelSelection(
 }
 
 function cursorEffortMetadata(
-  requested: string | undefined,
+  reviewer: ReviewReviewerConfig,
   selection: CursorSelection,
 ): Record<string, unknown> {
+  const requested = reviewer.effort;
   if (requested === undefined) {
     return {};
   }
@@ -395,7 +397,11 @@ function cursorEffortMetadata(
   return {
     effort: selection.effort,
     cursorModelParams: selection.model.params,
-    ...effortResolutionMetadata({ requested, resolved: selection.effort, source: "requested" }),
+    ...effortResolutionMetadata({
+      requested,
+      resolved: selection.effort,
+      source: reviewer.effortSource ?? "requested",
+    }),
   };
 }
 

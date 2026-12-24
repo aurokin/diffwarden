@@ -113,7 +113,7 @@ describe("resolveGitTarget", () => {
 
   it("matches untracked files with unusual names to their changed lines", async () => {
     const repo = createRepo();
-    const names = ["with space.txt", 'quo"te\\back.txt', "tab\there.txt", "naïve.txt"];
+    const names = ["-", "-n", "with space.txt", 'quo"te\\back.txt', "tab\there.txt", "naïve.txt"];
     for (const name of names) {
       writeFileSync(path.join(repo, name), "one\ntwo\n");
     }

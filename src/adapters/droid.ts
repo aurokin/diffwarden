@@ -16,7 +16,7 @@ import {
   reviewerFailed,
 } from "../core/errors.js";
 import { reviewResultJsonSchema } from "../core/schema.js";
-import { resolveExecutable } from "./cli-process.js";
+import { absoluteUnlessBare, resolveExecutable } from "./cli-process.js";
 import {
   assertDroidIgnoresRepoConfig,
   droidGuardedEnv,
@@ -486,12 +486,12 @@ async function checkDroidExecutable(
 function droidExecutable(reviewer: ReviewReviewerConfig): string {
   const sdkExecutable = reviewer.sdkOptions?.executable;
   if (typeof sdkExecutable === "string" && sdkExecutable.trim()) {
-    return sdkExecutable;
+    return absoluteUnlessBare(sdkExecutable);
   }
 
   const cliExecutable = reviewer.cliOptions?.executable;
   if (typeof cliExecutable === "string" && cliExecutable.trim()) {
-    return cliExecutable;
+    return absoluteUnlessBare(cliExecutable);
   }
 
   return defaultDroidExecutable;

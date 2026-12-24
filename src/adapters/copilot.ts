@@ -57,6 +57,7 @@ import type {
   ReviewAdapterPreflightResult,
   ReviewReviewerConfig,
 } from "./types.js";
+import { pathIsInsideReviewWorkspace } from "./workspace-paths.js";
 
 // Preflight imports this package directly so broken/missing published entrypoints fail before run.
 const copilotPackageName = "@github/copilot-sdk";
@@ -1949,43 +1950,6 @@ function copilotRunContext(value: unknown): CopilotRunContext | undefined {
   }
 
   return value as CopilotRunContext;
-}
-
-async function pathIsInsideReviewWorkspace(
-  reviewRoots: readonly string[],
-  candidatePath: string,
-): Promise<boolean> {
-  const candidate = await realpathOrResolve(candidatePath);
-  for (const reviewRoot of new Set(reviewRoots.filter(Boolean))) {
-    if (isPathInside(await realpathOrResolve(reviewRoot), candidate)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-async function realpathOrResolve(inputPath: string): Promise<string> {
-  try {
-    return await realpath(inputPath);
-  } catch (error) {
-    if (isNodeErrorWithCode(error, "ENOENT")) {
-      const resolved = path.resolve(inputPath);
-      const parent = path.dirname(resolved);
-      if (parent === resolved) {
-        return resolved;
-      }
-      return path.join(await realpathOrResolve(parent), path.basename(resolved));
-    }
-    throw error;
-  }
-}
-
-function isPathInside(parentPath: string, candidatePath: string): boolean {
-  const relative = path.relative(parentPath, candidatePath);
-  return (
-    relative === "" ||
-    (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
-  );
 }
 
 function createCopilotRunDeadline(timeoutMs: number | undefined): CopilotRunDeadline {

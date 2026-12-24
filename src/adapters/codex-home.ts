@@ -12,7 +12,7 @@ import {
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import { missingAuth } from "../core/errors.js";
+import { invalidCli, missingAuth } from "../core/errors.js";
 import {
   type TomlStatement,
   parseTomlStatements,
@@ -142,6 +142,17 @@ export async function prepareCodexCliHome(options: {
     );
   }
 
+  const environmentPolicy = statements.find(
+    ({ table, key }) =>
+      table.length === 0 && key?.length === 1 && key[0] === "shell_environment_policy",
+  );
+  if (/[{,]\s*["']?set["']?\s*=/.test(environmentPolicy?.value ?? "")) {
+    // `set` may hold secrets, and the rest of the policy must not be dropped with it.
+    throw invalidCli(
+      `Codex uses a login stored in the OS keyring, so Diffwarden would have to pass shell_environment_policy.set as visible command arguments. In ${path.join(sourceHome, "config.toml")}, write that setting as [shell_environment_policy] and [shell_environment_policy.set] tables instead of an inline table`,
+    );
+  }
+
   const overrides = [
     ...codexReviewConfigOverrides,
     `cli_auth_credentials_store=${tomlString(store ?? "keyring")}`,
@@ -240,13 +251,19 @@ function anchorRelativePaths(
       ? [statement]
       : [statement, assignment(statement, [...statement.key.slice(0, -1), "cwd"], sourceHome)];
   }
-  if (
-    isProviderAuth &&
-    fullPath.length === 3 &&
-    statement.value?.startsWith("{") &&
-    !/[{,]\s*cwd\s*=/.test(statement.value)
-  ) {
-    const value = `{ cwd = ${tomlString(sourceHome)}, ${statement.value.slice(1).trimStart()}`;
+  if (isProviderAuth && fullPath.length === 3 && statement.value?.startsWith("{")) {
+    const inlineCwd = /([{,]\s*cwd\s*=\s*)("(?:[^"\\]|\\.)*"|'[^']*')/;
+    const cwd = tomlStringValue(inlineCwd.exec(statement.value)?.[2]);
+    if (cwd !== undefined && (cwd.startsWith("~") || path.isAbsolute(cwd))) {
+      return [statement];
+    }
+    const value =
+      cwd !== undefined
+        ? statement.value.replace(
+            inlineCwd,
+            (_match, prefix: string) => `${prefix}${tomlString(path.resolve(sourceHome, cwd))}`,
+          )
+        : `{ cwd = ${tomlString(sourceHome)}, ${statement.value.slice(1).trimStart()}`;
     return [{ ...statement, value, raw: `${tomlKey(statement.key)} = ${value}` }];
   }
   return [statement];

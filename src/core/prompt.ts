@@ -86,7 +86,10 @@ function customEngagementPieces(target: ReviewTargetResolved): string[] {
 
 function patchPieces(diff: string): string[] {
   // A patch may itself contain fences; the outer fence must be longer than any of them.
-  const longestRun = Math.max(2, ...[...diff.matchAll(/`{3,}/g)].map(([run]) => run.length));
+  let longestRun = 2;
+  for (const [run] of diff.matchAll(/`{3,}/g)) {
+    longestRun = Math.max(longestRun, run.length);
+  }
   const fence = "`".repeat(longestRun + 1);
   return ["", "Patch:", `${fence}diff`, diff, fence];
 }

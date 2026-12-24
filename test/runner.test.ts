@@ -604,6 +604,38 @@ describe("runReview", () => {
     });
   });
 
+  it.each([
+    { spent: 0.5, calls: 2, budgets: [2, 1.5] },
+    { spent: 2, calls: 1, budgets: [2] },
+    { spent: undefined, calls: 1, budgets: [2] },
+  ])("shares maxBudgetUsd across attempts ($spent spent)", async ({ spent, calls, budgets }) => {
+    repo = createWorkspace();
+    const adapter = createRepairScenarioAdapter({
+      runOutputs: [
+        { text: "", metadata: { captureMode: "text", totalCostUsd: spent } },
+        { structured: validRepairReview(), metadata: { captureMode: "native-structured" } },
+      ],
+    });
+    const run = adapter.run.bind(adapter);
+    const seen: Array<number | undefined> = [];
+    adapter.run = async (input) => {
+      seen.push(input.reviewer.maxBudgetUsd);
+      return await run(input);
+    };
+
+    const artifact = await runReview({
+      cwd: repo,
+      resolved: createResolvedTarget(repo),
+      reviewer: "capped",
+      config: { reviewers: [{ id: "capped", sdk: "claude", readonly: true, maxBudgetUsd: 2 }] },
+      adapters: { claude: adapter },
+    });
+
+    expect(adapter.runCalls).toBe(calls);
+    expect(seen).toEqual(budgets);
+    expect(artifact.reviewers?.[0]?.validation?.valid_schema).toBe(calls === 2);
+  });
+
   it("never repairs a repair: an invalid repair response falls through to one re-run", async () => {
     repo = createWorkspace();
     const resolved = createResolvedTarget(repo);

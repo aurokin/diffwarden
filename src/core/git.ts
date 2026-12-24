@@ -293,7 +293,20 @@ async function getRepoRoot(cwd: string, git: GitRunner): Promise<string> {
 
 async function diffUntrackedFile(repoRoot: string, file: string, git: GitRunner): Promise<string> {
   // The path stays repository-relative so patch headers and changed-line ranges match the target.
-  return gitPatch(repoRoot, ["diff", "--no-index", "--", "/dev/null", file], git, [0, 1]);
+  // A bare "-" means standard input to --no-index, and "./-" would end up in the headers.
+  const operand = file === "-" ? "./-" : file;
+  const patch = await gitPatch(
+    repoRoot,
+    ["diff", "--no-index", "--", "/dev/null", operand],
+    git,
+    [0, 1],
+  );
+  return file === "-"
+    ? patch
+        .replace("diff --git a/./- b/./-", "diff --git a/- b/-")
+        .replace("+++ b/./-", "+++ b/-")
+        .replace("and b/./- differ", "and b/- differ")
+    : patch;
 }
 
 async function gitPatch(

@@ -110,6 +110,7 @@ import type {
   ReviewAdapterPreflightResult,
   ReviewReviewerConfig,
 } from "./types.js";
+import { pathIsInsideReviewWorkspace } from "./workspace-paths.js";
 
 type CliRunContext = {
   kind: "cli";
@@ -872,7 +873,9 @@ async function createCliTempDir(
 }
 
 function cliTempRootRequiresExternalWorkspace(engine: CliEngine): boolean {
-  return ["antigravity", "copilot", "cursor", "gemini", "grok", "opencode"].includes(engine);
+  return ["antigravity", "codex", "copilot", "cursor", "gemini", "grok", "opencode"].includes(
+    engine,
+  );
 }
 
 function cliTempRoot(env: NodeJS.ProcessEnv | undefined, cwd: string): string {
@@ -888,43 +891,6 @@ function cliTempRoot(env: NodeJS.ProcessEnv | undefined, cwd: string): string {
 function cliTempReviewRoots(input: ReviewAdapterInput | ReviewAdapterPreflightInput): string[] {
   const repoRoot = "target" in input ? input.target.repo_root : input.repoRoot;
   return [repoRoot, input.cwd].filter((root): root is string => Boolean(root));
-}
-
-async function pathIsInsideReviewWorkspace(
-  reviewRoots: readonly string[],
-  candidatePath: string,
-): Promise<boolean> {
-  const candidate = await realpathOrResolve(candidatePath);
-  for (const reviewRoot of new Set(reviewRoots.filter(Boolean))) {
-    if (isPathInside(await realpathOrResolve(reviewRoot), candidate)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-async function realpathOrResolve(inputPath: string): Promise<string> {
-  try {
-    return await realpath(inputPath);
-  } catch (error) {
-    if (isNodeErrorWithCode(error, "ENOENT")) {
-      const resolved = path.resolve(inputPath);
-      const parent = path.dirname(resolved);
-      if (parent === resolved) {
-        return resolved;
-      }
-      return path.join(await realpathOrResolve(parent), path.basename(resolved));
-    }
-    throw error;
-  }
-}
-
-function isPathInside(parentPath: string, candidatePath: string): boolean {
-  const relative = path.relative(parentPath, candidatePath);
-  return (
-    relative === "" ||
-    (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
-  );
 }
 
 function isNodeErrorWithCode(error: unknown, code: string): boolean {

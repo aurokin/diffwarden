@@ -66,6 +66,7 @@ import type {
   ReviewAdapterPreflightResult,
   ReviewReviewerConfig,
 } from "./types.js";
+import { pathIsInsideReviewWorkspace } from "./workspace-paths.js";
 
 type JsonRpcMessage = Record<string, unknown>;
 
@@ -217,6 +218,7 @@ export async function codexAppServerListModels(
       executable,
       env: input.env,
       options,
+      reviewRoots: input.cwd !== undefined ? [input.cwd] : [],
       onMessage: (message) => {
         if (!isJsonRpcResponse(message)) {
           return;
@@ -534,6 +536,7 @@ class CodexAppServerSession {
       executable: this.executable,
       env: this.input.env,
       options: this.options,
+      reviewRoots: [this.input.target.repo_root, this.input.cwd],
       onMessage: (message) => this.onMessage(message),
       onFailure: (error) => {
         this.rejectAll(error);
@@ -1126,6 +1129,7 @@ async function openCodexAppServerConnection(options: {
   executable: string;
   env: NodeJS.ProcessEnv | undefined;
   options: CodexAppServerOptions;
+  reviewRoots: readonly string[];
   onMessage: (message: JsonRpcMessage) => void;
   onFailure: (error: Error) => void;
   /** Raw child-stderr tee; only meaningful for stdio-isolated, which owns a child. */
@@ -1141,6 +1145,7 @@ async function openStdioIsolatedConnection(options: {
   executable: string;
   env: NodeJS.ProcessEnv | undefined;
   options: CodexAppServerOptions;
+  reviewRoots: readonly string[];
   onMessage: (message: JsonRpcMessage) => void;
   onFailure: (error: Error) => void;
   onStderrChunk?: (text: string) => void;
@@ -1149,6 +1154,7 @@ async function openStdioIsolatedConnection(options: {
     executable: options.executable,
     env: options.env,
     options: options.options,
+    reviewRoots: options.reviewRoots,
   });
   let stderr = "";
   const stdout = createInterface({ input: spawned.child.stdout });
@@ -1611,7 +1617,14 @@ async function spawnCodexAppServer(options: {
   executable: string;
   env: NodeJS.ProcessEnv | undefined;
   options: CodexAppServerOptions;
+  reviewRoots: readonly string[];
 }): Promise<SpawnedAppServer> {
+  // The home holds provider credentials, which other reviewers could read in the repository.
+  if (await pathIsInsideReviewWorkspace(options.reviewRoots, tmpdir())) {
+    throw reviewerFailed(
+      "Codex temporary directory resolved inside the review workspace; set TMPDIR, TMP, or TEMP outside the repository before running Codex reviews.",
+    );
+  }
   const sourceHome = options.options.codexHome;
   await assertCodexAuthAvailable(sourceHome);
   const codexHome = await createIsolatedCodexHome({

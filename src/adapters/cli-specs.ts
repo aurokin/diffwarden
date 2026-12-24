@@ -131,6 +131,7 @@ import {
 import { piCliErrorMessage } from "./pi-cli-policy.js";
 import { piCliReviewSurfaceArgs } from "./pi-tool-policy.js";
 import type { ReviewAdapterInput } from "./types.js";
+import { pathIsInsideReviewWorkspace, realpathOrResolve } from "./workspace-paths.js";
 
 /**
  * User settings a review needs to reach the same model and account. Everything else stays behind:
@@ -1148,6 +1149,8 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
       // See cursorCliDataDirEnvVar: the reviewed repo must never be the trusted workspace.
       const workspaceDir = path.join(tempDir, cursorCliWorkspaceDirectoryName);
       const dataDir = path.join(tempDir, cursorCliDataDirectoryName);
+      // Patch paths are relative to the root, and cursor-agent does not start in input.cwd.
+      const repoRoot = path.resolve(input.target.repo_root);
       await mkdir(workspaceDir, { recursive: true });
       await mkdir(dataDir, { recursive: true });
       const args = [
@@ -1157,7 +1160,7 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
         "--workspace",
         workspaceDir,
         "--add-dir",
-        input.cwd,
+        repoRoot,
         "--mode",
         cursorCliReviewMode,
         "--sandbox",
@@ -1165,7 +1168,7 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
         "--trust",
       ];
       pushModel(args, input.reviewer);
-      pushPromptArg(args, cursorCliReviewPrompt(input.prompt, input.cwd), "cursor");
+      pushPromptArg(args, cursorCliReviewPrompt(input.prompt, repoRoot), "cursor");
 
       return {
         executable: cliExecutable(input.reviewer, defaultCliExecutable("cursor")),
@@ -1880,43 +1883,6 @@ async function antigravityHomeIsInsideReviewWorkspace(
 ): Promise<boolean> {
   const tempRoot = await realpathOrResolve(tempDir);
   return await pathIsInsideReviewWorkspace(reviewRoots, path.join(tempRoot, "antigravity-home"));
-}
-
-async function pathIsInsideReviewWorkspace(
-  reviewRoots: string[],
-  candidatePath: string,
-): Promise<boolean> {
-  const candidate = await realpathOrResolve(candidatePath);
-  for (const reviewRoot of [...new Set(reviewRoots)]) {
-    if (isPathInside(await realpathOrResolve(reviewRoot), candidate)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-async function realpathOrResolve(inputPath: string): Promise<string> {
-  try {
-    return await realpath(inputPath);
-  } catch (error) {
-    if (isNodeErrorWithCode(error, "ENOENT")) {
-      const resolved = path.resolve(inputPath);
-      const parent = path.dirname(resolved);
-      if (parent === resolved) {
-        return resolved;
-      }
-      return path.join(await realpathOrResolve(parent), path.basename(resolved));
-    }
-    throw error;
-  }
-}
-
-function isPathInside(parent: string, child: string): boolean {
-  const relative = path.relative(parent, child);
-  return (
-    relative === "" ||
-    (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
-  );
 }
 
 async function copyIfPresent(source: string, destination: string): Promise<void> {

@@ -244,6 +244,11 @@ function killChildProcess(child: ChildProcessWithoutNullStreams, signal: NodeJS.
   child.kill(signal);
 }
 
+/** Anchor a relative path to this process's directory; a bare name still goes through PATH. */
+export function absoluteUnlessBare(executable: string): string {
+  return path.basename(executable) === executable ? executable : path.resolve(executable);
+}
+
 /** Always absolute, because some CLIs start in a directory other than the current one. */
 export async function resolveExecutable(
   executable: string,
@@ -297,7 +302,7 @@ export async function execCliFile(
   options: ExecCliFileOptions = {},
 ): Promise<{ stdout: string; stderr: string }> {
   const { closeStdin, ...execOptions } = options;
-  const file = options.cwd === undefined ? executable : path.resolve(executable);
+  const file = options.cwd === undefined ? executable : absoluteUnlessBare(executable);
   const pending = execFileAsync(file, args, {
     ...execOptions,
     shell: shouldUseWindowsCommandShell(file),

@@ -108,7 +108,12 @@ function validateCustomFindingLocations(
   });
 }
 
+/** Repository-relative with forward slashes, as Git spells changed files on every platform. */
 function normalizeFindingPath(filePath: string, target: ReviewTargetResolved): string {
+  return relativeFindingPath(filePath, target).split(path.sep).join("/");
+}
+
+function relativeFindingPath(filePath: string, target: ReviewTargetResolved): string {
   if (!path.isAbsolute(filePath)) {
     return path.normalize(filePath);
   }
