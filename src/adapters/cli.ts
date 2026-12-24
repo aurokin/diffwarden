@@ -24,7 +24,7 @@ import {
   providerQualifiedModel,
 } from "./cli-helpers.js";
 import { resolveExecutable, runCli, trimForMetadata } from "./cli-process.js";
-import { cliSpecs } from "./cli-specs.js";
+import { cliSpecs, opencodeReadableRoots } from "./cli-specs.js";
 import { createCliStreamChunkParser } from "./cli-stream.js";
 import type { CliEngine, CliInvocation, CliRunResult } from "./cli-types.js";
 import { applyCodexExecFlags, codexExecFlagSupport } from "./codex-exec-flags.js";
@@ -73,6 +73,14 @@ import {
   mergeResolutionMetadataRecords,
   modelResolutionMetadata,
 } from "./metadata.js";
+import { neutralWorkspaceEnv, neutralWorkspaceEnvKeys } from "./neutral-workspace.js";
+import {
+  type OpencodeMajor,
+  applyOpencodeV2Invocation,
+  assertOpencodeReviewSupported,
+  detectOpencodeMajor,
+  opencodeProjectConfigOffEnv,
+} from "./opencode-policy.js";
 import {
   type PiCliSupport,
   assertPiCliIgnoresRepoConfig,
@@ -250,6 +258,9 @@ export function createCliAdapter(
             input,
           );
           await prepareGrokCliInvocation(invocation, input, preparedPolicyCheck !== undefined);
+        }
+        if (engine === "opencode") {
+          await prepareOpencodeCliInvocation(invocation, input);
         }
         if (engine === "antigravity") {
           const preparedPolicyCheck = await hasPreparedPolicyCheck(
@@ -435,12 +446,21 @@ async function prepareCliAdapter(
       policyEnv,
       grokCliReviewPolicyCliFlags,
     );
-    policyCheckEnvFingerprint = cliPolicyEnvFingerprint(policyEnv);
+    policyCheckEnvFingerprint = cliPolicyEnvFingerprint(policyEnv, cliPolicyEnvIgnoredKeys(engine));
     verifiedPolicyChecks.push(engine);
     policyChecks.push({
       name: "grok-policy",
       status: "passed",
       detail: "Grok executable supports Diffwarden review policy flags.",
+    });
+  }
+  if (engine === "opencode") {
+    const major = await opencodeMajorFromEmptyDirectory(resolvedExecutable, input);
+    assertOpencodeReviewSupported(major, input);
+    policyChecks.push({
+      name: "opencode-policy",
+      status: "passed",
+      detail: `Diffwarden has a review policy for OpenCode ${major}.`,
     });
   }
   if (engine === "antigravity") {
@@ -642,7 +662,10 @@ function cliPolicyCheckRunEnvFingerprint(
 
 function cliPolicyEnvIgnoredKeys(engine: CliPolicyCheckEngine): string[] {
   if (engine === "gemini") {
-    return [geminiCliTrustedFoldersPathEnvVar];
+    return [geminiCliTrustedFoldersPathEnvVar, ...neutralWorkspaceEnvKeys];
+  }
+  if (engine === "grok") {
+    return [...neutralWorkspaceEnvKeys];
   }
   if (engine === "copilot") {
     return copilotCliPolicyEnvIgnoredKeys;
@@ -697,8 +720,9 @@ async function assertGeminiExecutableSupportsReviewPolicyWithIsolatedTrust(
       resolvedExecutable,
       env,
       geminiCliReviewPolicyCliFlags,
+      tempDir,
     );
-    return cliPolicyEnvFingerprint(env, [geminiCliTrustedFoldersPathEnvVar]);
+    return cliPolicyEnvFingerprint(env, cliPolicyEnvIgnoredKeys("gemini"));
   } finally {
     await rm(tempDir, { force: true, recursive: true });
   }
@@ -794,7 +818,7 @@ async function createCliTempDir(
 }
 
 function cliTempRootRequiresExternalWorkspace(engine: CliEngine): boolean {
-  return engine === "copilot" || engine === "antigravity" || engine === "cursor";
+  return ["antigravity", "copilot", "cursor", "gemini", "grok", "opencode"].includes(engine);
 }
 
 function cliTempRoot(env: NodeJS.ProcessEnv | undefined, cwd: string): string {
@@ -1009,6 +1033,7 @@ async function prepareGeminiCliInvocation(
     invocation.resolvedExecutable,
     env,
     geminiCliReviewPolicyCliFlags,
+    invocation.cwd,
   );
 }
 
@@ -1272,6 +1297,41 @@ async function prepareGrokCliInvocation(
     }
   } else {
     invocation.metadata = { ...invocation.metadata, debugStreamModeDropped: "cli-unsupported" };
+  }
+}
+
+async function opencodeMajorFromEmptyDirectory(
+  resolvedExecutable: string,
+  input: ReviewAdapterPreflightInput,
+): Promise<OpencodeMajor> {
+  const tempDir = await createCliTempDir(input, "diffwarden-opencode-preflight-", {
+    requireOutsideWorkspace: true,
+  });
+  try {
+    return await detectOpencodeMajor(resolvedExecutable, {
+      cwd: tempDir,
+      env: { ...neutralWorkspaceEnv(input.env, tempDir), ...opencodeProjectConfigOffEnv },
+    });
+  } finally {
+    await rm(tempDir, { force: true, recursive: true });
+  }
+}
+
+async function prepareOpencodeCliInvocation(
+  invocation: CliInvocation,
+  input: ReviewAdapterInput,
+): Promise<void> {
+  const env = cliInvocationEnv(invocation, input);
+  invocation.resolvedExecutable =
+    invocation.resolvedExecutable ?? (await resolveExecutable(invocation.executable, env));
+  const major = await detectOpencodeMajor(invocation.resolvedExecutable, {
+    cwd: invocation.cwd ?? input.cwd,
+    env,
+    signal: input.signal,
+  });
+  assertOpencodeReviewSupported(major, input);
+  if (major === 2) {
+    applyOpencodeV2Invocation(invocation, input, await opencodeReadableRoots(input));
   }
 }
 

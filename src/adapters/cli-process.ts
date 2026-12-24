@@ -35,8 +35,11 @@ export async function runCli(
     deleteEnvKey(env, key);
   }
   // runCli and policy probes share resolveExecutable, which expands PATHEXT for Windows shims.
-  const executable =
+  const resolvedExecutable =
     invocation.resolvedExecutable ?? (await resolveExecutable(invocation.executable, env));
+  // A relative path was checked against this process's directory, not the child's.
+  const executable =
+    invocation.cwd === undefined ? resolvedExecutable : path.resolve(resolvedExecutable);
 
   return await new Promise((resolve, reject) => {
     let child: ChildProcessWithoutNullStreams;
@@ -294,9 +297,10 @@ export async function execCliFile(
   options: ExecCliFileOptions = {},
 ): Promise<{ stdout: string; stderr: string }> {
   const { closeStdin, ...execOptions } = options;
-  const pending = execFileAsync(executable, args, {
+  const file = options.cwd === undefined ? executable : path.resolve(executable);
+  const pending = execFileAsync(file, args, {
     ...execOptions,
-    shell: shouldUseWindowsCommandShell(executable),
+    shell: shouldUseWindowsCommandShell(file),
   });
   if (closeStdin) {
     pending.child.stdin?.end();

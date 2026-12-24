@@ -1,16 +1,19 @@
 import { missingRequirement } from "../core/errors.js";
 import { execCliFile } from "./cli-process.js";
-import { geminiCliReviewPolicyCliFlags, geminiCliSkipTrustFlag } from "./gemini-tool-policy.js";
+import { geminiCliReviewPolicyCliFlags } from "./gemini-tool-policy.js";
 
 export async function assertGeminiExecutableSupportsReviewPolicy(
   executable: string,
   env: NodeJS.ProcessEnv | undefined,
   requiredFlags: readonly string[] = geminiCliReviewPolicyCliFlags,
+  cwd?: string,
 ): Promise<void> {
   let output: string;
   try {
-    const { stdout, stderr } = await execCliFile(executable, [geminiCliSkipTrustFlag, "--help"], {
+    // Help printed with --skip-trust on the command line leaves that flag out (0.54.4, 0.74.1).
+    const { stdout, stderr } = await execCliFile(executable, ["--help"], {
       ...(env !== undefined ? { env } : {}),
+      ...(cwd !== undefined ? { cwd } : {}),
       maxBuffer: 1024 * 1024,
       timeout: 10_000,
     });

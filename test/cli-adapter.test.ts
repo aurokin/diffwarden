@@ -30,6 +30,7 @@ import {
   droidCliReviewPolicyCliFlags,
 } from "../src/adapters/droid-tool-policy.js";
 import {
+  geminiCliReviewMcpAllowlist,
   geminiCliReviewPolicyCliFlags,
   geminiCliSkipTrustFlag,
   geminiCliTrustWorkspaceEnvVar,
@@ -42,6 +43,7 @@ import {
   grokCliReviewSandbox,
   grokCliReviewToolsArg,
 } from "../src/adapters/grok-tool-policy.js";
+import { opencodeListModels } from "../src/adapters/opencode.js";
 import type { ReviewAdapterInput, ReviewReviewerConfig } from "../src/adapters/types.js";
 
 type CliEngine = Exclude<ReviewReviewerConfig["sdk"], "fake">;
@@ -137,7 +139,8 @@ describe("createCliAdapter", () => {
       resolvedModel: "test-model",
       modelResolutionSource: "requested",
     });
-    expect(invocation.stdin).toBe("review prompt");
+    expect(invocation.stdin).toContain("review prompt");
+    expect(path.relative(harness.cwd, invocation.cwd)).toMatch(/^\.\./);
     expect(invocation.env[geminiCliTrustWorkspaceEnvVar]).toBeUndefined();
     expect(invocation.env[geminiCliTrustedFoldersPathEnvVar]).toContain(
       "gemini-trusted-folders.json",
@@ -152,7 +155,7 @@ describe("createCliAdapter", () => {
         "--admin-policy",
         expect.stringContaining("gemini-review-policy.toml"),
         "--allowed-mcp-server-names",
-        "",
+        geminiCliReviewMcpAllowlist,
         "--extensions",
         "none",
       ]),
@@ -179,10 +182,11 @@ describe("createCliAdapter", () => {
       "--format",
       "json",
       "--dir",
-      harness.cwd,
+      invocation.cwd,
       "--agent",
       expect.stringMatching(/^diffwarden-review-[0-9a-f-]{36}$/),
     ]);
+    expect(path.relative(harness.cwd, invocation.cwd)).toMatch(/^\.\./);
     const agent = invocation.args[invocation.args.indexOf("--agent") + 1] ?? "";
     expect(invocation.stdin).toContain("OpenCode transport note:");
     expect(invocation.stdin).toContain("Only read, glob, and grep are available");
@@ -202,7 +206,7 @@ describe("createCliAdapter", () => {
       },
     });
     expect(config.agent[agent]).not.toHaveProperty("steps");
-    expect(JSON.parse(invocation.env.OPENCODE_PERMISSION ?? "{}")).toEqual({
+    expect(JSON.parse(invocation.env.OPENCODE_PERMISSION ?? "{}")).toMatchObject({
       "*": "deny",
       read: "allow",
       glob: "allow",
@@ -275,11 +279,86 @@ describe("createCliAdapter", () => {
         "low",
       ]),
     );
+    expect(path.relative(harness.cwd, invocation.cwd)).toMatch(/^\.\./);
     expect(invocation.args).toEqual(expect.arrayContaining(["--allow", "Read"]));
     expect(invocation.args).toEqual(expect.arrayContaining(["--allow", "Grep"]));
     expect(invocation.args).toEqual(expect.arrayContaining(["--deny", "Bash"]));
     expect(invocation.args).toEqual(expect.arrayContaining(["--deny", "MCPTool"]));
     expect(invocation.args).not.toContain("--max-turns");
+  });
+
+  it("rewrites the Opencode invocation for OpenCode 2", async () => {
+    const harness = createHarness("opencode");
+    const adapter = createCliAdapter("opencode");
+    const reviewer = createReviewer("opencode", harness.executable, {
+      provider: "openai",
+      model: "gpt-test",
+      effort: "high",
+    });
+
+    await adapter.run({
+      ...createInput(reviewer, harness),
+      env: { ...harness.env, DIFFWARDEN_FAKE_OPENCODE_VERSION: "opencode v2.6.7" },
+    });
+    const invocation = harness.readInvocation();
+
+    expect(invocation.args).toEqual([
+      "run",
+      "--standalone",
+      "--format",
+      "json",
+      "--agent",
+      expect.stringMatching(/^diffwarden-review-[0-9a-f-]{36}$/),
+      "--model",
+      "openai/gpt-test#high",
+    ]);
+    expect(path.relative(harness.cwd, invocation.cwd)).toMatch(/^\.\./);
+    expect(invocation.env.OPENCODE_PERMISSION).toBeUndefined();
+    const config = JSON.parse(invocation.env.OPENCODE_CONFIG_CONTENT ?? "{}");
+    expect(config.agents[invocation.args[5] ?? ""].permissions[0]).toEqual({
+      action: "*",
+      resource: "*",
+      effect: "deny",
+    });
+  });
+
+  it.each([
+    ["an OpenCode major it has no policy for", "opencode v3.0.0", "supports OpenCode 1 and 2"],
+    ["output without a version", "hello", "reports no version"],
+  ])("fails Opencode preflight on %s", async (_name, version, message) => {
+    const harness = createHarness("opencode");
+    const adapter = createCliAdapter("opencode");
+
+    await expect(
+      adapter.preflight?.({
+        cwd: harness.cwd,
+        reviewer: createReviewer("opencode", harness.executable),
+        readonly: true,
+        env: { ...harness.env, DIFFWARDEN_FAKE_OPENCODE_VERSION: version },
+      }),
+    ).rejects.toMatchObject({
+      code: "missing_requirement",
+      message: expect.stringContaining(message),
+    });
+  });
+
+  it("lists Opencode models from outside the current repository", async () => {
+    const harness = createHarness("opencode");
+    const cwdCapturePath = path.join(harness.cwd, "models-cwd.txt");
+
+    const models = await opencodeListModels({
+      reviewer: createReviewer("opencode", harness.executable),
+      env: {
+        ...harness.env,
+        DIFFWARDEN_FAKE_OPENCODE_VERSION: "opencode v2.6.7",
+        DIFFWARDEN_OPENCODE_MODELS_CAPTURE_PATH: cwdCapturePath,
+      },
+    });
+
+    expect(models).toEqual([{ value: "openai/gpt-test" }]);
+    const [cwd, args] = readFileSync(cwdCapturePath, "utf8").split("\n");
+    expect(cwd).toContain("diffwarden-opencode-models-");
+    expect(args).toBe("models --standalone");
   });
 
   it("runs Copilot CLI with read/search tool allowlisting", async () => {
@@ -490,10 +569,28 @@ describe("createCliAdapter", () => {
     expect(existsSync(repoTempRoot)).toBe(false);
   });
 
+  it.each(["gemini", "grok", "opencode"] as const)(
+    "rejects repo-local temp roots for %s, whose working directory they would hold",
+    async (engine) => {
+      const harness = createHarness(engine);
+      const reviewer = createReviewer(engine, harness.executable);
+
+      await expect(
+        createCliAdapter(engine).run({
+          ...createInput(reviewer, harness),
+          env: { ...harness.env, TMPDIR: ".tmp" },
+        }),
+      ).rejects.toMatchObject({
+        code: "reviewer_failed",
+        message: expect.stringContaining("temporary directory resolved inside the review"),
+      });
+    },
+  );
+
   it("allows repo-local temp roots for CLI transports without isolated homes", async () => {
-    const harness = createHarness("grok");
-    const adapter = createCliAdapter("grok");
-    const reviewer = createReviewer("grok", harness.executable);
+    const harness = createHarness("cursor");
+    const adapter = createCliAdapter("cursor");
+    const reviewer = createReviewer("cursor", harness.executable);
     const repoTempRoot = path.join(harness.cwd, ".tmp");
 
     const output = await adapter.run({
@@ -504,7 +601,7 @@ describe("createCliAdapter", () => {
       },
     });
 
-    expect(output.text).toContain("grok text");
+    expect(output.text).toContain("cursor text");
     expect(existsSync(repoTempRoot)).toBe(true);
   });
 
@@ -3220,6 +3317,34 @@ if (engine === "antigravity" && process.argv.includes("--version")) {
   }
   process.stdout.write(process.env.DIFFWARDEN_FAKE_OLD_ANTIGRAVITY_VERSION === "1" ? "1.0.5" : "1.0.6");
   process.exit(0);
+}
+if (engine === "antigravity" && process.argv[2] === "login") {
+  process.stderr.write(process.env.DIFFWARDEN_FAKE_ANTIGRAVITY_LOGIN ?? "");
+  process.exit(1);
+}
+if (engine === "opencode" && process.argv.includes("--version")) {
+  process.stdout.write(process.env.DIFFWARDEN_FAKE_OPENCODE_VERSION ?? "1.19.6");
+  process.exit(0);
+}
+if (engine === "opencode" && process.argv[2] === "models") {
+  fs.writeFileSync(
+    process.env.DIFFWARDEN_OPENCODE_MODELS_CAPTURE_PATH,
+    process.cwd() + "\\n" + process.argv.slice(2).join(" "),
+  );
+  process.stdout.write("openai/gpt-test\\n");
+  process.exit(0);
+}
+if (engine === "grok" && process.env.DIFFWARDEN_FAKE_GROK_STDERR) {
+  process.stderr.write(process.env.DIFFWARDEN_FAKE_GROK_STDERR);
+}
+if (engine === "grok" && process.env.DIFFWARDEN_FAKE_GROK_EFFORTS) {
+  const effortIndex = process.argv.indexOf("--reasoning-effort");
+  const effort = process.argv[effortIndex + 1];
+  const offered = process.env.DIFFWARDEN_FAKE_GROK_EFFORTS;
+  if (effortIndex !== -1 && !offered.split(", ").includes(effort)) {
+    process.stderr.write("Error: --effort/--reasoning-effort: unknown effort level '" + effort + "'; use one of: " + offered);
+    process.exit(1);
+  }
 }
 const stdin = fs.readFileSync(0, "utf8");
 const antigravitySettingsPath = process.env.HOME

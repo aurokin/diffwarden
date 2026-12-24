@@ -1,5 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { access, copyFile, mkdir, readFile, readdir, realpath, writeFile } from "node:fs/promises";
+import {
+  access,
+  copyFile,
+  mkdir,
+  readFile,
+  readdir,
+  realpath,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import {
@@ -105,6 +114,18 @@ import {
   grokCliReviewToolsArg,
 } from "./grok-tool-policy.js";
 import { effortResolutionMetadata, modelResolutionMetadata } from "./metadata.js";
+import {
+  createNeutralWorkspace,
+  neutralWorkspacePrompt,
+  neutralWorkspaceUnsetEnv,
+} from "./neutral-workspace.js";
+import {
+  opencodeConfigInsideRepositoryError,
+  opencodeConfigPathEnv,
+  opencodeGeneratedAgentPrefix,
+  opencodeProjectConfigOffEnv,
+  opencodeReadablePatterns,
+} from "./opencode-policy.js";
 import { piCliErrorMessage } from "./pi-cli-policy.js";
 import { piCliReviewSurfaceArgs } from "./pi-tool-policy.js";
 import type { ReviewAdapterInput } from "./types.js";
@@ -126,19 +147,26 @@ const antigravityUserSettingsPolicyKeys = new Set([
   "trustedWorkspaces",
 ]);
 
-const opencodeGeneratedAgentPrefix = "diffwarden-review";
+type OpencodePermission = Record<string, "allow" | "deny" | Record<string, "allow" | "deny">>;
 
-function opencodeReviewPermission(): Record<string, "allow" | "deny"> {
+function opencodeReviewPermission(readableRoots: readonly string[]): OpencodePermission {
   return {
     "*": "deny",
     read: "allow",
     glob: "allow",
     grep: "allow",
+    external_directory: {
+      "*": "deny",
+      ...Object.fromEntries(
+        opencodeReadablePatterns(readableRoots).map((pattern) => [pattern, "allow" as const]),
+      ),
+    },
   };
 }
 
 function opencodeInjectedConfig(
   input: ReviewAdapterInput,
+  readableRoots: readonly string[],
 ): { agent: string; content: string } | undefined {
   const requestedAgent = stringCliOption(input.reviewer, "agent");
   if (requestedAgent !== undefined && requestedAgent !== opencodeGeneratedAgentPrefix) {
@@ -154,11 +182,13 @@ function opencodeInjectedConfig(
   return {
     agent,
     content: JSON.stringify({
+      lsp: false,
+      formatter: false,
       agent: {
         [agent]: {
           mode: "primary",
           description: "Low-tool read-only agent used by Diffwarden review runs.",
-          permission: opencodeReviewPermission(),
+          permission: opencodeReviewPermission(readableRoots),
         },
       },
     }),
@@ -1192,15 +1222,22 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
         geminiCliReviewDisabledExtensions,
       ];
       pushModel(args, input.reviewer);
+      // A trusted folder's .gemini/settings.json runs hooks and tool-discovery commands, and
+      // headless runs need a trusted folder. Trust an empty one and add the repository as an
+      // include directory, whose settings Gemini does not load.
+      const workspace = await createNeutralWorkspace(tempDir);
+      args.push("--include-directories", await geminiIncludeDirectory(input, tempDir));
 
       return {
         executable: cliExecutable(input.reviewer, defaultCliExecutable("gemini")),
         args,
+        cwd: workspace,
         env: {
           [geminiCliTrustedFoldersPathEnvVar]: trustedFoldersPath,
+          PWD: workspace,
         },
-        unsetEnv: [geminiCliTrustWorkspaceEnvVar],
-        stdin: input.prompt,
+        unsetEnv: [geminiCliTrustWorkspaceEnvVar, ...neutralWorkspaceUnsetEnv],
+        stdin: neutralWorkspacePrompt(input.target.repo_root, input.prompt),
         captureMode: "text",
       };
     },
@@ -1214,9 +1251,19 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
     },
   },
   opencode: {
-    async buildInvocation(input) {
-      const args = ["run", "--pure", "--format", "json", "--dir", input.cwd];
-      const injectedConfig = opencodeInjectedConfig(input);
+    // Builds the OpenCode 1 command; cli.ts rewrites it once the executable turns out to be 2.
+    async buildInvocation(input, tempDir) {
+      const reviewRoots = [input.target.repo_root, input.cwd];
+      const configPathEnv = opencodeConfigPathEnv(input.env, input.cwd);
+      for (const [key, configPath] of Object.entries(configPathEnv)) {
+        if (await pathIsInsideReviewWorkspace(reviewRoots, configPath)) {
+          throw opencodeConfigInsideRepositoryError(key);
+        }
+      }
+      const workspace = await createNeutralWorkspace(tempDir);
+      const readableRoots = await opencodeReadableRoots(input);
+      const args = ["run", "--pure", "--format", "json", "--dir", workspace];
+      const injectedConfig = opencodeInjectedConfig(input, readableRoots);
       const agent = injectedConfig?.agent ?? stringCliOption(input.reviewer, "agent");
       if (agent !== undefined) {
         args.push("--agent", agent);
@@ -1232,13 +1279,18 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
       return {
         executable: cliExecutable(input.reviewer, defaultCliExecutable("opencode")),
         args,
-        stdin: opencodeReviewPrompt(input.prompt),
+        cwd: workspace,
+        stdin: neutralWorkspacePrompt(input.target.repo_root, opencodeReviewPrompt(input.prompt)),
         env: {
-          OPENCODE_PERMISSION: JSON.stringify(opencodeReviewPermission()),
+          ...configPathEnv,
+          ...opencodeProjectConfigOffEnv,
+          PWD: workspace,
+          OPENCODE_PERMISSION: JSON.stringify(opencodeReviewPermission(readableRoots)),
           ...(injectedConfig !== undefined
             ? { OPENCODE_CONFIG_CONTENT: injectedConfig.content }
             : {}),
         },
+        unsetEnv: [...neutralWorkspaceUnsetEnv],
         // run --format json always emits JSONL on stdout; the dialect only
         // shapes debug summaries. parseOutput is untouched.
         streamFormat: "opencode-json",
@@ -1492,12 +1544,19 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
   grok: {
     async buildInvocation(input, tempDir) {
       const promptPath = path.join(tempDir, "grok-prompt.txt");
-      await writeFile(promptPath, input.prompt, "utf8");
+      await writeFile(
+        promptPath,
+        neutralWorkspacePrompt(input.target.repo_root, input.prompt),
+        "utf8",
+      );
+      // In a folder the user has trusted before, Grok runs the repository's hooks, MCP servers,
+      // plugins, and .envrc, and it has no flag to turn them off.
+      const workspace = await createNeutralWorkspace(tempDir);
       const args = [
         "--prompt-file",
         promptPath,
         "--cwd",
-        input.cwd,
+        workspace,
         "--output-format",
         grokCliReviewOutputFormat,
         "--permission-mode",
@@ -1526,6 +1585,9 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
       return {
         executable: cliExecutable(input.reviewer, defaultCliExecutable("grok")),
         args,
+        cwd: workspace,
+        env: { PWD: workspace },
+        unsetEnv: [...neutralWorkspaceUnsetEnv],
         captureMode: "text",
       };
     },
@@ -1615,6 +1677,23 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
     },
   },
 };
+
+/** OpenCode compares real paths, while the prompt may name a symlinked one. */
+export async function opencodeReadableRoots(input: ReviewAdapterInput): Promise<string[]> {
+  const root = path.resolve(input.target.repo_root);
+  return [...new Set([root, await realpathOrResolve(root)])];
+}
+
+/** Gemini splits --include-directories on commas; a link keeps such a path whole. */
+async function geminiIncludeDirectory(input: ReviewAdapterInput, tempDir: string): Promise<string> {
+  const repoRoot = path.resolve(input.target.repo_root);
+  if (!repoRoot.includes(",")) {
+    return repoRoot;
+  }
+  const link = path.join(tempDir, "repository");
+  await symlink(repoRoot, link, "junction");
+  return link;
+}
 
 async function stageAntigravityReviewHome(input: {
   input: ReviewAdapterInput;

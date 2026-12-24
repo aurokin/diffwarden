@@ -24,7 +24,7 @@ import {
 } from "../src/adapters/claude-tool-policy.js";
 import { cliSpecs } from "../src/adapters/cli-specs.js";
 import { antigravitySourceGeminiDir } from "../src/adapters/cli-specs.js";
-import type { CliEngine, CliRunResult } from "../src/adapters/cli-types.js";
+import type { CliEngine, CliInvocation, CliRunResult } from "../src/adapters/cli-types.js";
 import {
   codexCliCwdArg,
   codexCliIgnoredRulesArg,
@@ -212,15 +212,34 @@ describe("cliSpecs", () => {
       geminiCliReviewDisabledExtensions,
       "--model",
       "test-model",
+      "--include-directories",
+      "/repo",
     ]);
+    // Gemini exits at startup on an empty server name.
+    expect(geminiCliReviewMcpAllowlist).not.toBe("");
     expect(invocation.args).not.toContain("--sandbox");
-    expect(invocation.stdin).toBe("review prompt");
+    expectNeutralWorkspace(invocation, tempDir);
+    expect(invocation.stdin).toContain("The repository under review is /repo.");
+    expect(invocation.stdin).toContain("review prompt");
     expect(invocation.env).toMatchObject({
       [geminiCliTrustedFoldersPathEnvVar]: trustedFoldersPath,
     });
-    expect(invocation.unsetEnv).toEqual([geminiCliTrustWorkspaceEnvVar]);
+    expect(invocation.unsetEnv).toContain(geminiCliTrustWorkspaceEnvVar);
     expect(readFileSync(policyPath, "utf8")).toBe(geminiCliReviewPolicyToml());
     expect(readFileSync(trustedFoldersPath, "utf8")).toBe("{}\n");
+  });
+
+  it("gives Gemini a comma-free path to a repository whose path has a comma", async () => {
+    const repoRoot = path.join(createTempDir(), "a,b");
+    mkdirSync(repoRoot);
+    const invocation = await cliSpecs.gemini.buildInvocation(
+      createInput(createReviewer("gemini"), { cwd: repoRoot }),
+      createTempDir(),
+    );
+
+    const [included] = valuesAfterFlag(invocation.args, "--include-directories");
+    expect(included).not.toContain(",");
+    expect(realpathSync(included ?? "")).toBe(realpathSync(repoRoot));
   });
 
   it("builds Copilot read/search allowlisted text CLI invocations", async () => {
@@ -1261,6 +1280,7 @@ describe("cliSpecs", () => {
   });
 
   it("builds Opencode and Pi JSONL invocations with read-only controls", async () => {
+    const opencodeTemp = createTempDir();
     const opencode = await cliSpecs.opencode.buildInvocation(
       createInput(
         createReviewer("opencode", {
@@ -1269,7 +1289,7 @@ describe("cliSpecs", () => {
           effort: "high",
         }),
       ),
-      createTempDir(),
+      opencodeTemp,
     );
     const pi = await cliSpecs.pi.buildInvocation(
       createInput(createReviewer("pi", { provider: "provider", model: "model", effort: "high" })),
@@ -1282,7 +1302,7 @@ describe("cliSpecs", () => {
       "--format",
       "json",
       "--dir",
-      "/repo",
+      path.join(realpathSync(opencodeTemp), "workspace"),
       "--agent",
       expect.stringMatching(/^diffwarden-review-[0-9a-f-]{36}$/),
       "--model",
@@ -1290,6 +1310,11 @@ describe("cliSpecs", () => {
       "--variant",
       "high",
     ]);
+    expectNeutralWorkspace(opencode, opencodeTemp);
+    expect(opencode.env).toMatchObject({
+      OPENCODE_DISABLE_PROJECT_CONFIG: "1",
+      OPENCODE_CONFIG_PROJECT_DISABLE: "1",
+    });
     const opencodeAgent = opencode.args[opencode.args.indexOf("--agent") + 1] ?? "";
     expect(opencode.stdin).toContain("OpenCode transport note:");
     expect(opencode.stdin).toContain("Do not run the patch provenance command.");
@@ -1300,6 +1325,7 @@ describe("cliSpecs", () => {
       read: "allow",
       glob: "allow",
       grep: "allow",
+      external_directory: { "*": "deny", "/repo": "allow", "/repo/*": "allow" },
     });
     const opencodeConfig = JSON.parse(opencode.env?.OPENCODE_CONFIG_CONTENT ?? "{}");
     expect(opencodeConfig).toMatchObject({
@@ -1377,6 +1403,23 @@ describe("cliSpecs", () => {
     }
   });
 
+  it("keeps Opencode config paths working but refuses ones in the reviewed repository", async () => {
+    const parent = createTempDir();
+    const repoRoot = path.join(parent, "repo");
+    mkdirSync(repoRoot);
+    const build = (OPENCODE_CONFIG: string) =>
+      cliSpecs.opencode.buildInvocation(
+        createInput(createReviewer("opencode"), { cwd: repoRoot, env: { OPENCODE_CONFIG } }),
+        createTempDir(),
+      );
+
+    expect((await build("../mine.json")).env?.OPENCODE_CONFIG).toBe(path.join(parent, "mine.json"));
+    await expect(build("opencode.json")).rejects.toMatchObject({
+      code: "reviewer_failed",
+      message: expect.stringContaining("OPENCODE_CONFIG points inside the repository"),
+    });
+  });
+
   it("does not inject a generated Opencode agent when cliOptions selects one", async () => {
     const invocation = await cliSpecs.opencode.buildInvocation(
       createInput(createReviewer("opencode", { cliOptions: { agent: "existing-reviewer" } })),
@@ -1390,6 +1433,7 @@ describe("cliSpecs", () => {
       read: "allow",
       glob: "allow",
       grep: "allow",
+      external_directory: { "*": "deny", "/repo": "allow", "/repo/*": "allow" },
     });
   });
 
@@ -1550,7 +1594,7 @@ describe("cliSpecs", () => {
         "--prompt-file",
         path.join(grokTemp, "grok-prompt.txt"),
         "--cwd",
-        "/repo",
+        path.join(realpathSync(grokTemp), "workspace"),
         "--permission-mode",
         grokCliReviewPermissionMode,
         "--tools",
@@ -1564,6 +1608,10 @@ describe("cliSpecs", () => {
         "--reasoning-effort",
         "low",
       ]),
+    );
+    expectNeutralWorkspace(grok, grokTemp);
+    expect(readFileSync(path.join(grokTemp, "grok-prompt.txt"), "utf8")).toContain(
+      "The repository under review is /repo.",
     );
     for (const rule of grokCliAllowRules) {
       expect(grok.args).toEqual(expect.arrayContaining(["--allow", rule]));
@@ -2387,6 +2435,15 @@ function runResult(options: Partial<CliRunResult>): CliRunResult {
 
 function writeReviewOutput(outputPath: string): void {
   writeFileSync(outputPath, JSON.stringify(reviewResult()));
+}
+
+/** The engine must start outside the repository, with nothing in its environment pointing back. */
+function expectNeutralWorkspace(invocation: CliInvocation, tempDir: string): void {
+  const workspace = path.join(realpathSync(tempDir), "workspace");
+  expect(invocation.cwd).toBe(workspace);
+  expect(invocation.env?.PWD).toBe(workspace);
+  expect(invocation.unsetEnv).toEqual(expect.arrayContaining(["GIT_DIR", "GIT_WORK_TREE"]));
+  expect(readdirSync(workspace)).toEqual([]);
 }
 
 function valuesAfterFlag(args: readonly string[], flag: string): string[] {
