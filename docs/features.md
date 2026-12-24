@@ -116,6 +116,7 @@ These features apply across adapter paths:
 | Finding deduplication and attribution | yes |
 | External review comment publishing | no |
 | `--fail-on-findings` CI gating | yes |
+| Opt-in finding verification (`--verify`) | yes |
 
 ## Target Behavior
 
@@ -151,12 +152,32 @@ collection, patch embedding, `changed_files` population, and changed-line overla
 validation because there is no single target patch. Use `custom:<text>` for repository
 audits; use `--focus` for scoped reviews of a specific diff.
 
+## Finding Verification
+
+`--verify` adds a second pass that asks a reviewer to disprove each finding, and labels the
+finding with the verdict:
+
+- `confirmed`: the verifier found the problem in the code.
+- `rejected`: the verifier found concrete evidence against it.
+- `unverified`: the verifier was unsure, gave no usable verdict, or failed.
+
+With several reviewers, each finding goes to one that did not report it. With one reviewer, a
+fresh session of the same reviewer checks it, which is weaker than an independent check.
+
+Every finding stays in the output. Rejected findings are listed last with the reason, and do not
+count toward `--fail-on-findings`. Unverified findings still count. The overall verdict and
+confidence remain the reviewers' own.
+
+Verification costs at most one more run per reviewer (per lane with `--focus`), each with a fresh
+`--timeout` budget. Reviews without findings skip it. In JSON, each finding has a `verification`
+object, and the artifact's `verification` array records each verifier run and its usage.
+
 ## CI Gating
 
 `--fail-on-findings <P0|P1|P2|P3>` keeps the selected output mode, then exits `1`
 when the final aggregated findings include a prioritized finding at or above the threshold.
 For example, `--fail-on-findings P2` fails for P0, P1, and P2 findings but not P3 findings.
-Findings without a `priority` do not trigger the gate.
+Findings without a `priority`, or rejected by `--verify`, do not trigger the gate.
 
 ## Discovery
 

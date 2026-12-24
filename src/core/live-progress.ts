@@ -1,3 +1,4 @@
+import { formatVerificationCounts } from "./human-render.js";
 import type { ReviewEvent, ReviewReviewerArtifact, ReviewTargetResolved } from "./schema.js";
 import { type Glyphs, truncateLine } from "./terminal-caps.js";
 
@@ -29,7 +30,7 @@ export type LiveReviewProgress = {
   finish(): void;
 };
 
-type RowState = "waiting" | "preflight" | "reviewing";
+type RowState = "waiting" | "preflight" | "reviewing" | "verifying";
 
 type Row = {
   key: string;
@@ -97,9 +98,11 @@ export function createLiveReviewProgress(options: LiveProgressOptions): LiveRevi
     const detail =
       row.state === "reviewing" && row.startedAt !== undefined
         ? `reviewing ${glyphs.dot} ${formatElapsed(now() - row.startedAt)}`
-        : row.state === "preflight"
-          ? "preflight"
-          : "waiting";
+        : row.state === "verifying" && row.startedAt !== undefined
+          ? `verifying ${glyphs.dot} ${formatElapsed(now() - row.startedAt)}`
+          : row.state === "preflight"
+            ? "preflight"
+            : "waiting";
     return `${spineFor("live")}  ${style.cyan(spinner)} ${name} ${style.dim(detail)}`;
   };
 
@@ -251,6 +254,32 @@ export function createLiveReviewProgress(options: LiveProgressOptions): LiveRevi
           formatElapsed(event.timing_ms),
           firstLine(event.error.message),
         ]);
+        break;
+      }
+      case "verification_started": {
+        const key = rowKey(event.lane_id, event.reviewer_id);
+        rows.set(key, {
+          key,
+          name: rowName(event.lane_id, event.reviewer_id),
+          state: "verifying",
+          startedAt: now(),
+        });
+        dirty = true;
+        break;
+      }
+      case "verification_finished": {
+        const key = rowKey(event.lane_id, event.reviewer_id);
+        rows.delete(key);
+        const name = padName(rowName(event.lane_id, event.reviewer_id));
+        const detail =
+          event.error === undefined
+            ? formatVerificationCounts(event)
+            : `verification failed: ${firstLine(event.error.message)}`;
+        const glyph =
+          event.error === undefined ? style.green(glyphs.pass) : style.yellow(glyphs.uncertain);
+        commit(
+          `${spineFor(runState)}  ${glyph} ${name} ${detail}   ${style.dim(formatElapsed(event.timing_ms))}`,
+        );
         break;
       }
       case "lane_finished": {

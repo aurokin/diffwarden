@@ -151,6 +151,7 @@ diffwarden init [--discover] [--interactive] [--cwd <path>] [--json]
 --strict                          Fail if structured output cannot be parsed or validated.
 --readonly                        Read-only mode. Default and only supported mode.
 --timeout <seconds>               Reviewer timeout.
+--verify                          Ask a reviewer to disprove each finding and label it.
 --fail-on-findings <P0|P1|P2|P3>  Exit 1 when prioritized findings meet the threshold.
 --focus <text>                    Repeatable focused diff-backed review lane.
 --overview                        Include overview lane for focus runs, overriding config.

@@ -17,7 +17,7 @@ export function hasFindingAtOrAbovePriority(
   threshold: FindingFailureThreshold,
 ): boolean {
   return result.findings.some((finding) => {
-    if (finding.priority === undefined) {
+    if (finding.priority === undefined || finding.verification?.status === "rejected") {
       return false;
     }
 

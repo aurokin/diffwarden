@@ -69,12 +69,15 @@ npx skills add aurokin/diffwarden --global --skill diffwarden --agent codex clau
      token-heavy and may contain sensitive raw provider output; leave it off for normal
      reviews.
 
-5. For CI-like checks, use `--fail-on-findings <P0|P1|P2|P3>` only when the user wants an
+5. Add `--verify` when false positives are costly. It labels each finding `confirmed`,
+   `rejected`, or `unverified`, and costs up to one more run per reviewer.
+
+6. For CI-like checks, use `--fail-on-findings <P0|P1|P2|P3>` only when the user wants an
    exit-code gate. It preserves normal output and exits `1` when final aggregated findings
    include a prioritized finding at or above the threshold. Findings without `priority` do
    not trigger the gate.
 
-6. Read warnings before deciding whether output is complete. Multi-reviewer runs can return
+7. Read warnings before deciding whether output is complete. Multi-reviewer runs can return
    partial results when one reviewer fails unless `--strict` is used.
 
 ## Choosing lanes and overview

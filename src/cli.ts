@@ -60,6 +60,7 @@ import { DiffwardenError, invalidCli, invalidConfig, reviewerFailed } from "./co
 import { hasFindingAtOrAbovePriority, parseFindingFailureThreshold } from "./core/finding-gate.js";
 import { resolveGitTarget } from "./core/git.js";
 import {
+  formatVerificationCounts,
   renderAgentReviewSummary,
   renderHumanReviewArtifact,
   renderHumanReviewEvent,
@@ -164,6 +165,7 @@ type ReviewCliOptions = {
   fallbackModel?: string;
   timeout?: string;
   strict?: boolean;
+  verify?: boolean;
   failOnFindings?: string;
   focus: string[];
   overview?: boolean;
@@ -206,6 +208,7 @@ const reviewCommand = program
   .option("--fallback-model <id>", "fallback model override for the selected reviewer")
   .option("--timeout <seconds>", "reviewer timeout in seconds")
   .option("--strict", "fail if any reviewer fails")
+  .option("--verify", "ask a reviewer to disprove each finding, and label it with the verdict")
   .option("--fail-on-findings <priority>", "exit 1 when findings include P0, P1, P2, or P3")
   .option("--focus <text>", "add a focused diff-backed review lane", collectValues, [])
   .option("--overview", "include the normal overview lane when focus lanes are present")
@@ -233,6 +236,7 @@ const reviewCommand = program
       effort?: string;
       timeout?: string;
       strict?: boolean;
+      verify?: boolean;
       failOnFindings?: string;
       focus: string[];
       overview?: boolean;
@@ -1054,6 +1058,7 @@ async function runReviewCli(options: ReviewCliOptions): Promise<void> {
     ...(fallbackModel !== undefined ? { fallbackModel } : {}),
     ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
     ...(options.strict === true ? { strict: true } : {}),
+    ...(options.verify === true ? { verify: true } : {}),
     ...(options.debugReviewerOutput === true ? { debugReviewerOutput: true } : {}),
     // Streaming intent lets transports switch to native stream output modes;
     // it exists only when the events have a live consumer (--ndjson).
@@ -1156,6 +1161,7 @@ async function runReviewCli(options: ReviewCliOptions): Promise<void> {
       ...(effort !== undefined ? { effort: effort.value } : {}),
       ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
       strict: options.strict === true,
+      ...(options.verify === true ? { verify: true } : {}),
       ...(options.failOnFindings !== undefined ? { failOnFindings: options.failOnFindings } : {}),
       format: provenanceFormat,
       outputMode: provenanceFormat,
@@ -1221,6 +1227,18 @@ function formatReviewProgressLine(reviewEvent: ReviewEvent): string | undefined 
       return `  ✗ ${formatProgressLanePrefix(reviewEvent.lane_id)}${
         reviewEvent.reviewer_id
       } failed: ${reviewEvent.error.message}`;
+    case "verification_started":
+      return `  … ${formatProgressLanePrefix(reviewEvent.lane_id)}${
+        reviewEvent.reviewer_id
+      } verifying ${reviewEvent.finding_count} finding${reviewEvent.finding_count === 1 ? "" : "s"}`;
+    case "verification_finished":
+      return reviewEvent.error !== undefined
+        ? `  ✗ ${formatProgressLanePrefix(reviewEvent.lane_id)}${
+            reviewEvent.reviewer_id
+          } verification failed: ${reviewEvent.error.message}`
+        : `  ✓ ${formatProgressLanePrefix(reviewEvent.lane_id)}${
+            reviewEvent.reviewer_id
+          } verified: ${formatVerificationCounts(reviewEvent)}${formatProgressTiming(reviewEvent.timing_ms)}`;
     case "lane_finished":
       return `  ✓ lane ${reviewEvent.lane_id} finished${formatProgressTiming(
         reviewEvent.timing_ms,

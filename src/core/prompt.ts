@@ -88,13 +88,23 @@ function customEngagementPieces(target: ReviewTargetResolved): string[] {
 }
 
 function patchPieces(diff: string): string[] {
-  // A patch may itself contain fences; the outer fence must be longer than any of them.
+  // Joined with blank lines by the caller, so the fence lines stay separate pieces.
+  const fence = fenceFor(diff);
+  return ["", "Patch:", `${fence}diff`, diff, fence];
+}
+
+export function fencedBlock(language: string, content: string): string {
+  const fence = fenceFor(content);
+  return [`${fence}${language}`, content, fence].join("\n");
+}
+
+// Content may itself contain fences; the outer fence must be longer than any of them.
+function fenceFor(content: string): string {
   let longestRun = 2;
-  for (const [run] of diff.matchAll(/`{3,}/g)) {
+  for (const [run] of content.matchAll(/`{3,}/g)) {
     longestRun = Math.max(longestRun, run.length);
   }
-  const fence = "`".repeat(longestRun + 1);
-  return ["", "Patch:", `${fence}diff`, diff, fence];
+  return "`".repeat(longestRun + 1);
 }
 
 function toolsSection(tools: readonly string[], options: { diffBacked: boolean }): string {
