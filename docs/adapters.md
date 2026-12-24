@@ -401,7 +401,8 @@ zsh -lic 'pnpm dev -- review --target uncommitted --reviewer cursor'
 The adapter uses `@cursor/sdk` local mode with `mode: "plan"`, `sandboxOptions: { enabled: true }`,
 `autoReview: true`, empty `settingSources`, no MCP servers, and an ephemeral JSONL local store.
 The JSONL store keeps Diffwarden reviews out of Cursor's default persistent local SDK store.
-Cursor SDK 1.0.31 exposes tool allowlisting. Diffwarden allows only `read`, `grep`,
+With no setting sources, the repository's `.cursor` and `.claude` hooks, MCP servers, and rules
+are not loaded. The SDK exposes tool allowlisting. Diffwarden allows only `read`, `grep`,
 `glob`, and `ls`, excluding shell, writes, MCP, and delegation, and reports
 `tool-restricted` read-only capability. Terminal SDK errors retain their message and code.
 
@@ -967,7 +968,7 @@ verifies that the selected executable supports these policy
 flags. Prompts and results always use stream-json, because verbatim prompts require it.
 `--max-turns` is passed only when `maxTurns` is configured.
 
-Capability metadata is conservative. Cursor SDK/CLI and OpenCode CLI currently report
+Capability metadata is conservative. Cursor CLI and OpenCode CLI currently report
 prompt-only read-only behavior when hard enforcement is not proven. Antigravity CLI reports
 tool-restricted behavior because Diffwarden supplies an isolated strict permissions profile, but
 the guarantees still depend on Antigravity's settings and permission engine.

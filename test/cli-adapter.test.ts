@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { antigravityCliReviewDeniedPermissions } from "../src/adapters/antigravity-tool-policy.js";
 import {
   claudeCliOptionalCliFlags,
@@ -2390,14 +2390,66 @@ describe("cli adapter streaming debug output", () => {
     expect(stdoutText).not.toContain("secret reasoning");
   });
 
+  // A trusted workspace runs the repository's own hooks and language server, so the CLI must
+  // start somewhere else and only receive the repository as an additional directory.
+  it("starts Cursor outside the reviewed repository", async () => {
+    const harness = createHarness("cursor");
+
+    await createCliAdapter("cursor").run(
+      createInput(createReviewer("cursor", harness.executable), harness),
+    );
+
+    const { args, cwd, env } = harness.readInvocation();
+    const workspace = args[args.indexOf("--workspace") + 1] ?? "";
+    expect(args[args.indexOf("--add-dir") + 1]).toBe(harness.cwd);
+    expect(path.basename(cwd)).toBe("cursor-workspace");
+    expect(path.relative(harness.cwd, workspace)).toMatch(/^\.\./);
+    expect(env.CURSOR_DATA_DIR).toBe(path.join(path.dirname(workspace), "cursor-data"));
+    expect(existsSync(workspace)).toBe(false);
+  });
+
+  it("refuses to stage the Cursor workspace inside the reviewed repository", async () => {
+    const harness = createHarness("cursor");
+
+    await expect(
+      createCliAdapter("cursor").run({
+        ...createInput(createReviewer("cursor", harness.executable), harness),
+        env: { ...harness.env, TMPDIR: path.join(harness.cwd, "tmp") },
+      }),
+    ).rejects.toMatchObject({
+      code: "reviewer_failed",
+      message: expect.stringContaining("temporary directory resolved inside"),
+    });
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "ends helper processes that Cursor leaves running",
+    async () => {
+      const harness = createHarness("cursor");
+      const pidPath = path.join(harness.cwd, "worker.pid");
+
+      await createCliAdapter("cursor").run({
+        ...createInput(createReviewer("cursor", harness.executable), harness),
+        env: { ...harness.env, DIFFWARDEN_FAKE_CURSOR_WORKER_PID: pidPath },
+      });
+
+      const pid = Number(readFileSync(pidPath, "utf8"));
+      expect(pid).toBeGreaterThan(0);
+      await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow());
+    },
+  );
+
   it("keeps the Cursor invocation byte-identical when capture is not streaming", async () => {
     const harness = createHarness("cursor");
     const adapter = createCliAdapter("cursor");
     const reviewer = createReviewer("cursor", harness.executable);
     const capture = collectChunks();
+    // Each run gets its own temporary workspace; everything else must match.
+    const stableArgs = (args: string[]) =>
+      args.map((arg) => arg.replace(/diffwarden-cli-[^/\\]+(?=[/\\]cursor-workspace$)/, "TMP"));
 
     await adapter.run(createInput(reviewer, harness));
-    const baselineArgs = harness.readInvocation().args;
+    const baselineArgs = stableArgs(harness.readInvocation().args);
     const output = await adapter.run({
       ...createInput(reviewer, harness),
       debugOutput: { onChunk: capture.onChunk },
@@ -2406,7 +2458,7 @@ describe("cli adapter streaming debug output", () => {
 
     // Without both --ndjson and --debug-reviewer-output (streaming unset) the
     // invocation is byte-identical to a run without any debug capture.
-    expect(invocation.args).toEqual(baselineArgs);
+    expect(stableArgs(invocation.args)).toEqual(baselineArgs);
     expect(invocation.args[invocation.args.indexOf("--output-format") + 1]).toBe("json");
     expect(output.metadata).not.toHaveProperty("debugStreamMode");
     expect(output.metadata).not.toHaveProperty("debugOutputMode");
@@ -2997,6 +3049,7 @@ fs.writeFileSync(invocationPath, JSON.stringify({
       APPDATA: process.env.APPDATA,
       CODEX_HOME: process.env.CODEX_HOME,
       COPILOT_ALLOW_ALL: process.env.COPILOT_ALLOW_ALL,
+      CURSOR_DATA_DIR: process.env.CURSOR_DATA_DIR,
       copilot_allow_all: process.env.copilot_allow_all,
       COPILOT_AUTO_UPDATE: process.env.COPILOT_AUTO_UPDATE,
       COPILOT_CACHE_HOME: process.env.COPILOT_CACHE_HOME,
@@ -3074,6 +3127,16 @@ if (engine === "codex") {
     process.stdout.write(JSON.stringify({ type: "result", subtype: "success", num_turns: 2, duration_ms: 5, result: review }) + "\\n");
   }
 } else if (engine === "cursor") {
+  if (process.env.DIFFWARDEN_FAKE_CURSOR_WORKER_PID) {
+    // Like cursor-agent's worker-server: same process group, outlives the CLI.
+    const worker = require("node:child_process").spawn(
+      process.execPath,
+      ["-e", "setTimeout(() => {}, 60000)"],
+      { stdio: "ignore" },
+    );
+    worker.unref();
+    fs.writeFileSync(process.env.DIFFWARDEN_FAKE_CURSOR_WORKER_PID, String(worker.pid));
+  }
   // cursor's terminal stream result event is byte-shape-identical to the
   // whole stdout of --output-format json (live-verified 2026-07-15).
   const cursorResult = JSON.stringify({ type: "result", subtype: "success", is_error: false, duration_ms: 12, result: engine + " text", session_id: "sess-cursor" });

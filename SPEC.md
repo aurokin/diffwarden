@@ -943,7 +943,7 @@ Implemented CLI families:
 - Codex CLI uses `codex exec` with a read-only sandbox, JSON schema, and `--output-last-message`.
 - Codex CLI sets `web_search = "disabled"` by default, with `cliOptions.webSearch` allowing `"enabled"`, `"disabled"`, or `"inherit"`.
 - Claude CLI uses `claude -p` with stream-json input and output, JSON schema, `--tools Read,Grep,Glob`, matching `--allowedTools`, deny rules for write/shell/web/broad-agent tools, `--permission-mode dontAsk`, no session persistence, empty setting sources, strict empty MCP config, disabled slash commands, and disabled Chrome.
-- Cursor CLI uses `cursor-agent -p` with JSON output, plan mode, sandbox enabled, and workspace scoping.
+- Cursor CLI uses `cursor-agent -p` with JSON output, plan mode, sandbox enabled, and an empty temporary workspace with the repository added as a second root.
 - Droid CLI uses `droid exec --use-spec`, default read-only autonomy with no mission/unsafe
   autonomy flags, an explicit `read-cli`/`glob-search-cli`/`grep_tool_cli`/`ls-cli`/
   `exit-spec-mode` tool allowlist verified with `--list-tools`, JSON output, Diffwarden session

@@ -745,7 +745,7 @@ async function createCliTempDir(
 }
 
 function cliTempRootRequiresExternalWorkspace(engine: CliEngine): boolean {
-  return engine === "copilot" || engine === "antigravity";
+  return engine === "copilot" || engine === "antigravity" || engine === "cursor";
 }
 
 function cliTempRoot(env: NodeJS.ProcessEnv | undefined, cwd: string): string {

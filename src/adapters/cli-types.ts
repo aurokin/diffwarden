@@ -12,6 +12,8 @@ export type CliInvocation = {
   unsetEnv?: string[];
   stdin?: string;
   outputPath?: string;
+  /** End helper processes the CLI leaves running in its process group (POSIX only). */
+  terminateProcessGroupOnExit?: boolean;
   droidLogGroupId?: string | undefined;
   droidSessionDirectory?: string;
   claudeAuthMode?: "api-key" | "claude-code";

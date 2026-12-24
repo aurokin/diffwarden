@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -149,16 +150,20 @@ describe("cliSpecs", () => {
   });
 
   it("builds Cursor text CLI invocations", async () => {
+    const tempDir = createTempDir();
     const invocation = await cliSpecs.cursor.buildInvocation(
       createInput(createReviewer("cursor", { model: "test-model" })),
-      createTempDir(),
+      tempDir,
     );
+    const workspace = path.join(tempDir, "cursor-workspace");
 
     expect(invocation.args).toEqual([
       "-p",
       "--output-format",
       "json",
       "--workspace",
+      workspace,
+      "--add-dir",
       "/repo",
       "--mode",
       cursorCliReviewMode,
@@ -167,8 +172,13 @@ describe("cliSpecs", () => {
       "--trust",
       "--model",
       "test-model",
-      "review prompt",
+      "The repository under review is /repo; resolve relative paths in this prompt against it.\n\nreview prompt",
     ]);
+    // --trust applies to the working directory and --workspace: neither may be the repository.
+    expect(invocation.cwd).toBe(workspace);
+    expect(readdirSync(workspace)).toEqual([]);
+    expect(invocation.env).toEqual({ CURSOR_DATA_DIR: path.join(tempDir, "cursor-data") });
+    expect(invocation.terminateProcessGroupOnExit).toBe(true);
     expect(invocation.stdin).toBeUndefined();
     expect(invocation.args).not.toContain("--force");
     expect(invocation.args).not.toContain("--yolo");

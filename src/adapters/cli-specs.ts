@@ -67,7 +67,14 @@ import {
   copilotToolGapMessage,
   copilotUnsafeEnvKeys,
 } from "./copilot-tool-policy.js";
-import { cursorCliReviewMode, cursorCliSandboxMode } from "./cursor-policy.js";
+import {
+  cursorCliDataDirEnvVar,
+  cursorCliDataDirectoryName,
+  cursorCliReviewMode,
+  cursorCliReviewPrompt,
+  cursorCliSandboxMode,
+  cursorCliWorkspaceDirectoryName,
+} from "./cursor-policy.js";
 import { droidSessionTag } from "./droid-session.js";
 import {
   droidCliReviewAllowedToolsArg,
@@ -1089,12 +1096,19 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
     },
   },
   cursor: {
-    async buildInvocation(input) {
+    async buildInvocation(input, tempDir) {
+      // See cursorCliDataDirEnvVar: the reviewed repo must never be the trusted workspace.
+      const workspaceDir = path.join(tempDir, cursorCliWorkspaceDirectoryName);
+      const dataDir = path.join(tempDir, cursorCliDataDirectoryName);
+      await mkdir(workspaceDir, { recursive: true });
+      await mkdir(dataDir, { recursive: true });
       const args = [
         "-p",
         "--output-format",
         "json",
         "--workspace",
+        workspaceDir,
+        "--add-dir",
         input.cwd,
         "--mode",
         cursorCliReviewMode,
@@ -1103,11 +1117,15 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
         "--trust",
       ];
       pushModel(args, input.reviewer);
-      pushPromptArg(args, input.prompt, "cursor");
+      pushPromptArg(args, cursorCliReviewPrompt(input.prompt, input.cwd), "cursor");
 
       return {
         executable: cliExecutable(input.reviewer, defaultCliExecutable("cursor")),
         args,
+        cwd: workspaceDir,
+        env: { [cursorCliDataDirEnvVar]: dataDir },
+        // cursor-agent leaves one "worker-server" (plus its language server) running per workspace.
+        terminateProcessGroupOnExit: true,
         captureMode: "text",
       };
     },

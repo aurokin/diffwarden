@@ -100,6 +100,9 @@ export async function runCli(
     });
     child.on("close", (code, signal) => {
       removeAbortListener();
+      if (invocation.terminateProcessGroupOnExit === true) {
+        killChildProcess(child, "SIGKILL");
+      }
       if (abortKillTimer !== undefined) {
         clearTimeout(abortKillTimer);
       }
