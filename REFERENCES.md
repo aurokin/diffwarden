@@ -67,6 +67,11 @@ Use official Factory docs over local source when CLI or SDK behavior differs.
   a schema-constrained turn with developer-level review rules. The rubric's July 21
   repository-rule attribution is included. See [the integration decision](docs/adr/0003-codex-review-process.md).
 
+- Isolation refresh on 2026-12-24: codex-cli `0.177.3` and `0.180.0`, with upstream source at
+  `c17c32572f`. The rubric and `review-agent` skill are unchanged since `rust-v0.153.4`.
+  Detached review delivery was removed upstream in `26ad281fd1`. Project trust and config
+  layering live in `codex-rs/config/src/loader/mod.rs`; the tools a turn exposes are chosen in
+  `codex-rs/core/src/tools/spec_plan.rs`.
 - OpenAI Codex repository: https://github.com/openai/codex
 - Local reference inspected on 2026-05-14: `/Users/auro/code/upstream/codex` at commit `02a7205250`.
 - Local CLI/source refreshed on 2026-05-23: `/Users/auro/code/upstream/codex` at commit `7d47056ea4`; `codex exec` is the CLI transport path because `codex review` is a specialized wrapper and does not expose the same JSON-schema contract used by Diffwarden's shared parser.

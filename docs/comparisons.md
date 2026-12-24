@@ -48,7 +48,7 @@ Codex exposes non-interactive review through `codex review` and accepts these ta
 - custom review instructions as a prompt
 
 Codex also exposes the same review concept through app-server `review/start`, where the
-review can run inline on the current thread or detached in a new review thread.
+review runs inline on the current thread.
 
 ### What Codex Does
 

@@ -22,7 +22,7 @@ These are repository SDK versions, independent of installed CLIs and review-prom
 | Pi | 0.75.3 | 0.84.4, exact pin |
 | Droid | 0.3.0 | 0.9.1 |
 | Copilot | 1.0.0 | 1.0.13 |
-| Codex | No SDK dependency | App-server protocol checked against CLI 0.153.4 |
+| Codex | No SDK dependency | App-server protocol checked against CLI 0.153.4; 0.177.3 and 0.180.0 since 0.6.1 |
 
 Codex's original review source was May 28 commit `462deb0426bf`. The review-process
 refresh and source revisions are recorded in [ADR 0003](adr/0003-codex-review-process.md).
@@ -248,14 +248,45 @@ The Codex CLI path runs `codex exec` instead of `codex review` so Diffwarden can
 shared schema-constrained prompt and parse the final message through the normal
 `ReviewResult` schema. The CLI invocation uses `--json`, `--sandbox read-only`, `--ephemeral`,
 `--output-schema`, `--output-last-message`, and `--cd <repo>`. Diffwarden sets
-`web_search = "disabled"` by default and passes effort through `model_reasoning_effort` when
-configured.
+`web_search = "disabled"` by default. Web search and effort go through `--web-search` and
+`--effort` when the installed CLI lists them in `codex exec --help` (0.180 and later), and
+through the older `-c web_search=` and `-c model_reasoning_effort=` otherwise.
 
-Latest Codex CLI builds expose `--ignore-rules`, which could prevent user or project
-execpolicy `.rules` files from affecting review execution policy. Diffwarden does not pass it
-by default yet because older otherwise-compatible Codex CLI installs may reject the flag.
-Diffwarden also does not pass `--ignore-user-config` by default because Codex users commonly
-depend on `config.toml` for model/provider/auth configuration.
+`provider` on a Codex reviewer selects a Codex `model_provider`, either built in or defined
+under `[model_providers]` in your Codex config. `model` is passed unchanged.
+
+### Isolated Codex home
+
+When your Codex config marks a repository trusted, Codex launches the MCP servers in that
+repository's `.codex/config.toml` outside the sandbox and loads its hooks. The CLI
+transport and the default app-server mode therefore run Codex with a temporary `CODEX_HOME`
+that has no trust entries. The repository's `AGENTS.md` still reaches the reviewer; its
+`.codex` config, MCP servers, hooks, and rules do not.
+
+The temporary home links `auth.json` and `.env` from your Codex home, so refreshed tokens are
+saved to your real login, and carries over only these `config.toml` settings:
+
+- Model selection: `model`, `review_model`, `model_provider`, `model_reasoning_effort`,
+  `model_catalog_json`, and `service_tier`.
+- Provider and login: `[model_providers]`, `openai_base_url`, `chatgpt_base_url`,
+  `forced_login_method`, and `forced_chatgpt_workspace_id`.
+- `AGENTS.md` discovery: `project_doc_max_bytes`, `project_doc_fallback_filenames`, and
+  `project_root_markers`.
+- Restrictions and platform: `[shell_environment_policy]`, `[analytics]`, and `[windows]`.
+
+MCP servers, plugins, hooks, rules, skills, and other settings from your Codex home do not
+apply to these reviews. The CLI transport also links the `AGENTS.md` in your Codex home; the isolated
+app-server does not.
+
+Reviews in every Codex mode turn off subagents, goals, sleep, user questions, hooks, and skill
+MCP installs. Isolated reviews also turn off plugins, apps, computer use, browser use, and
+image generation.
+
+A Codex login stored in the OS keyring (`cli_auth_credentials_store = "keyring"`) is tied to
+the path of your Codex home. For those logins the CLI transport keeps your real `CODEX_HOME`
+and passes `--ignore-user-config` and `--ignore-rules` instead, which removes trust entries
+the same way. A custom provider with `requires_openai_auth = true` cannot be combined with a
+keyring login. The app-server transport always needs `auth.json`.
 
 The CLI path is `enforced` by Codex's read-only sandbox and headless approval policy. It is
 not small-tool allowlisted: Codex may still use its normal shell/repository inspection path,
@@ -268,18 +299,17 @@ diffwarden review --target uncommitted --reviewer codex-app-server
 ```
 
 The Codex app-server path is configured through a named reviewer with
-`transport: "app-server"`. By default it uses the shared Codex home, connects to
-`$CODEX_HOME/app-server-control/app-server-control.sock` when an app-server is already
-running, and launches `codex app-server --listen unix://` only when no socket is available.
-The review itself starts an ephemeral read-only thread, sets Codex `web_search` to `"disabled"` by
-default, and requests JSON-schema turn output.
+`transport: "app-server"`. By default each review starts its own `codex app-server` over stdio
+with an [isolated Codex home](#isolated-codex-home). The review starts an ephemeral read-only
+thread, sets Codex `web_search` to `"disabled"` by default, and requests JSON-schema turn
+output. Before 0.6.1 the default was `auto`, which shares your Codex home.
 
 The structured path adapts Codex 0.153.4's detached review-agent inspection process
 and repository-rule attribution. The stable review contract is delivered through
 `developerInstructions`; target, focus, provenance, and patch remain user input.
 Codex's model-specific base instructions are preserved. This is a fresh structured
-turn, not native detached `review/start`, whose API does not accept an output schema
-and whose worker uses server-level configuration. See the
+turn, not native `review/start`, whose API does not accept an output schema. Upstream has
+since removed detached delivery. See the
 [integration decision](adr/0003-codex-review-process.md).
 
 Async questions and commentary do not replace a completed review answer. An aborted
@@ -287,28 +317,30 @@ review requests interruption of its own thread before disconnecting from a share
 server. Turn failures retain available monitoring explanations without automatic resume.
 
 Diffwarden's structured app-server mode sends `approvalPolicy: "never"`, `sandbox:
-"read-only"`, `ephemeral: true`, `persistExtendedHistory: false`, no client dynamic tools, and
-a turn-scoped read-only sandbox policy with network access disabled. `stdio-isolated` launches
-`codex app-server --listen stdio://` with plugins, apps, computer use, browser use, in-app
-browser, image generation, and multi-agent features disabled.
+"read-only"`, `ephemeral: true`, no client dynamic tools, and a turn-scoped read-only sandbox
+policy with network access disabled.
 
-The shared Codex home resolves from `appServerOptions.codexHome`, then
-`DIFFWARDEN_CODEX_HOME`, then `DIFFWARDEN_CODEX_AUTH_HOME`, then `$CODEX_HOME`, then
-`$HOME/.codex`. Shared mode intentionally inherits that Codex home's auth, config, plugins,
-apps, and daemon state. For a reusable middle ground, set `appServerOptions.codexHome` to a
-dedicated stable home such as `~/.codex-diffwarden`.
-
-`appServerOptions.codexHome` applies to shared socket modes. In `stdio-isolated` mode,
-Diffwarden creates a temporary `CODEX_HOME` for the app-server process and sources auth and
-model-provider config from `DIFFWARDEN_CODEX_AUTH_HOME`, then `$CODEX_HOME`, then
-`$HOME/.codex`.
+The Codex home resolves from `appServerOptions.codexHome`, then `DIFFWARDEN_CODEX_HOME`, then
+`DIFFWARDEN_CODEX_AUTH_HOME`, then `$CODEX_HOME`, then `$HOME/.codex`. In `stdio-isolated` mode
+`DIFFWARDEN_CODEX_AUTH_HOME` comes first, and the resolved home is only the source of auth and
+the settings listed above.
 
 `appServerOptions.mode` controls lifecycle:
 
+- `stdio-isolated`: use a temporary `CODEX_HOME` and stdio app-server process for each review.
+  This is the default.
 - `auto`: attach to an existing socket and launch only if none exists.
 - `attach`: attach only and fail if the socket is unavailable.
 - `launch`: reuse an existing socket or launch the shared server.
-- `stdio-isolated`: use a temporary `CODEX_HOME` and stdio app-server process for each review.
+
+`auto`, `attach`, and `launch` share your Codex home, including its config, plugins, apps, and
+daemon state. If that home trusts the reviewed repository, the repository's
+`.codex/config.toml` also applies to the review. Diffwarden reads the server's config layers
+and disables each MCP server the repository adds, turns hooks off, and stops the review if the
+server does not report its layers. Other repository settings, such as extra instructions or
+shell environment variables, still apply. Use these modes only for repositories you trust, or
+set `appServerOptions.codexHome` to a dedicated home such as `~/.codex-diffwarden` that trusts
+none.
 
 `appServerOptions.webSearch` controls Codex's thread-level web-search override:
 

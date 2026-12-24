@@ -623,7 +623,9 @@ and relies only on an explicitly configured reviewer timeout rather than tool-ca
 or retry caps.
 Codex CLI disables Codex web search by default with
 `web_search = "disabled"`; set `cliOptions.webSearch` to `"enabled"` or `"inherit"` when a
-reviewer should use a different policy.
+reviewer should use a different policy. Set `provider` to a Codex `model_provider` id to use a
+provider from your Codex config. Codex reviews run with a temporary `CODEX_HOME`; see
+[Isolated Codex home](adapters.md#isolated-codex-home) for the settings that carry over.
 
 Copilot defaults to SDK transport. Set `sdkOptions.baseDirectory` to use a dedicated Copilot
 home, or `sdkOptions.executable` to force a Copilot-named runtime binary or readable `.js`
@@ -697,10 +699,9 @@ Diffwarden does not inject the generated agent config.
 
 ## Codex App-Server Example
 
-Codex can opt into an app-server transport. By default this path uses the
-existing shared Codex home, connects to its app-server socket when one is already running,
-and launches `codex app-server --listen unix://` only when no socket is available. Reviews
-still start ephemeral read-only threads and record `execEnabled: true` because command
+Codex can opt into an app-server transport. By default each review starts its own app-server
+with a temporary `CODEX_HOME`, so a repository's `.codex` MCP servers and hooks never run.
+Reviews start ephemeral read-only threads and record `execEnabled: true` because command
 execution remains available as Codex-native model tool behavior; approval escalations are
 denied. Diffwarden sets Codex `web_search` to `"disabled"` by default.
 
@@ -745,16 +746,13 @@ the requested parent-thread setting as `requestedWebSearchMode` when one was con
 Configured effort overrides still apply; Diffwarden passes them through thread config as
 `model_reasoning_effort` because `review/start` has no per-request effort field.
 
-The shared Codex home resolves from `appServerOptions.codexHome`, then
-`DIFFWARDEN_CODEX_HOME`, then `DIFFWARDEN_CODEX_AUTH_HOME`, then `$CODEX_HOME`, then
-`$HOME/.codex`. Shared mode intentionally uses that Codex home's auth, config, plugins,
-apps, and daemon state. Diffwarden still sets approval policy `never`, uses a read-only
-sandbox policy with network disabled, and denies approval escalations.
-
-`appServerOptions.codexHome` applies to shared socket modes. In `stdio-isolated` mode,
-Diffwarden creates a temporary `CODEX_HOME` for the app-server process and sources auth and
-model-provider config from `DIFFWARDEN_CODEX_AUTH_HOME`, then `$CODEX_HOME`, then
-`$HOME/.codex`.
+The Codex home resolves from `appServerOptions.codexHome`, then `DIFFWARDEN_CODEX_HOME`, then
+`DIFFWARDEN_CODEX_AUTH_HOME`, then `$CODEX_HOME`, then `$HOME/.codex`. In the default
+`stdio-isolated` mode, `DIFFWARDEN_CODEX_AUTH_HOME` comes first, and Diffwarden only reads auth
+plus [model and provider settings](adapters.md#isolated-codex-home) from that home. The shared
+modes use the whole home: auth, config, plugins, apps, and daemon state. In every mode
+Diffwarden sets approval policy `never`, uses a read-only sandbox policy with network
+disabled, and denies approval escalations.
 
 Use a stable alternate Codex home when you want a reusable server without sharing the
 primary Codex config:
@@ -777,10 +775,15 @@ primary Codex config:
 
 `appServerOptions.mode` accepts:
 
+- `stdio-isolated`: use a temporary `CODEX_HOME` and stdio app-server process for each review.
+  This is the default.
 - `auto`: attach to an existing socket and launch only if none exists.
 - `attach`: attach only and fail if the socket is unavailable.
 - `launch`: reuse an existing socket or launch the shared server.
-- `stdio-isolated`: use a temporary `CODEX_HOME` and stdio app-server process for each review.
+
+`auto`, `attach`, and `launch` are for repositories you trust. When the shared home marks the
+reviewed repository trusted, the repository's `.codex/config.toml` applies to the review.
+Diffwarden still disables the MCP servers it adds and all hooks, but not its other settings.
 
 Run the configured Droid CLI profile through the normal CLI:
 

@@ -57,7 +57,7 @@ SDK-backed reviewers can opt into CLI transport from config:
 | --- | --- | --- | --- | --- | --- |
 | `fake` | no | no | native structured | enforced | no external auth |
 | `codex` CLI | yes | yes | native structured | enforced | executable preflight; CLI owns auth |
-| `codex` APP-SERVER | yes | yes | native structured; text in native review mode | enforced | executable and Codex auth preflight; shared `CODEX_HOME` by default or temporary `CODEX_HOME` with `stdio-isolated` |
+| `codex` APP-SERVER | yes | yes | native structured; text in native review mode | enforced | executable and Codex auth preflight; temporary `CODEX_HOME` by default or shared `CODEX_HOME` with `auto`, `attach`, or `launch` |
 | `claude` SDK | yes | yes | native structured with text fallback | tool-restricted | SDK load, auth, and model preflight |
 | `claude` CLI | yes | yes | native structured | tool-restricted | executable preflight; CLI owns auth |
 | `cursor` SDK | yes | ignored | text | tool-restricted | SDK load, `CURSOR_API_KEY`, model preflight, and Cursor review-control metadata |
@@ -77,8 +77,8 @@ SDK-backed reviewers can opt into CLI transport from config:
 
 | Adapter path | Notes |
 | --- | --- |
-| `codex` CLI | Runs `codex exec` with read-only sandboxing, ephemeral execution, an output schema file, and `web_search = "disabled"` by default. Diffwarden uses this path instead of `codex review` because `codex exec` exposes the JSON-schema contract needed by the shared parser. This path is sandbox-enforced, not small-tool allowlisted; `--ignore-rules` is not enabled by default until Diffwarden has version-gated fallback behavior. |
-| `codex` APP-SERVER | Opt-in transport that defaults to the shared Codex `CODEX_HOME`, attaches to an existing Unix-socket app-server when available, and launches `codex app-server --listen unix://` only when needed. Structured mode is the default review path and keeps Diffwarden's schema contract. Reviews remain ephemeral and read-only with approval escalations denied, `web_search = "disabled"` by default, no client dynamic tools, and optional experimental native `review/start` mode. Native mode is text-only for Diffwarden artifacts and reports effective web search as disabled because Codex disables web search inside the review task. `appServerOptions.mode: "stdio-isolated"` selects a temporary `CODEX_HOME` stdio app-server and disables broad app/plugin/browser/computer/image/multi-agent features. This path is sandbox-enforced, not small-tool allowlisted. |
+| `codex` CLI | Runs `codex exec` with read-only sandboxing, ephemeral execution, an output schema file, and `web_search = "disabled"` by default. Diffwarden uses this path instead of `codex review` because `codex exec` exposes the JSON-schema contract needed by the shared parser. It runs with a temporary `CODEX_HOME`, so a trusted repository's `.codex` MCP servers, hooks, and config do not load while its `AGENTS.md` does. This path is sandbox-enforced, not small-tool allowlisted. |
+| `codex` APP-SERVER | Opt-in transport that starts a stdio app-server with a temporary `CODEX_HOME` for each review. Structured mode is the default review path and keeps Diffwarden's schema contract. Reviews remain ephemeral and read-only with approval escalations denied, `web_search = "disabled"` by default, no client dynamic tools, and optional experimental native `review/start` mode. Native mode is text-only for Diffwarden artifacts and reports effective web search as disabled because Codex disables web search inside the review task. `appServerOptions.mode` can instead select a shared app-server (`auto`, `attach`, `launch`) that uses your whole Codex home; use it only for repositories you trust. Every mode disables subagents, goals, sleep, user questions, and hooks. This path is sandbox-enforced, not small-tool allowlisted. |
 | `claude` SDK | Uses `@anthropic-ai/claude-agent-sdk`, restricts built-in tools to `Read`, `Grep`, and `Glob`, pairs those tools with `allowedTools` and `permissionMode: "dontAsk"`, disables settings/MCP/session persistence with strict empty MCP config, and can reuse local Claude Code auth when no `ANTHROPIC_API_KEY` is present. |
 | `claude` CLI | Uses `claude -p` with `--tools Read,Grep,Glob`, matching `--allowedTools`, disallowed write/shell/web/broad-agent tools, `--permission-mode dontAsk`, no session persistence, disabled slash commands, strict empty MCP config, and JSON schema output. |
 | `cursor` SDK | Uses `@cursor/sdk` in local plan mode with sandbox enabled, auto-review enabled, empty setting sources, no MCP servers, and an ephemeral JSONL local store. Effort is accepted by the public config shape but reported as ignored for Cursor SDK runs. The SDK tool allowlist enables only `read`, `grep`, `glob`, and `ls`. |
@@ -189,7 +189,7 @@ the normal artifact:
   bounded budget), so the artifact transcript matches the streamed events. Unparseable stream output degrades to raw passthrough; stream problems
   never fail the review. Without `--ndjson`, invocations are unchanged even when
   `--debug-reviewer-output` is set.
-- Codex app-server reviewers capture debug output only in `stdio-isolated` mode:
+- Codex app-server reviewers capture debug output only in the default `stdio-isolated` mode:
   notification summaries in the same one-line format feed `debug_output.stdout` (completed
   agent-message deltas coalesced into live text blocks and reconciled with the authoritative
   completed text without duplication, other items as `[item:<type>]` markers, and server
