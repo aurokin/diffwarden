@@ -1,6 +1,6 @@
 ---
 name: diffwarden
-description: Use when an agent should run the diffwarden CLI to perform read-only code review of local changes, a branch diff, a single commit, or repository-scoped custom instructions from the repository it is working in.
+description: Independent, read-only code review from the diffwarden CLI. Use before merging or shipping a substantial change to code that will be maintained, or when the user asks for a review or second opinion. Skip small edits, prototypes and experiments unless asked.
 ---
 
 # Diffwarden
