@@ -57,16 +57,24 @@ export async function runCli(
     let abortError: Error | undefined;
     let abortKillTimer: NodeJS.Timeout | undefined;
 
-    const removeAbortListener = bindAbortSignal(input.signal, () => {
-      abortError = reviewerFailed(`${invocation.executable} reviewer aborted`);
+    const stopChild = (error: Error): void => {
+      if (abortError !== undefined) {
+        return;
+      }
+      abortError = error;
       killChildProcess(child, "SIGTERM");
       abortKillTimer = setTimeout(() => killChildProcess(child, "SIGKILL"), abortKillGraceMs);
-    });
+    };
+    const removeAbortListener = bindAbortSignal(input.signal, () =>
+      stopChild(reviewerFailed(`${invocation.executable} reviewer aborted`)),
+    );
+    const inspectStdout = createStdoutLineInspector(invocation.inspectStdoutLine, stopChild);
 
     const debugChunks = createDebugChunkForwarder(input.debugOutput);
 
     child.stdout.on("data", (chunk: Buffer) => {
       stdout.push(chunk);
+      inspectStdout?.(chunk);
       debugChunks?.write("stdout", chunk);
     });
     child.stderr.on("data", (chunk: Buffer) => {
@@ -105,6 +113,10 @@ export async function runCli(
         stdout: Buffer.concat(stdout).toString("utf8"),
         stderr: Buffer.concat(stderr).toString("utf8"),
       };
+      if (code !== 0 && invocation.parsesNonzeroExit === true) {
+        resolveOnce({ ...result, exitCode: code });
+        return;
+      }
       if (code !== 0) {
         const detail = result.stderr.trim() || result.stdout.trim() || `signal ${signal ?? "none"}`;
         rejectOnce(classifyCliExit(invocation.executable, code, detail));
@@ -139,6 +151,35 @@ export async function runCli(
       reject(error);
     }
   });
+}
+
+/** Splits stdout into lines for an invocation's inspector, until it asks for a stop. */
+function createStdoutLineInspector(
+  inspect: CliInvocation["inspectStdoutLine"],
+  stop: (error: Error) => void,
+): ((chunk: Buffer) => void) | undefined {
+  if (inspect === undefined) {
+    return undefined;
+  }
+
+  const decoder = new StringDecoder("utf8");
+  let partial = "";
+  let stopped = false;
+  return (chunk) => {
+    if (stopped) {
+      return;
+    }
+    const lines = (partial + decoder.write(chunk)).split("\n");
+    partial = lines.pop() ?? "";
+    for (const line of lines) {
+      const error = inspect(line);
+      if (error !== undefined) {
+        stopped = true;
+        stop(error);
+        return;
+      }
+    }
+  };
 }
 
 /**
@@ -325,7 +366,7 @@ function classifyCliStartError(executable: string, error: unknown): Error {
   );
 }
 
-function classifyCliExit(executable: string, code: number | null, detail: string): Error {
+export function classifyCliExit(executable: string, code: number | null, detail: string): Error {
   if (/max_turns exceeded/i.test(detail)) {
     return reviewerFailed(`${executable} exited with code ${code}: ${detail}`);
   }

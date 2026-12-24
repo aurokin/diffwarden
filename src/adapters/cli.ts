@@ -5,7 +5,8 @@ import path from "node:path";
 import { invalidCli, missingRequirement, reviewerFailed } from "../core/errors.js";
 import { antigravityTranscriptDebugCapture } from "./antigravity-transcript.js";
 import { assertAntigravityExecutableSupportsReviewPolicy } from "./antigravity.js";
-import { claudeCliReviewPolicyCliFlags } from "./claude-tool-policy.js";
+import { claudeCliStdin } from "./claude-cli.js";
+import { claudeCliReviewPolicyCliFlags, claudeReviewEnv } from "./claude-tool-policy.js";
 import {
   assertClaudeExecutableSupportsReviewPolicy,
   claudeCliOptionalFlagSupport,
@@ -442,7 +443,7 @@ async function prepareCliAdapter(
           detail:
             input.reviewer.effort === undefined
               ? "No effort override was requested."
-              : `Passing effort override to CLI: ${input.reviewer.effort}.`,
+              : `Passing effort override to CLI: ${metadata.effort ?? input.reviewer.effort}.`,
         },
       ],
       metadata,
@@ -574,6 +575,9 @@ function cliPolicyEnvIgnoredKeys(engine: CliPolicyCheckEngine): string[] {
   }
   if (engine === "copilot") {
     return copilotCliPolicyEnvIgnoredKeys;
+  }
+  if (engine === "claude") {
+    return Object.keys(claudeReviewEnv);
   }
   return [];
 }
@@ -832,7 +836,7 @@ function applyClaudeCliOptionalFlags(
       invocation.args.push("--system-prompt", input.systemPrompt);
       metadata.systemPromptMode = "system-prompt";
     } else {
-      invocation.stdin = `${input.systemPrompt}\n\n${input.prompt}`;
+      invocation.stdin = claudeCliStdin(`${input.systemPrompt}\n\n${input.prompt}`);
       metadata.systemPromptMode = "concatenated";
     }
   }
@@ -875,22 +879,15 @@ function applyClaudeCliOptionalFlags(
     metadata.maxBudgetUsd = String(input.reviewer.maxBudgetUsd);
   }
 
-  // Buffering the full stream transcript in result.stdout is fine: runCli's
-  // spawn path has no capture cap that could abort, and JSONL-transcript
-  // engines (opencode, pi, copilot) already buffer whole event streams today.
+  if (input.reviewer.maxTurns !== undefined) {
+    // `--help` omits this flag, so there is nothing to probe. That is safe:
+    // Claude Code rejects a flag it does not know before any model request.
+    invocation.args.push("--max-turns", String(input.reviewer.maxTurns));
+    metadata.maxTurns = String(input.reviewer.maxTurns);
+  }
+
   if (input.debugOutput?.streaming === true) {
-    if (supportedFlags.has("stream-json")) {
-      const formatIndex = invocation.args.indexOf("--output-format");
-      if (formatIndex !== -1) {
-        invocation.args[formatIndex + 1] = "stream-json";
-        // stream-json with --print requires --verbose.
-        invocation.args.push("--verbose");
-        invocation.streamFormat = "claude-stream-json";
-        metadata.debugStreamMode = "stream-json";
-      }
-    } else {
-      metadata.debugStreamModeDropped = "cli-unsupported";
-    }
+    metadata.debugStreamMode = "stream-json";
   }
 
   invocation.metadata = { ...invocation.metadata, ...metadata };
@@ -1210,6 +1207,8 @@ function cliSelectionMetadata(
 ): Record<string, string> {
   const model = engine === "codex" ? reviewer.model : providerQualifiedModel(reviewer);
   const effort = cliEffortResolution(engine, reviewer);
+  const claudeKeepsThinking =
+    engine === "claude" && reviewer.effort === "off" && effort?.resolved !== "off";
 
   return {
     ...(reviewer.model !== undefined ? { model: reviewer.model } : {}),
@@ -1221,6 +1220,9 @@ function cliSelectionMetadata(
         })
       : {}),
     ...(reviewer.effort !== undefined ? { effort: reviewer.effort } : {}),
+    ...(claudeKeepsThinking
+      ? { effort: effort?.resolved ?? "low", thinkingOff: "model-unsupported" }
+      : {}),
     ...(effort !== undefined
       ? effortResolutionMetadata({
           requested: reviewer.effort,
@@ -1241,13 +1243,13 @@ function cliEffortResolution(
     return undefined;
   }
 
-  if (effort === "off" && cliOmitsOffEffort(engine)) {
+  const resolved = cliResolvedEffort(engine, effort, reviewer.model);
+  if (resolved === "off" && cliOmitsOffEffort(engine)) {
     return {
       source: "adapter-selection",
     };
   }
 
-  const resolved = cliResolvedEffort(engine, effort);
   return {
     resolved,
     source: resolved === effort ? (reviewer.effortSource ?? "requested") : "adapter-selection",
@@ -1255,12 +1257,12 @@ function cliEffortResolution(
 }
 
 function cliOmitsOffEffort(engine: CliEngine): boolean {
-  return ["claude", "codex", "droid", "grok", "opencode"].includes(engine);
+  return ["codex", "droid", "grok", "opencode"].includes(engine);
 }
 
-function cliResolvedEffort(engine: CliEngine, effort: string): string {
+function cliResolvedEffort(engine: CliEngine, effort: string, model?: string): string {
   if (engine === "claude") {
-    return effort === "off" ? "off" : claudeCliEffort(effort);
+    return claudeCliEffort(effort, model);
   }
   if (engine === "droid") {
     return effort === "off" ? "off" : droidCliEffort(effort);

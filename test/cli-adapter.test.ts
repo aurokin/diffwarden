@@ -15,6 +15,7 @@ import { antigravityCliReviewDeniedPermissions } from "../src/adapters/antigravi
 import {
   claudeCliOptionalCliFlags,
   claudeCliReviewPolicyCliFlags,
+  claudeMinimumVersion,
 } from "../src/adapters/claude-tool-policy.js";
 import { createCliAdapter } from "../src/adapters/cli.js";
 import {
@@ -1374,7 +1375,7 @@ describe("createCliAdapter", () => {
     const flagIndex = invocation.args.indexOf("--system-prompt");
     expect(flagIndex).toBeGreaterThan(-1);
     expect(invocation.args[flagIndex + 1]).toBe("stable diffwarden contract");
-    expect(invocation.stdin).toBe("review prompt");
+    expect(claudePrompt(invocation.stdin)).toBe("review prompt");
     expect(invocation.args).toContain("--bare");
     expect(output.metadata).toMatchObject({
       systemPromptMode: "system-prompt",
@@ -1401,7 +1402,7 @@ describe("createCliAdapter", () => {
 
     expect(invocation.args).not.toContain("--system-prompt");
     expect(invocation.args).not.toContain("--bare");
-    expect(invocation.stdin).toBe("stable diffwarden contract\n\nreview prompt");
+    expect(claudePrompt(invocation.stdin)).toBe("stable diffwarden contract\n\nreview prompt");
     expect(output.metadata).toMatchObject({
       systemPromptMode: "concatenated",
       bare: "false",
@@ -1558,6 +1559,67 @@ describe("createCliAdapter", () => {
     await expect(adapter.run(createInput(reviewer, harness))).rejects.toThrow(
       "does not support --max-budget-usd",
     );
+  });
+
+  it("passes --max-turns to the Claude CLI though its help omits the flag", async () => {
+    const harness = createHarness("claude");
+    const adapter = createCliAdapter("claude");
+    const reviewer = createReviewer("claude", harness.executable, { maxTurns: 12 });
+
+    const output = await adapter.run(createInput(reviewer, harness));
+    const { args, env } = harness.readInvocation();
+
+    expect(args[args.indexOf("--max-turns") + 1]).toBe("12");
+    expect(output.metadata).toMatchObject({ maxTurns: "12" });
+    expect(env).toMatchObject({ CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" });
+  });
+
+  it("explains a failed Claude CLI run from its result, not its exit code", async () => {
+    const harness = createHarness("claude");
+    const adapter = createCliAdapter("claude");
+    const run = (subtype: string) =>
+      adapter.run({
+        ...createInput(createReviewer("claude", harness.executable), harness),
+        env: { ...harness.env, DIFFWARDEN_FAKE_CLAUDE_ERROR: subtype },
+      });
+
+    await expect(run("error_max_budget_usd")).rejects.toThrow("maxBudgetUsd was exhausted");
+    await expect(run("error_max_structured_output_retries")).resolves.toMatchObject({
+      text: "",
+      metadata: { fallbackReason: "error_max_structured_output_retries" },
+    });
+  });
+
+  it("kills a Claude CLI run that offers a tool outside the policy", async () => {
+    const harness = createHarness("claude");
+    const adapter = createCliAdapter("claude");
+
+    await expect(
+      adapter.run({
+        ...createInput(createReviewer("claude", harness.executable), harness),
+        env: { ...harness.env, DIFFWARDEN_FAKE_CLAUDE_TOOLS: "Read,Bash" },
+      }),
+    ).rejects.toMatchObject({
+      code: "reviewer_failed",
+      message: expect.stringContaining("Bash"),
+    });
+  });
+
+  it("fails Claude CLI preflight when the executable cannot confine reads", async () => {
+    const harness = createHarness("claude");
+    const adapter = createCliAdapter("claude");
+
+    await expect(
+      adapter.preflight?.({
+        cwd: harness.cwd,
+        reviewer: createReviewer("claude", harness.executable),
+        readonly: true,
+        env: { ...harness.env, DIFFWARDEN_FAKE_CLAUDE_VERSION: "2.1.256" },
+      }),
+    ).rejects.toMatchObject({
+      code: "missing_requirement",
+      message: expect.stringContaining("too old to confine a review"),
+    });
   });
 
   it("fails Claude CLI preflight when the executable lacks review policy flags", async () => {
@@ -2154,7 +2216,7 @@ describe("cli adapter streaming debug output", () => {
     };
   }
 
-  function claudeStreamSetup(supportsStreamJson = true) {
+  function claudeStreamSetup() {
     const harness = createHarness("claude");
     const adapter = createCliAdapter("claude");
     const reviewer = createReviewer("claude", harness.executable, {
@@ -2163,73 +2225,37 @@ describe("cli adapter streaming debug output", () => {
     const env = {
       ...harness.env,
       ANTHROPIC_API_KEY: "test-key",
-      ...(supportsStreamJson ? { DIFFWARDEN_FAKE_CLAUDE_OPTIONAL_HELP: "1" } : {}),
+      DIFFWARDEN_FAKE_CLAUDE_OPTIONAL_HELP: "1",
     };
     return { harness, adapter, reviewer, env };
   }
 
-  it("switches Claude to stream-json output only when streaming is requested", async () => {
-    const { harness, adapter, reviewer, env } = claudeStreamSetup();
-    const capture = collectChunks();
+  it("summarizes Claude's stream the same way with and without a live consumer", async () => {
+    for (const streaming of [true, false]) {
+      const { harness, adapter, reviewer, env } = claudeStreamSetup();
+      const capture = collectChunks();
 
-    const output = await adapter.run({
-      ...createInput(reviewer, harness),
-      env,
-      debugOutput: { onChunk: capture.onChunk, streaming: true },
-    });
-    const invocation = harness.readInvocation();
+      const output = await adapter.run({
+        ...createInput(reviewer, harness),
+        env,
+        debugOutput: { onChunk: capture.onChunk, streaming },
+      });
+      const { args } = harness.readInvocation();
 
-    const formatIndex = invocation.args.indexOf("--output-format");
-    expect(invocation.args[formatIndex + 1]).toBe("stream-json");
-    expect(invocation.args).toContain("--verbose");
-    expect(output.metadata).toMatchObject({ debugStreamMode: "stream-json" });
-    // The artifact parses from the extracted terminal result event.
-    expect(output.structured).toMatchObject({ overall_explanation: "claude ok" });
-    // Debug chunks are compact event summaries, with reasoning excluded.
-    const stdoutText = capture.stdoutText();
-    expect(stdoutText).toContain("[system:init]");
-    expect(stdoutText).toContain("claude streaming");
-    expect(stdoutText).toContain("[result:success turns=2 duration_ms=5]");
-    expect(stdoutText).not.toContain("secret reasoning");
-  });
-
-  it("keeps the Claude invocation on json output when capture is not streaming", async () => {
-    const { harness, adapter, reviewer, env } = claudeStreamSetup();
-    const capture = collectChunks();
-
-    const output = await adapter.run({
-      ...createInput(reviewer, harness),
-      env,
-      debugOutput: { onChunk: capture.onChunk },
-    });
-    const invocation = harness.readInvocation();
-
-    const formatIndex = invocation.args.indexOf("--output-format");
-    expect(invocation.args[formatIndex + 1]).toBe("json");
-    expect(invocation.args).not.toContain("stream-json");
-    expect(invocation.args).not.toContain("--verbose");
-    expect(output.metadata).not.toHaveProperty("debugStreamMode");
-    expect(output.structured).toMatchObject({ overall_explanation: "claude ok" });
-    // Raw passthrough: the callback sees the buffered json output unmodified.
-    expect(capture.stdoutText()).toContain('"result"');
-  });
-
-  it("degrades Claude streaming to json output when the CLI lacks stream-json", async () => {
-    const { harness, adapter, reviewer, env } = claudeStreamSetup(false);
-    const capture = collectChunks();
-
-    const output = await adapter.run({
-      ...createInput(reviewer, harness),
-      env,
-      debugOutput: { onChunk: capture.onChunk, streaming: true },
-    });
-    const invocation = harness.readInvocation();
-
-    const formatIndex = invocation.args.indexOf("--output-format");
-    expect(invocation.args[formatIndex + 1]).toBe("json");
-    expect(invocation.args).not.toContain("--verbose");
-    expect(output.metadata).toMatchObject({ debugStreamModeDropped: "cli-unsupported" });
-    expect(output.structured).toMatchObject({ overall_explanation: "claude ok" });
+      expect(args[args.indexOf("--output-format") + 1]).toBe("stream-json");
+      expect(args).toContain("--verbose");
+      expect(output.metadata).toMatchObject({ debugOutputMode: "event-summary" });
+      expect(output.metadata?.debugStreamMode).toBe(streaming ? "stream-json" : undefined);
+      // The artifact parses from the extracted terminal result event.
+      expect(output.structured).toMatchObject({ overall_explanation: "claude ok" });
+      // Debug chunks are compact event summaries, with reasoning excluded.
+      const stdoutText = capture.stdoutText();
+      expect(stdoutText).toContain("[system:init]");
+      expect(stdoutText).toContain("claude streaming");
+      expect(stdoutText).toContain("[result:success turns=2 duration_ms=5]");
+      expect(stdoutText).not.toContain("secret reasoning");
+      rmSync(path.dirname(harness.cwd), { force: true, recursive: true });
+    }
   });
 
   it("switches Droid to stream-json output when the probe confirms support", async () => {
@@ -2633,6 +2659,13 @@ function createHarness(engine: CliEngine) {
   };
 }
 
+/** Unwraps the stream-json line, which must keep mentions in the diff inert. */
+function claudePrompt(stdin: string): string {
+  const message = JSON.parse(stdin);
+  expect(message.client_composed).toBe(true);
+  return message.message.content;
+}
+
 function createReviewer(
   engine: CliEngine,
   executable: string,
@@ -2678,6 +2711,10 @@ if (engine === "claude" && process.argv[2] === "auth" && process.argv[3] === "st
   } else {
     process.stdout.write(JSON.stringify({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty", subscriptionType: "max" }));
   }
+  process.exit(0);
+}
+if (engine === "claude" && process.argv[2] === "--version") {
+  process.stdout.write((process.env.DIFFWARDEN_FAKE_CLAUDE_VERSION || "${claudeMinimumVersion}") + " (Claude Code)");
   process.exit(0);
 }
 if (engine === "claude" && process.argv.includes("--help")) {
@@ -2905,6 +2942,7 @@ fs.writeFileSync(invocationPath, JSON.stringify({
   env: {
       ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
       ANTHROPIC_AUTH_TOKEN: process.env.ANTHROPIC_AUTH_TOKEN,
+      CLAUDE_CODE_DISABLE_AUTO_MEMORY: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY,
       CLAUDE_CODE_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN,
       AGY_CLI_DISABLE_AUTO_UPDATE: process.env.AGY_CLI_DISABLE_AUTO_UPDATE,
       APPDATA: process.env.APPDATA,
@@ -2971,15 +3009,20 @@ if (engine === "codex") {
   process.stdout.write(JSON.stringify({ type: "item.completed", item: { id: "item_2", type: "agent_message", text: "codex streaming" } }) + "\\n");
   process.stdout.write(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10 } }) + "\\n");
 } else if (engine === "claude") {
-  if (process.argv.includes("stream-json")) {
+  if (process.env.DIFFWARDEN_FAKE_CLAUDE_TOOLS) {
+    // Stays alive after init: only a runtime policy check ends this run.
+    process.stdout.write(JSON.stringify({ type: "system", subtype: "init", tools: process.env.DIFFWARDEN_FAKE_CLAUDE_TOOLS.split(",") }) + "\\n");
+    setInterval(() => {}, 1000);
+  } else if (process.env.DIFFWARDEN_FAKE_CLAUDE_ERROR) {
+    process.stdout.write(JSON.stringify({ type: "result", subtype: process.env.DIFFWARDEN_FAKE_CLAUDE_ERROR, is_error: true }) + "\\n");
+    process.exitCode = 1;
+  } else {
     process.stdout.write(JSON.stringify({ type: "system", subtype: "init" }) + "\\n");
     process.stdout.write(JSON.stringify({ type: "assistant", message: { content: [
       { type: "thinking", thinking: "secret reasoning" },
       { type: "text", text: "claude streaming" },
     ] } }) + "\\n");
     process.stdout.write(JSON.stringify({ type: "result", subtype: "success", num_turns: 2, duration_ms: 5, result: review }) + "\\n");
-  } else {
-    process.stdout.write(JSON.stringify({ result: review }));
   }
 } else if (engine === "cursor") {
   // cursor's terminal stream result event is byte-shape-identical to the

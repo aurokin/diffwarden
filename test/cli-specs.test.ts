@@ -1135,8 +1135,13 @@ describe("cliSpecs", () => {
       mcpConfigPath,
       "--disable-slash-commands",
       "--no-chrome",
+      "--settings",
+      '{"permissions":{"blockReadsOutsideWorkingDirectories":true}}',
+      "--input-format",
+      "stream-json",
       "--output-format",
-      "json",
+      "stream-json",
+      "--verbose",
       "--json-schema",
       JSON.stringify(reviewResultJsonSchema),
       "--model",
@@ -1150,8 +1155,44 @@ describe("cliSpecs", () => {
       expect.arrayContaining(["Bash", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch"]),
     );
     expect(readFileSync(mcpConfigPath, "utf8")).toBe(`${JSON.stringify({ mcpServers: {} })}\n`);
-    expect(invocation.stdin).toBe("review prompt");
+    expect(JSON.parse(invocation.stdin ?? "")).toMatchObject({
+      type: "user",
+      message: { role: "user", content: "review prompt" },
+      client_composed: true,
+    });
+    expect(invocation.env).toEqual({ CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" });
     expect(invocation.unsetEnv).toBeUndefined();
+  });
+
+  it("lets a Claude review started in a subdirectory read the whole repository", async () => {
+    const reviewer = createReviewer("claude", { sdkOptions: { authMode: "api-key" } });
+    const input = createInput(reviewer, { env: { ANTHROPIC_API_KEY: "test-key" } });
+
+    const invocation = await cliSpecs.claude.buildInvocation(
+      { ...input, cwd: "/repo/src/sub", target: { ...input.target, repo_root: "/repo" } },
+      createTempDir(),
+    );
+
+    expect(invocation.args[invocation.args.indexOf("--add-dir") + 1]).toBe("/repo");
+  });
+
+  it("turns Claude thinking off only for models that allow it", async () => {
+    const effortArgs = async (model?: string) => {
+      const reviewer = createReviewer("claude", {
+        effort: "off",
+        sdkOptions: { authMode: "api-key" },
+        ...(model !== undefined ? { model } : {}),
+      });
+      const { args } = await cliSpecs.claude.buildInvocation(
+        createInput(reviewer, { env: { ANTHROPIC_API_KEY: "test-key" } }),
+        createTempDir(),
+      );
+      return args.slice(-2);
+    };
+
+    expect(await effortArgs("claude-opus-5")).toEqual(["--thinking", "disabled"]);
+    expect(await effortArgs("claude-opus-5-6")).toEqual(["--effort", "low"]);
+    expect(await effortArgs()).toEqual(["--effort", "low"]);
   });
 
   it("builds Opencode and Pi JSONL invocations with read-only controls", async () => {
@@ -1540,21 +1581,12 @@ describe("cliSpecs", () => {
   it("omits off effort for CLIs that do not pass an off value", async () => {
     for (const [engine, omittedArg] of [
       ["codex", "model_reasoning_effort"],
-      ["claude", "--effort"],
       ["droid", "--spec-reasoning-effort"],
       ["grok", "--reasoning-effort"],
       ["opencode", "--variant"],
     ] as const) {
-      const reviewer =
-        engine === "claude"
-          ? createReviewer(engine, {
-              effort: "off",
-              sdkOptions: { authMode: "api-key" },
-            })
-          : createReviewer(engine, { effort: "off" });
-      const env = engine === "claude" ? { ANTHROPIC_API_KEY: "test-key" } : undefined;
       const invocation = await cliSpecs[engine].buildInvocation(
-        createInput(reviewer, { ...(env !== undefined ? { env } : {}) }),
+        createInput(createReviewer(engine, { effort: "off" })),
         createTempDir(),
       );
 

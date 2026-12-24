@@ -1,6 +1,7 @@
 import { invalidCli } from "../core/errors.js";
 import { getTransportCapability } from "./capabilities.js";
 import type { ReviewerTransportCapability } from "./capabilities.js";
+import { claudeModelCanDisableThinking } from "./claude-thinking.js";
 import type { CliEngine } from "./cli-types.js";
 import { codexCliWebSearchPolicy, codexWebSearchMode } from "./codex-options.js";
 import type { ReviewReviewerConfig } from "./types.js";
@@ -127,8 +128,26 @@ export function providerQualifiedModel(reviewer: ReviewReviewerConfig): string |
   return `${reviewer.provider}/${reviewer.model}`;
 }
 
-export function claudeCliEffort(effort: string): string {
+/** Models that always think get the lowest effort for "off", so report that. */
+export function claudeCliEffort(effort: string, model?: string): string {
+  if (effort === "off") {
+    return claudeModelCanDisableThinking(model) ? "off" : "low";
+  }
   return effort === "minimal" ? "low" : effort;
+}
+
+export function pushClaudeModelAndEffort(args: string[], reviewer: ReviewReviewerConfig): void {
+  pushModel(args, reviewer);
+  if (reviewer.effort === undefined) {
+    return;
+  }
+  const effort = claudeCliEffort(reviewer.effort, reviewer.model);
+  if (effort === "off") {
+    // Absent from `--help`, but it is how the Agent SDK sends thinking: disabled.
+    args.push("--thinking", "disabled");
+    return;
+  }
+  args.push("--effort", effort);
 }
 
 export function grokCliEffort(effort: string): string {

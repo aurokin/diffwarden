@@ -142,15 +142,15 @@ describe("loadDiffwardenConfig", () => {
     );
   });
 
-  it("rejects maxTurns for the Claude CLI transport", async () => {
+  it("accepts maxTurns for the Claude CLI transport", async () => {
     root = mkdtempSync(path.join(tmpdir(), "diffwarden-config-"));
     writeConfig(root, {
       reviewers: [{ id: "claude-cli", engine: "claude", transport: "cli", maxTurns: 40 }],
     });
 
-    await expect(loadDiffwardenConfig({ cwd: root, repoRoot: root })).rejects.toThrow(
-      "Reviewer claude-cli: claude cli transport does not support maxTurns",
-    );
+    await expect(loadDiffwardenConfig({ cwd: root, repoRoot: root })).resolves.toMatchObject({
+      config: { reviewers: [{ id: "claude-cli", maxTurns: 40 }] },
+    });
   });
 
   it("rejects non-positive reviewer limit values", async () => {

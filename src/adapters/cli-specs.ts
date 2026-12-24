@@ -16,10 +16,15 @@ import {
   antigravityCliReviewSettings,
   antigravityCliReviewSettingsFileName,
 } from "./antigravity-tool-policy.js";
-import { claudeCliDisallowedToolsArg, claudeCliReviewToolsArg } from "./claude-tool-policy.js";
+import { claudeCliStdin, claudeCliStdoutInspector, parseClaudeCliOutput } from "./claude-cli.js";
+import {
+  claudeAdditionalDirectories,
+  claudeCliDisallowedToolsArg,
+  claudeCliReviewToolsArg,
+  claudeReviewSettings,
+} from "./claude-tool-policy.js";
 import { claudeCliEnv, resolveClaudeRuntime } from "./claude.js";
 import {
-  claudeCliEffort,
   cliExecutable,
   codexGlobalArgs,
   copilotCliEffort,
@@ -28,6 +33,7 @@ import {
   grokCliEffort,
   numberCliOption,
   providerQualifiedModel,
+  pushClaudeModelAndEffort,
   pushModel,
   pushModelAndEffort,
   pushPromptArg,
@@ -1009,44 +1015,43 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
         mcpConfigPath,
         "--disable-slash-commands",
         "--no-chrome",
+        "--settings",
+        JSON.stringify(claudeReviewSettings),
+        ...claudeAdditionalDirectories(input.cwd, input.target.repo_root).flatMap((directory) => [
+          "--add-dir",
+          directory,
+        ]),
+        // The message stream carries the tool list, model switches, and typed
+        // failures; stream-json input needs it, and output needs --verbose.
+        "--input-format",
+        "stream-json",
         "--output-format",
-        "json",
+        "stream-json",
+        "--verbose",
         "--json-schema",
         JSON.stringify(reviewResultJsonSchema),
       ];
-      pushModelAndEffort(args, input.reviewer, claudeCliEffort);
+      pushClaudeModelAndEffort(args, input.reviewer);
       const executable = cliExecutable(input.reviewer, defaultCliExecutable("claude"));
       const runtime = await resolveClaudeRuntime(input, executable, "cli");
-      const env = claudeCliEnv(runtime);
 
       return {
         executable,
         args,
-        ...(env !== undefined ? { env } : {}),
+        env: claudeCliEnv(runtime),
         ...(runtime.authMode === "claude-code"
           ? { unsetEnv: ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"] }
           : {}),
-        stdin: input.prompt,
+        stdin: claudeCliStdin(input.prompt),
+        streamFormat: "claude-stream-json",
+        inspectStdoutLine: claudeCliStdoutInspector(),
+        parsesNonzeroExit: true,
         claudeAuthMode: runtime.authMode,
         captureMode: "native-structured",
       };
     },
     async parseOutput(result, invocation) {
-      // Stream mode: the terminal result event has the same envelope as the
-      // whole stdout of --output-format json; a transcript without one falls
-      // back to the raw stdout and the normal parse/repair pipeline.
-      const stdout =
-        invocation.streamFormat === "claude-stream-json"
-          ? (extractClaudeStreamResultStdout(result.stdout) ?? result.stdout)
-          : result.stdout;
-      return normalizeJsonLikeAdapterOutput(stdout, {
-        captureMode: "native-structured",
-        readonlyCapability: "tool-restricted",
-        // Deliberately the full transcript, not the extracted result line:
-        // cliRuntimeResolutionMetadata parses JSONL per line, and in stream
-        // mode init events carry runtime info the result event lacks.
-        ...cliRuntimeResolutionMetadata(result.stdout),
-      });
+      return parseClaudeCliOutput(result, invocation);
     },
   },
   cursor: {

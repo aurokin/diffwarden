@@ -8,14 +8,29 @@ import {
 } from "../core/errors.js";
 import { reviewResultJsonSchema } from "../core/schema.js";
 import {
+  type ClaudeResultMessage,
+  type ClaudeRunObservation,
+  claudeRanModelMetadata,
+  claudeResultFailure,
+  createClaudeRunObservation,
+  formatClaudeResultError,
+  observeClaudeMessage,
+} from "./claude-run.js";
+import { claudeModelCanDisableThinking } from "./claude-thinking.js";
+import {
+  claudeAdditionalDirectories,
   claudeCliOptionalCliFlags,
   claudeDisallowedToolList,
+  claudeMinimumVersion,
+  claudeReviewEnv,
+  claudeReviewSettings,
   claudeReviewToolList,
   claudeSdkReviewPolicyCliFlags,
 } from "./claude-tool-policy.js";
 import { execCliFile } from "./cli-process.js";
 import {
   effortResolutionMetadata,
+  mergeResolutionMetadataRecords,
   modelResolutionMetadata,
   sdkOutputMetadata,
   sdkPreflightMetadata,
@@ -48,6 +63,7 @@ type ClaudeNativeEffort = "low" | "medium" | "high" | "xhigh" | "max";
 type ClaudeRunContext = {
   kind: "claude";
   runtime: ClaudeRuntime;
+  /** Native effort to send. Absent with a requested "off" means thinking is disabled. */
   resolvedEffort?: ClaudeNativeEffort;
   /** A diffwarden-default effort the model rejected at preflight; omit effort entirely. */
   effortDropped?: boolean;
@@ -75,7 +91,10 @@ export function createClaudeAdapter(
       const { query } = await dependencies.loadSdk();
       const runContext = claudeRunContext(input.runContext);
       const runtime = runContext?.runtime ?? (await dependencies.resolveRuntime(input));
-      const resolvedEffort = runContext?.resolvedEffort;
+      const resolvedEffort =
+        runContext !== undefined
+          ? runContext.resolvedEffort
+          : claudeUncataloguedEffort(input.reviewer);
       // Only prepare() can prove a drop; runs without a run context pass the
       // configured effort through and leave rejection to the platform.
       const effortDropped = runContext?.effortDropped === true;
@@ -86,7 +105,7 @@ export function createClaudeAdapter(
             claudeDefaultFallbackModel(input.reviewer.model ?? defaultClaudeModel));
 
       try {
-        const structuredResult = await runClaudeQuery({
+        const { result: structuredResult, observation } = await runClaudeQuery({
           query,
           input,
           runtime,
@@ -96,32 +115,15 @@ export function createClaudeAdapter(
           outputFormat: true,
         });
 
-        if (structuredResult.subtype === "success") {
-          if (structuredResult.structured_output !== undefined) {
-            // Schema validation happens in core: an invalid payload is repair
-            // material for the shared repair stage, not an adapter concern.
-            return buildClaudeOutput({
-              input,
-              result: structuredResult,
-              runtime,
-              resolvedEffort,
-              effortDropped,
-              fallbackModel,
-              captureMode: "native-structured",
-              structured: structuredResult.structured_output,
-            });
-          }
-
-          return buildClaudeTextOutput({
-            input,
-            result: structuredResult,
-            runtime,
-            resolvedEffort,
-            effortDropped,
-            fallbackModel,
-            fallbackReason: "missing_structured_output",
-          });
-        }
+        const output = {
+          input,
+          result: structuredResult,
+          observation,
+          runtime,
+          resolvedEffort,
+          effortDropped,
+          fallbackModel,
+        };
 
         if (structuredResult.subtype === "error_max_structured_output_retries") {
           // SDK 0.3.260 adds validation errors to this subtype, but still no
@@ -130,21 +132,35 @@ export function createClaudeAdapter(
           return buildTextAdapterOutput({
             text: "",
             metadata: claudeOutputMetadata({
-              input,
-              result: structuredResult,
-              runtime,
-              resolvedEffort,
-              effortDropped,
-              fallbackModel,
+              ...output,
               captureMode: "text",
               fallbackReason: structuredResult.subtype,
             }),
           });
         }
 
-        throw reviewerFailed(
-          `Claude reviewer failed: ${formatClaudeResultError(structuredResult)}`,
-        );
+        const failure = claudeResultFailure(structuredResult);
+        if (failure !== undefined) {
+          throw failure;
+        }
+
+        if (structuredResult.structured_output !== undefined) {
+          // Schema validation happens in core: an invalid payload is repair
+          // material for the shared repair stage, not an adapter concern.
+          return {
+            structured: structuredResult.structured_output,
+            metadata: claudeOutputMetadata({ ...output, captureMode: "native-structured" }),
+          };
+        }
+
+        return buildTextAdapterOutput({
+          text: structuredResult.result ?? "",
+          metadata: claudeOutputMetadata({
+            ...output,
+            captureMode: "text",
+            fallbackReason: "missing_structured_output",
+          }),
+        });
       } catch (error) {
         if (error instanceof DiffwardenError) {
           throw error;
@@ -170,37 +186,25 @@ export function createClaudeAdapter(
         allowedTools: [],
         disallowedTools: claudeDisallowedToolList(),
         permissionMode: "dontAsk",
-        settingSources: [],
-        mcpServers: {},
-        strictMcpConfig: true,
-        persistSession: false,
+        ...claudeIsolationOptions(input.cwd, undefined),
         outputFormat: { type: "json_schema", schema: input.schema },
       };
       if (abortBridge.controller !== undefined) {
         queryOptions.abortController = abortBridge.controller;
       }
-      const env = claudeQueryEnv(input.env, runtime);
-      if (env !== undefined) {
-        queryOptions.env = env;
-      }
+      queryOptions.env = claudeQueryEnv(input.env, runtime);
       if (runtime.executable !== undefined) {
         queryOptions.pathToClaudeCodeExecutable = runtime.executable;
       }
 
       try {
-        let result: ClaudeResultMessage | undefined;
-        for await (const message of query({ prompt: input.prompt, options: queryOptions })) {
-          if (message.type === "assistant" && message.error === "authentication_failed") {
-            throw missingAuth("Claude reviewer authentication failed");
-          }
-          if (isClaudeResultMessage(message)) {
-            result = message;
-          }
-        }
+        const { result } = await collectClaudeRun(
+          query({ prompt: input.prompt, options: queryOptions }),
+        );
         if (result === undefined) {
           throw reviewerFailed("Claude structured query did not return a result");
         }
-        if (result.subtype !== "success") {
+        if (result.subtype !== "success" || result.is_error === true) {
           throw reviewerFailed(
             `Claude structured query failed: ${formatClaudeResultError(result)}`,
           );
@@ -276,23 +280,29 @@ function claudeCatalogEntry(model: ClaudeModelInfo): ModelCatalogEntry {
 
 /**
  * Catalog entries list exactly the diffwarden levels deliverable to the model: the SDK's native
- * levels, plus "off" (delivered as thinking disabled — always available) and "minimal" whenever
- * "low" is advertised (diffwarden maps minimal to native low). Models that declare no effort
- * support narrow to off-only; models with unknown support (no supportsEffort flag) stay
- * un-narrowed.
+ * levels, plus "off" when the model can stop thinking and "minimal" whenever "low" is advertised
+ * (diffwarden maps minimal to native low). Models that declare no effort support narrow to
+ * off-only; models with unknown support (no supportsEffort flag) stay un-narrowed.
  */
 function claudeCatalogEffortLevels(model: ClaudeModelInfo): string[] | undefined {
+  const off = claudeThinkingCanBeOff(model) ? ["off"] : [];
   if (model.supportsEffort === true && model.supportedEffortLevels !== undefined) {
     return [
-      "off",
+      ...off,
       ...(model.supportedEffortLevels.includes("low") ? ["minimal"] : []),
       ...model.supportedEffortLevels,
     ];
   }
   if (model.supportsEffort === false) {
-    return ["off"];
+    return off;
   }
   return undefined;
+}
+
+function claudeThinkingCanBeOff(model: ClaudeModelInfo): boolean {
+  return (
+    model.supportsThinkingOff ?? claudeModelCanDisableThinking(model.resolvedModel ?? model.value)
+  );
 }
 
 async function prepareClaudeAdapter(
@@ -327,13 +337,16 @@ async function prepareClaudeAdapter(
         },
         {
           name: "model",
-          status: "passed",
-          detail: `Claude model is available: ${modelPreflight.model.value}.`,
+          status: modelPreflight.unlistedModels.length === 0 ? "passed" : "warning",
+          detail:
+            modelPreflight.unlistedModels.length === 0
+              ? `Claude model is available: ${modelPreflight.model.value}.`
+              : `Not in the Claude model catalog, passing through unchecked: ${modelPreflight.unlistedModels.join(", ")}.`,
         },
         {
           name: "readonly",
           status: "passed",
-          detail: "Claude SDK is restricted to Read, Grep, and Glob tools.",
+          detail: "Claude SDK is restricted to Read, Grep, and Glob inside the repository.",
         },
       ],
       metadata: sdkPreflightMetadata("claude", {
@@ -417,10 +430,16 @@ type ClaudeQuery = AsyncIterable<ClaudeSdkMessage> & {
 
 type ClaudeModelInfo = {
   value: string;
+  /** Canonical id behind the row, e.g. "claude-sonnet-5-6" for "sonnet". */
+  resolvedModel?: string;
   displayName?: string;
   description?: string;
   supportsEffort?: boolean;
   supportedEffortLevels?: string[];
+  /** Set by findClaudeModel on an id the catalog does not list. */
+  unlisted?: boolean;
+  /** Sent by Claude Code 2.1.357, though missing from SDK 0.3.357's ModelInfo type. */
+  supportsThinkingOff?: boolean;
 };
 
 type ClaudeQueryOptions = {
@@ -433,7 +452,12 @@ type ClaudeQueryOptions = {
   permissionMode?: "default" | "acceptEdits" | "bypassPermissions" | "plan" | "dontAsk" | "auto";
   systemPrompt?: string;
   settingSources?: Array<"user" | "project" | "local">;
+  settings?: NonNullable<Options["settings"]>;
+  settingsDelivery?: NonNullable<Options["settingsDelivery"]>;
+  additionalDirectories?: string[];
+  verbatimPrompts?: boolean;
   mcpServers?: NonNullable<Options["mcpServers"]>;
+  mcpServersDelivery?: NonNullable<Options["mcpServersDelivery"]>;
   strictMcpConfig?: boolean;
   persistSession?: boolean;
   maxTurns?: number;
@@ -459,6 +483,8 @@ async function preflightClaudeModel(options: {
   resolvedEffort?: ClaudeNativeEffort;
   effortDropped?: boolean;
   fallbackModel?: string;
+  /** Requested ids the catalog does not list; they run unchecked. */
+  unlistedModels: string[];
 }> {
   const abortBridge = createAbortBridge(options.input.signal);
   const query = options.query({
@@ -476,7 +502,7 @@ async function preflightClaudeModel(options: {
     }
 
     const models = await query.supportedModels();
-    const model = models.find((candidate) => candidate.value === options.model);
+    const model = findClaudeModel(models, options.model);
     if (model === undefined) {
       throw new DiffwardenError(
         "invalid_model",
@@ -504,9 +530,11 @@ async function preflightClaudeModel(options: {
     }
 
     const requestedFallback = options.input.reviewer.fallbackModel;
+    let requestedFallbackRow: ClaudeModelInfo | undefined;
     let fallbackModel: string | undefined;
     if (requestedFallback !== undefined) {
-      if (!models.some((candidate) => candidate.value === requestedFallback)) {
+      requestedFallbackRow = findClaudeModel(models, requestedFallback);
+      if (requestedFallbackRow === undefined) {
         throw new DiffwardenError(
           "invalid_model",
           `Claude fallback model is not available: ${requestedFallback}`,
@@ -520,6 +548,9 @@ async function preflightClaudeModel(options: {
 
     return {
       model,
+      unlistedModels: [model, requestedFallbackRow].flatMap((row) =>
+        row?.unlisted === true ? [row.value] : [],
+      ),
       ...(resolvedEffort !== undefined ? { resolvedEffort } : {}),
       ...(effortDropped ? { effortDropped: true } : {}),
       ...(fallbackModel !== undefined ? { fallbackModel } : {}),
@@ -540,6 +571,47 @@ async function preflightClaudeModel(options: {
   }
 }
 
+/**
+ * The catalog row for a requested id, carrying that id as its value. Rows are
+ * mostly aliases, so a pinned id usually matches through resolvedModel. The
+ * catalog also omits ids the API still serves: an unlisted claude-* id passes
+ * through as a bare row and Claude Code has the last word on it.
+ */
+function findClaudeModel(models: ClaudeModelInfo[], id: string): ClaudeModelInfo | undefined {
+  const row =
+    models.find((candidate) => candidate.value === id) ??
+    models.find((candidate) => candidate.resolvedModel === id);
+  if (row !== undefined) {
+    return { ...row, value: id };
+  }
+  return /^claude-/i.test(id) ? { value: id, unlisted: true } : undefined;
+}
+
+/**
+ * Shared by every query, so none can miss one: no user, project, or MCP
+ * configuration, no transcript, reads confined to the repository, and prompt
+ * text (which quotes the diff) sent without expanding `@path` or `/command`.
+ */
+function claudeIsolationOptions(
+  cwd: string,
+  repoRoot: string | undefined,
+): Partial<ClaudeQueryOptions> {
+  const additionalDirectories = claudeAdditionalDirectories(cwd, repoRoot);
+  return {
+    settingSources: [],
+    settings: claudeReviewSettings,
+    // argv works with every Claude Code version, and nothing sent here is secret.
+    // The SDK's "initialize" deliveries need a local Claude Code of 2.1.327 or newer.
+    settingsDelivery: "argv",
+    mcpServersDelivery: "argv",
+    ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
+    verbatimPrompts: true,
+    mcpServers: {},
+    strictMcpConfig: true,
+    persistSession: false,
+  };
+}
+
 function buildClaudeModelPreflightOptions(
   input: ReviewAdapterPreflightInput,
   runtime: ClaudeRuntime,
@@ -551,20 +623,14 @@ function buildClaudeModelPreflightOptions(
     allowedTools: claudeReviewToolList(),
     disallowedTools: claudeDisallowedToolList(),
     permissionMode: "dontAsk",
-    settingSources: [],
-    mcpServers: {},
-    strictMcpConfig: true,
-    persistSession: false,
+    ...claudeIsolationOptions(input.cwd, input.repoRoot),
   };
 
   if (abortController !== undefined) {
     queryOptions.abortController = abortController;
   }
 
-  const env = claudeQueryEnv(input.env, runtime);
-  if (env !== undefined) {
-    queryOptions.env = env;
-  }
+  queryOptions.env = claudeQueryEnv(input.env, runtime);
 
   if (runtime.executable !== undefined) {
     queryOptions.pathToClaudeCodeExecutable = runtime.executable;
@@ -579,8 +645,15 @@ function resolveClaudeModelEffort(
   model: ClaudeModelInfo,
   requestedEffort: string | undefined,
 ): ClaudeNativeEffort | undefined {
-  if (requestedEffort === undefined || requestedEffort === "off") {
+  if (requestedEffort === undefined) {
     return undefined;
+  }
+  if (requestedEffort === "off" && claudeThinkingCanBeOff(model)) {
+    return undefined;
+  }
+
+  if (model.unlisted === true) {
+    return claudeNativeEffort(requestedEffort);
   }
 
   if (model.supportsEffort !== true) {
@@ -611,6 +684,17 @@ function resolveClaudeModelEffort(
     `Claude model ${model.value} does not support effort: ${nativeEffort}`,
     2,
   );
+}
+
+/** Effort for a run that skipped preflight, so has no catalog row to judge by. */
+function claudeUncataloguedEffort(
+  reviewer: ReviewAdapterInput["reviewer"],
+): ClaudeNativeEffort | undefined {
+  return reviewer.effort === undefined ||
+    (reviewer.effort === "off" &&
+      claudeModelCanDisableThinking(reviewer.model ?? defaultClaudeModel))
+    ? undefined
+    : claudeNativeEffort(reviewer.effort);
 }
 
 type ClaudeRuntime =
@@ -657,20 +741,40 @@ type ClaudeSdkMessage =
       [key: string]: unknown;
     };
 
-type ClaudeResultMessage = {
-  type: "result";
-  subtype: string;
-  result?: string;
-  structured_output?: unknown;
-  duration_ms?: number;
-  total_cost_usd?: number;
-  session_id?: string;
-  modelUsage?: Record<string, unknown>;
-  errors?: string[];
-};
+/**
+ * Drains a query. The SDK yields a failed run's result message and then throws
+ * "Claude Code returned an error result: ..." (sdk.mjs 0.3.357, Query.readMessages).
+ * The result says more than that error does, so it wins.
+ */
+async function collectClaudeRun(
+  messages: AsyncIterable<ClaudeSdkMessage>,
+  onMessage?: (message: ClaudeSdkMessage) => void,
+): Promise<ClaudeRunObservation> {
+  const observation = createClaudeRunObservation();
+  try {
+    for await (const message of messages) {
+      onMessage?.(message);
+      const stop = observeClaudeMessage(observation, message);
+      if (stop !== undefined) {
+        throw stop;
+      }
+    }
+  } catch (error) {
+    const result = observation.result;
+    if (
+      error instanceof DiffwardenError ||
+      result === undefined ||
+      claudeResultFailure(result) === undefined
+    ) {
+      throw error;
+    }
+  }
+  return observation;
+}
 
-async function runClaudeQuery(options: RunClaudeQueryInput): Promise<ClaudeResultMessage> {
-  let result: ClaudeResultMessage | undefined;
+async function runClaudeQuery(
+  options: RunClaudeQueryInput,
+): Promise<{ result: ClaudeResultMessage; observation: ClaudeRunObservation }> {
   const abortBridge = createAbortBridge(options.input.signal);
   const queryOptions = buildClaudeQueryOptions(options, abortBridge.controller);
   // Event summaries deliberately feed both the live debug events and the
@@ -681,37 +785,18 @@ async function runClaudeQuery(options: RunClaudeQueryInput): Promise<ClaudeResul
   const activity = activitySinkFromDebugOutput("claude-sdk", options.input.debugOutput);
 
   try {
-    for await (const message of options.query({
-      prompt: options.input.prompt,
-      options: queryOptions,
-    })) {
-      activity?.event(message);
-      if (message.type === "assistant" && message.error === "authentication_failed") {
-        throw missingAuth("Claude reviewer authentication failed");
-      }
-
-      if (isClaudeResultMessage(message)) {
-        result = message;
-      }
+    const observation = await collectClaudeRun(
+      options.query({ prompt: options.input.prompt, options: queryOptions }),
+      (message) => activity?.event(message),
+    );
+    if (observation.result === undefined) {
+      throw reviewerFailed("Claude reviewer did not return a result");
     }
+    return { result: observation.result, observation };
   } finally {
     activity?.end();
     abortBridge.dispose();
   }
-
-  if (!result) {
-    throw reviewerFailed("Claude reviewer did not return a result");
-  }
-
-  // Budget exhaustion gets its own message so the failure names the limit
-  // the user configured instead of a generic non-success error.
-  if (result.subtype === "error_max_budget_usd") {
-    throw reviewerFailed(
-      "Claude reviewer stopped: the configured maxBudgetUsd was exhausted before the review completed",
-    );
-  }
-
-  return result;
 }
 
 function buildClaudeQueryOptions(
@@ -730,10 +815,7 @@ function buildClaudeQueryOptions(
     allowedTools: claudeReviewToolList(),
     disallowedTools: claudeDisallowedToolList(),
     permissionMode: "dontAsk",
-    settingSources: [],
-    mcpServers: {},
-    strictMcpConfig: true,
-    persistSession: false,
+    ...claudeIsolationOptions(options.input.cwd, options.input.target.repo_root),
     ...(options.effortDropped === true
       ? {}
       : claudeQueryEffortOptions(options.input.reviewer.effort, options.resolvedEffort)),
@@ -757,10 +839,7 @@ function buildClaudeQueryOptions(
     };
   }
 
-  const env = claudeQueryEnv(options.input.env, options.runtime);
-  if (env !== undefined) {
-    queryOptions.env = env;
-  }
+  queryOptions.env = claudeQueryEnv(options.input.env, options.runtime);
 
   if (options.runtime.executable !== undefined) {
     queryOptions.pathToClaudeCodeExecutable = options.runtime.executable;
@@ -792,28 +871,10 @@ function createAbortBridge(signal: AbortSignal | undefined): {
   };
 }
 
-function buildClaudeTextOutput(options: {
-  input: ReviewAdapterInput;
-  result: ClaudeResultMessage;
-  runtime: ClaudeRuntime;
-  resolvedEffort?: ClaudeNativeEffort | undefined;
-  effortDropped?: boolean | undefined;
-  fallbackModel?: string | undefined;
-  fallbackReason: string;
-}): ReviewAdapterOutput {
-  if (options.result.subtype !== "success") {
-    throw reviewerFailed(`Claude reviewer failed: ${formatClaudeResultError(options.result)}`);
-  }
-
-  return buildTextAdapterOutput({
-    text: options.result.result ?? "",
-    metadata: claudeOutputMetadata({ ...options, captureMode: "text" }),
-  });
-}
-
 function claudeOutputMetadata(options: {
   input: ReviewAdapterInput;
   result: ClaudeResultMessage;
+  observation: ClaudeRunObservation;
   runtime: ClaudeRuntime;
   resolvedEffort?: ClaudeNativeEffort | undefined;
   effortDropped?: boolean | undefined;
@@ -822,7 +883,7 @@ function claudeOutputMetadata(options: {
   fallbackReason?: string;
 }): NonNullable<ReviewAdapterOutput["metadata"]> {
   const model = options.input.reviewer.model ?? defaultClaudeModel;
-  const metadata = sdkOutputMetadata("claude", {
+  const configured = sdkOutputMetadata("claude", {
     captureMode: options.captureMode,
     // Debug capture is pure observation on the SDK transport, so the flag is
     // keyed on the opt-in itself (no streaming gate: nothing about the
@@ -834,7 +895,13 @@ function claudeOutputMetadata(options: {
     ...claudeEffortMetadata(options.input.reviewer, options.resolvedEffort, options.effortDropped),
     ...(options.input.systemPrompt !== undefined ? { systemPromptMode: "system-prompt" } : {}),
     ...claudeFallbackModelMetadata(options.input.reviewer, options.fallbackModel),
-    ...claudeFallbackUsageMetadata(options.fallbackModel, model, options.result),
+    ...claudeFallbackUsageMetadata(
+      options.fallbackModel,
+      model,
+      options.observation.answeredBy.length > 0
+        ? options.observation.answeredBy
+        : options.result.modelUsage && Object.keys(options.result.modelUsage),
+    ),
     ...claudeRunLimitMetadata(options.input.reviewer),
     durationMs: options.result.duration_ms,
     totalCostUsd: options.result.total_cost_usd,
@@ -845,6 +912,10 @@ function claudeOutputMetadata(options: {
     subscriptionType: options.runtime.subscriptionType,
     executable: options.runtime.executable,
   });
+  const metadata = mergeResolutionMetadataRecords(
+    configured,
+    claudeRanModelMetadata(options.observation),
+  );
 
   if (options.fallbackReason !== undefined) {
     return {
@@ -868,31 +939,6 @@ function claudeModelResolutionMetadata(
   });
 }
 
-function buildClaudeOutput(options: {
-  input: ReviewAdapterInput;
-  result: ClaudeResultMessage;
-  runtime: ClaudeRuntime;
-  resolvedEffort?: ClaudeNativeEffort | undefined;
-  effortDropped?: boolean | undefined;
-  fallbackModel?: string | undefined;
-  captureMode: "native-structured" | "text";
-  structured?: unknown;
-  text?: string;
-  fallbackReason?: string;
-}): ReviewAdapterOutput {
-  const metadata = claudeOutputMetadata(options);
-
-  if (options.structured !== undefined) {
-    // Passed through unvalidated: core owns schema validation and repair.
-    return { structured: options.structured, metadata };
-  }
-
-  return buildTextAdapterOutput({
-    text: options.text,
-    metadata,
-  });
-}
-
 function claudeQueryEffortOptions(
   effort: string | undefined,
   modelResolvedEffort?: ClaudeNativeEffort,
@@ -901,7 +947,7 @@ function claudeQueryEffortOptions(
     return {};
   }
 
-  if (effort === "off") {
+  if (effort === "off" && modelResolvedEffort === undefined) {
     return {
       thinking: { type: "disabled" },
     };
@@ -929,7 +975,7 @@ function claudeEffortMetadata(
     };
   }
   const resolvedEffort =
-    effort === "off" ? "off" : (modelResolvedEffort ?? claudeNativeEffort(effort));
+    modelResolvedEffort ?? (effort === "off" ? "off" : claudeNativeEffort(effort));
 
   return {
     effort: resolvedEffort,
@@ -941,6 +987,7 @@ function claudeEffortMetadata(
           ? "adapter-selection"
           : (reviewer.effortSource ?? "requested"),
     }),
+    ...(effort === "off" && resolvedEffort !== "off" ? { thinkingOff: "model-unsupported" } : {}),
   };
 }
 
@@ -989,9 +1036,9 @@ function claudeFallbackModelMetadata(
 function claudeFallbackUsageMetadata(
   fallbackModel: string | undefined,
   primaryModel: string,
-  result: ClaudeResultMessage,
+  ranModels: string[] | undefined,
 ): Record<string, string> {
-  if (fallbackModel === undefined || result.modelUsage === undefined) {
+  if (fallbackModel === undefined || ranModels === undefined) {
     return {};
   }
   const fallbackFamily = claudeModelFamily(fallbackModel);
@@ -999,9 +1046,7 @@ function claudeFallbackUsageMetadata(
   if (fallbackFamily === undefined || fallbackFamily === primaryFamily) {
     return {};
   }
-  const used = Object.keys(result.modelUsage).some(
-    (model) => claudeModelFamily(model) === fallbackFamily,
-  );
+  const used = ranModels.some((model) => claudeModelFamily(model) === fallbackFamily);
   return { fallbackModelUsed: used ? "true" : "false" };
 }
 
@@ -1017,7 +1062,8 @@ function claudeRunLimitMetadata(
 }
 
 function claudeNativeEffort(effort: string): ClaudeNativeEffort {
-  if (effort === "minimal" || effort === "low") {
+  // "off" reaches here only for models that cannot stop thinking.
+  if (effort === "off" || effort === "minimal" || effort === "low") {
     return "low";
   }
 
@@ -1119,11 +1165,15 @@ export async function assertClaudeExecutableSupportsReviewPolicy(
   requiredFlags: readonly string[] = claudeSdkReviewPolicyCliFlags,
 ): Promise<string> {
   let stdout: string;
+  let version: string;
   try {
-    ({ stdout } = await execCliFile(executable, ["--help"], {
-      ...(env !== undefined ? { env } : {}),
-      timeout: 5_000,
-    }));
+    const options = { ...(env !== undefined ? { env } : {}), timeout: 5_000 };
+    const [help, versionOutput] = await Promise.all([
+      execCliFile(executable, ["--help"], options),
+      execCliFile(executable, ["--version"], options),
+    ]);
+    stdout = help.stdout;
+    version = versionOutput.stdout.trim();
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     throw missingRequirement(`Claude executable policy preflight failed: ${detail}`);
@@ -1136,7 +1186,23 @@ export async function assertClaudeExecutableSupportsReviewPolicy(
     );
   }
 
+  if (!claudeVersionSupportsReviewPolicy(version)) {
+    throw missingRequirement(
+      `Claude executable is too old to confine a review to the repository: found ${version || "no version"}, need ${claudeMinimumVersion} or newer. Upgrade Claude Code or use sdkOptions.authMode "api-key".`,
+    );
+  }
+
   return stdout;
+}
+
+function claudeVersionSupportsReviewPolicy(version: string): boolean {
+  const found = /^(\d+)\.(\d+)\.(\d+)/.exec(version)?.slice(1).map(Number);
+  if (found === undefined) {
+    return false;
+  }
+  const minimum = claudeMinimumVersion.split(".").map(Number);
+  const index = found.findIndex((part, position) => part !== minimum[position]);
+  return index === -1 || (found[index] ?? 0) > (minimum[index] ?? 0);
 }
 
 /**
@@ -1191,20 +1257,15 @@ function withoutAnthropicApiCredentials(env: NodeJS.ProcessEnv | undefined): Nod
 function claudeQueryEnv(
   inputEnv: NodeJS.ProcessEnv | undefined,
   runtime: ClaudeRuntime,
-): NodeJS.ProcessEnv | undefined {
-  if (runtime.authMode === "claude-code") {
-    return runtime.env;
-  }
-
-  return inputEnv;
+): NodeJS.ProcessEnv {
+  // The SDK replaces the child environment with this value, never merges it.
+  const env = runtime.authMode === "claude-code" ? runtime.env : (inputEnv ?? process.env);
+  return { ...env, ...claudeReviewEnv };
 }
 
-export function claudeCliEnv(runtime: ClaudeRuntime): NodeJS.ProcessEnv | undefined {
-  if (runtime.authMode === "api-key") {
-    return undefined;
-  }
-
-  return runtime.env;
+/** Merged over the reviewer environment by runCli. */
+export function claudeCliEnv(runtime: ClaudeRuntime): NodeJS.ProcessEnv {
+  return { ...(runtime.authMode === "claude-code" ? runtime.env : {}), ...claudeReviewEnv };
 }
 
 function claudeAuthPreference(
@@ -1251,18 +1312,6 @@ function claudeCodeAuthDetail(
   const subscription =
     runtime.subscriptionType === undefined ? "" : ` (${runtime.subscriptionType} subscription)`;
   return `Claude Code executable reports authenticated local auth${subscription}.`;
-}
-
-function isClaudeResultMessage(message: ClaudeSdkMessage): message is ClaudeResultMessage {
-  return message.type === "result" && "subtype" in message && typeof message.subtype === "string";
-}
-
-function formatClaudeResultError(result: ClaudeResultMessage): string {
-  if (result.errors?.length) {
-    return result.errors.join("; ");
-  }
-
-  return result.subtype;
 }
 
 function isClaudeAuthenticationErrorDetail(detail: string): boolean {

@@ -80,10 +80,10 @@ describe("reviewerCapabilities", () => {
       }),
     ).toEqual([]);
 
-    // The Claude CLI has no --max-turns flag.
+    // The Claude CLI accepts --max-turns, though its --help omits the flag.
     expect(
       reviewerLimitCapabilityErrors({ sdk: "claude", transport: "cli", maxTurns: 40 }),
-    ).toEqual(["claude cli transport does not support maxTurns"]);
+    ).toEqual([]);
 
     for (const sdk of expectedReviewerSdks) {
       if (sdk === "claude") {

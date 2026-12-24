@@ -166,7 +166,8 @@ const reviewerCapabilityDefinitions = {
         supportsSystemPrompt: true,
         systemPromptTools: claudeReviewTools,
         supportsFallbackModel: true,
-        // The Claude CLI exposes --max-budget-usd but no --max-turns flag.
+        // --max-turns works but is missing from `claude --help`.
+        supportsMaxTurns: true,
         supportsMaxBudgetUsd: true,
         captureMode: "native-structured",
         readonlyCapability: "tool-restricted",

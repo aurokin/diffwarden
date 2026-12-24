@@ -9,7 +9,10 @@ import {
   reviewerCapabilities,
   reviewerSdkValues,
 } from "../src/adapters/capabilities.js";
-import { claudeCliReviewPolicyCliFlags } from "../src/adapters/claude-tool-policy.js";
+import {
+  claudeCliReviewPolicyCliFlags,
+  claudeMinimumVersion,
+} from "../src/adapters/claude-tool-policy.js";
 import { createCliAdapter } from "../src/adapters/cli.js";
 import { copilotCliReviewPolicyCliFlags } from "../src/adapters/copilot-tool-policy.js";
 import {
@@ -187,6 +190,10 @@ for arg in "$@"; do
     printf '%s' ${JSON.stringify(
       JSON.stringify([...droidCliReviewAllowedTools].map((id) => ({ id, currentlyAllowed: true }))),
     )}
+    exit 0
+  fi
+  if [ "$executable" = "claude" ] && [ "$arg" = "--version" ]; then
+    printf '%s' '${claudeMinimumVersion} (Claude Code)'
     exit 0
   fi
   if [ "$executable" = "agy" ] && [ "$arg" = "--version" ]; then
