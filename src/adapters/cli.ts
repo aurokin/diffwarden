@@ -25,6 +25,7 @@ import { resolveExecutable, runCli, trimForMetadata } from "./cli-process.js";
 import { cliSpecs } from "./cli-specs.js";
 import { createCliStreamChunkParser } from "./cli-stream.js";
 import type { CliEngine, CliInvocation, CliRunResult } from "./cli-types.js";
+import { applyCodexExecFlags, codexExecFlagSupport } from "./codex-exec-flags.js";
 import { codexCliWebSearchPolicy, codexWebSearchMetadata } from "./codex-options.js";
 import {
   copilotCliReviewPolicyCliFlags,
@@ -163,6 +164,9 @@ export function createCliAdapter(engine: CliEngine): ReviewAdapter {
             input,
           );
           await prepareClaudeCliInvocation(invocation, input, preparedPolicyCheck);
+        }
+        if (engine === "codex") {
+          await prepareCodexCliInvocation(invocation, input);
         }
         if (engine === "cursor") {
           await prepareCursorCliInvocation(invocation, input);
@@ -776,6 +780,18 @@ function isNodeErrorWithCode(error: unknown, code: string): boolean {
     error !== null &&
     "code" in error &&
     (error as { code?: unknown }).code === code
+  );
+}
+
+async function prepareCodexCliInvocation(
+  invocation: CliInvocation,
+  input: ReviewAdapterInput,
+): Promise<void> {
+  const env = cliInvocationEnv(invocation, input);
+  invocation.resolvedExecutable ??= await resolveExecutable(invocation.executable, env);
+  invocation.args = applyCodexExecFlags(
+    invocation.args,
+    await codexExecFlagSupport(invocation.resolvedExecutable, env),
   );
 }
 

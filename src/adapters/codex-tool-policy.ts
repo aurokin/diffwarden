@@ -79,6 +79,12 @@ export const codexReviewConfigOverrides: readonly string[] = Object.entries(
   codexReviewHomeConfig,
 ).map(([key, value]) => `${key}=${JSON.stringify(value)}`);
 
+/** `-c` settings that newer `codex exec` builds replaced with dedicated flags. */
+export const codexExecReplacementFlags = [
+  { key: "web_search", flag: "--web-search" },
+  { key: "model_reasoning_effort", flag: "--effort" },
+] as const;
+
 export const codexNativeReviewOutput = "rendered-text";
 export const codexNativeReviewStructuredFindings = false;
 export const codexNativeReviewEffectiveWebSearchReason = "codex-native-review-disables-web-search";

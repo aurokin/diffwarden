@@ -977,6 +977,33 @@ describe("createCliAdapter", () => {
     });
   });
 
+  it.each([
+    {
+      name: "uses dedicated Codex exec flags when the CLI has them",
+      help: "--web-search <MODE> --effort <LEVEL>",
+      expected: ["exec", "--web-search", "disabled", "--effort", "high", "--json"],
+    },
+    {
+      name: "keeps the -c form for Codex CLIs without the flags",
+      help: "--sandbox --json",
+      expected: ["-c", 'web_search="disabled"', "-c", 'model_reasoning_effort="high"', "exec"],
+    },
+  ])("$name, probing once", async ({ help, expected }) => {
+    const harness = createHarness("codex");
+    const adapter = createCliAdapter("codex");
+    const input = createInput(
+      createReviewer("codex", harness.executable, { effort: "high" }),
+      harness,
+    );
+    const env = { ...harness.env, DIFFWARDEN_FAKE_CODEX_HELP: help };
+
+    await Promise.all([adapter.run({ ...input, env }), adapter.run({ ...input, env })]);
+
+    expect(harness.readInvocation().args.slice(0, expected.length)).toEqual(expected);
+    const probes = readFileSync(`${harness.env.DIFFWARDEN_INVOCATION_PATH}.help`, "utf8");
+    expect(probes).toBe("exec --help\n");
+  });
+
   it("prefers provider-observed CLI metadata over deterministic request metadata", async () => {
     const harness = createHarness("codex");
     const adapter = createCliAdapter("codex");
@@ -2663,6 +2690,12 @@ if (engine === "claude" && process.argv.includes("--help")) {
   } else {
     process.stdout.write(${JSON.stringify(claudeCliReviewPolicyCliFlags.join(" "))});
   }
+  process.exit(0);
+}
+if (engine === "codex" && process.argv.includes("--help")) {
+  // Exit before the review branch: without --output-last-message it would write to argv[0].
+  fs.appendFileSync(invocationPath + ".help", process.argv.slice(2).join(" ") + "\\n");
+  process.stdout.write(process.env.DIFFWARDEN_FAKE_CODEX_HELP ?? "--sandbox --json");
   process.exit(0);
 }
 if (engine === "gemini" && process.argv.includes("--help")) {
