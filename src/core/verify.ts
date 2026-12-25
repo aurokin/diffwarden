@@ -1,4 +1,5 @@
 import path from "node:path";
+import { isPathInside, realpathOrResolve } from "../adapters/workspace-paths.js";
 import { fencedBlock, renderTarget } from "./prompt.js";
 import type {
   ReviewArtifactFinding,
@@ -23,6 +24,8 @@ export type VerificationCandidate = {
   /** Label used in the prompt and echoed in the verdict. */
   label: string;
   finding: ReviewArtifactFinding;
+  /** Real file the finding cites; see `citedRepoFile`. */
+  file: string;
 };
 
 export type VerificationAssignment = {
@@ -31,14 +34,34 @@ export type VerificationAssignment = {
 };
 
 /**
+ * The file a cited path really leads to, spelled from the repository root, or undefined when it
+ * leaves the repository or cannot be resolved. Verifiers are sent this path, so the file that was
+ * checked is the file they open.
+ */
+export async function citedRepoFile(
+  repoRoot: string,
+  citedPath: string,
+): Promise<string | undefined> {
+  // Joining by hand keeps "link/.." intact: path.resolve would drop it without following the link.
+  const cited = path.isAbsolute(citedPath) ? citedPath : `${repoRoot}${path.sep}${citedPath}`;
+  try {
+    const [root, file] = await Promise.all([realpathOrResolve(repoRoot), realpathOrResolve(cited)]);
+    return isPathInside(root, file) ? path.join(repoRoot, path.relative(root, file)) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Give each finding to a reviewer that did not report it, spreading the load. A finding every
  * available reviewer reported, or one from a single-reviewer run, goes back to a fresh session of
- * a reviewer that reported it. Findings listed in `skip` are left unassigned.
+ * a reviewer that reported it. `files` holds each finding's `citedRepoFile`; findings without one
+ * are left unassigned.
  */
 export function assignVerifiers(
   findings: readonly ReviewArtifactFinding[],
   reviewerIds: readonly string[],
-  skip: ReadonlySet<number> = new Set(),
+  files: readonly (string | undefined)[],
 ): VerificationAssignment[] {
   const assignments = new Map<string, VerificationCandidate[]>(
     reviewerIds.map((reviewerId) => [reviewerId, []]),
@@ -46,7 +69,8 @@ export function assignVerifiers(
   const load = (reviewerId: string): number => assignments.get(reviewerId)?.length ?? 0;
 
   findings.forEach((finding, index) => {
-    if (skip.has(index)) {
+    const file = files[index];
+    if (file === undefined) {
       return;
     }
     const independent = reviewerIds.filter(
@@ -58,7 +82,7 @@ export function assignVerifiers(
       return;
     }
     const chosen = rest.reduce((best, id) => (load(id) < load(best) ? id : best), first);
-    assignments.get(chosen)?.push({ index, label: `F${index + 1}`, finding });
+    assignments.get(chosen)?.push({ index, label: `F${index + 1}`, finding, file });
   });
 
   return [...assignments]
@@ -139,42 +163,53 @@ function promptCandidate(candidate: VerificationCandidate): Record<string, unkno
     title,
     body,
     ...(priority !== undefined ? { priority } : {}),
-    code_location,
+    code_location: { ...code_location, absolute_file_path: candidate.file },
   };
 }
 
 const verdictPattern = /^\W*(F\d+)\W+(confirmed|rejected|unsure)\W*$/i;
+const candidateIdPattern = /^\W*(F\d+)\b/i;
 
 /** The verifier copies the location, so a different one means it mixed up the candidate ids. */
-function citesCandidate(
+async function citesCandidate(
   entry: ReviewResult["findings"][number],
   candidate: VerificationCandidate,
-): boolean {
-  const [cited, expected] = [entry.code_location, candidate.finding.code_location];
+  repoRoot: string,
+): Promise<boolean> {
+  const cited = entry.code_location;
+  const expected = candidate.finding.code_location.line_range;
   return (
-    path.normalize(cited.absolute_file_path) === path.normalize(expected.absolute_file_path) &&
-    cited.line_range.start === expected.line_range.start
+    cited.line_range.start === expected.start &&
+    cited.line_range.end === expected.end &&
+    (await citedRepoFile(repoRoot, cited.absolute_file_path)) === candidate.file
   );
 }
 
-/** Read one verdict per candidate; missing or contradictory verdicts come back unverified. */
-export function readVerdicts(
+/** Read one verdict per candidate; missing, unclear, or contradictory ones come back unverified. */
+export async function readVerdicts(
   result: Pick<ReviewResult, "findings">,
   assignment: VerificationAssignment,
-): Map<number, ReviewFindingVerification> {
+  repoRoot: string,
+): Promise<Map<number, ReviewFindingVerification>> {
   const verdicts = new Map<number, ReviewFindingVerification>();
   for (const candidate of assignment.candidates) {
-    const matches = result.findings.flatMap((entry) => {
-      const match = verdictPattern.exec(entry.title);
-      return match?.[1]?.toUpperCase() === candidate.label
-        ? [{ word: match[2]?.toLowerCase(), entry }]
-        : [];
-    });
+    const matches = result.findings
+      .filter(
+        (entry) => candidateIdPattern.exec(entry.title)?.[1]?.toUpperCase() === candidate.label,
+      )
+      .map((entry) => ({ word: verdictPattern.exec(entry.title)?.[2]?.toLowerCase(), entry }));
     const [first] = matches;
     if (first === undefined) {
       verdicts.set(
         candidate.index,
         unverified(assignment.reviewerId, "The verifier returned no verdict for this finding."),
+      );
+      continue;
+    }
+    if (matches.some((match) => match.word === undefined)) {
+      verdicts.set(
+        candidate.index,
+        unverified(assignment.reviewerId, "The verifier's verdict is unclear."),
       );
       continue;
     }
@@ -185,7 +220,10 @@ export function readVerdicts(
       );
       continue;
     }
-    if (!matches.every((match) => citesCandidate(match.entry, candidate))) {
+    const cited = await Promise.all(
+      matches.map((match) => citesCandidate(match.entry, candidate, repoRoot)),
+    );
+    if (cited.includes(false)) {
       verdicts.set(
         candidate.index,
         unverified(assignment.reviewerId, "The verifier's verdict cites a different location."),

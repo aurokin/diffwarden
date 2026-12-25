@@ -175,7 +175,7 @@ object, and the artifact's `verification` array records each verifier run and it
 reports list the combined findings with their verdicts as `verified_findings`.
 
 A finding stays unverified when the verdict is unclear, gives no reason for a rejection, or cites a
-different location. Findings that point outside the repository are never sent to a verifier.
+different file or line range. Findings that point outside the repository are never sent to a verifier.
 
 ## CI Gating
 

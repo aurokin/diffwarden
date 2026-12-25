@@ -1,4 +1,3 @@
-import path from "node:path";
 import { reviewerSystemPromptSupport } from "../adapters/capabilities.js";
 import { claudeAdapter } from "../adapters/claude.js";
 import { createCliAdapter } from "../adapters/cli.js";
@@ -13,7 +12,6 @@ import type {
   ReviewAdapterPrepareResult,
   ReviewReviewerConfig,
 } from "../adapters/types.js";
-import { pathIsInsideReviewWorkspace } from "../adapters/workspace-paths.js";
 import type { DiffwardenConfig } from "./config.js";
 import { createDebugOutputRecorder, type DebugOutputRecorder } from "./debug-output.js";
 import { parseChangedLineRanges } from "./diff.js";
@@ -40,7 +38,6 @@ import { type ReviewerOverrideSource, resolveReviewerConfigs } from "./reviewer.
 import type {
   ParseMode,
   ReviewArtifact,
-  ReviewArtifactFinding,
   ReviewArtifactResult,
   ReviewBatchArtifact,
   ReviewBatchArtifactResult,
@@ -58,6 +55,7 @@ import { validateReviewResult } from "./validate.js";
 import {
   assignVerifiers,
   buildVerificationPrompt,
+  citedRepoFile,
   countVerdicts,
   mergeVerifications,
   readVerdicts,
@@ -681,11 +679,14 @@ async function* verificationPhase(params: {
     }
   });
 
-  const outside = await findingsOutsideRepo(
-    artifact.result.findings,
-    options.resolved.target.repo_root,
+  // A verifier reads the cited file, so a finding must not send it elsewhere on the machine.
+  const files = await Promise.all(
+    artifact.result.findings.map((finding) =>
+      citedRepoFile(options.resolved.target.repo_root, finding.code_location.absolute_file_path),
+    ),
   );
-  const assignments = assignVerifiers(artifact.result.findings, [...verifiers.keys()], outside);
+  const outside = files.filter((file) => file === undefined).length;
+  const assignments = assignVerifiers(artifact.result.findings, [...verifiers.keys()], files);
   for (const assignment of assignments) {
     yield event({
       type: "verification_started",
@@ -731,8 +732,8 @@ async function* verificationPhase(params: {
             `Verification by ${run.reviewer_id} failed, so ${run.finding_count} finding(s) stay unverified: ${run.error.message}`,
           ],
     ),
-    ...(outside.size > 0
-      ? [`${outside.size} finding(s) point outside the repository and were not verified.`]
+    ...(outside > 0
+      ? [`${outside} finding(s) point outside the repository and were not verified.`]
       : []),
     ...(findings.every((finding) => finding.verification?.status === "rejected")
       ? ["Verification rejected every finding. The overall verdict is still the reviewers' own."]
@@ -746,22 +747,6 @@ async function* verificationPhase(params: {
     ...(warnings.length > 0 ? { warnings } : {}),
     timing_ms: Date.now() - start,
   };
-}
-
-/** A verifier reads the cited file, so a finding must not send it elsewhere on the machine. */
-async function findingsOutsideRepo(
-  findings: readonly ReviewArtifactFinding[],
-  repoRoot: string,
-): Promise<Set<number>> {
-  const outside = new Set<number>();
-  for (const [index, { code_location }] of findings.entries()) {
-    const file = path.resolve(repoRoot, code_location.absolute_file_path);
-    // A path that cannot be resolved, such as one that runs through a file, is not trusted either.
-    if (!(await pathIsInsideReviewWorkspace([repoRoot], file).catch(() => false))) {
-      outside.add(index);
-    }
-  }
-  return outside;
 }
 
 async function runVerifier(params: {
@@ -817,7 +802,7 @@ async function runVerifier(params: {
         ...spent,
         timing_ms: Date.now() - started,
       },
-      verdicts: readVerdicts(parsed.result, assignment),
+      verdicts: await readVerdicts(parsed.result, assignment, options.resolved.target.repo_root),
     };
   } catch (error) {
     const failure = reviewerError(error);
