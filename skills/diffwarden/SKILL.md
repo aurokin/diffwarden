@@ -45,6 +45,9 @@ npx skills add aurokin/diffwarden --global --skill diffwarden --agent codex clau
    - Prefer the configured default reviewer set unless the user specifies reviewers or a
      different set. Passing no reviewer flags uses `defaultReviewerSet` when config defines
      it; use `--reviewer-set <name|count>` when you need an explicit set.
+   - If the default reviewer is out of usage or unavailable, or you want a second opinion,
+     pass another enabled reviewer from `diffwarden reviewers list` with `--reviewer <id>`,
+     and tell the user which one you used.
    - If neither is available, explain that Diffwarden needs an explicit reviewer, a reviewer
      set, or a config-defined `defaultReviewerSet`. You may run `diffwarden reviewers discover`
      to show which engines this host could run; it is read-only and spends no model budget. Do
