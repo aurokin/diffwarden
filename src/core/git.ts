@@ -205,9 +205,11 @@ async function resolveBaseComparisonRef(
   }
   // A branch with its own commits that tracks another one, as `git checkout -b topic origin/main`
   // sets up, is its own base: the upstream lacks those commits.
+  // When the other branch already contains HEAD, comparing with it would review nothing.
   if (
     !upstream.endsWith(`/${branch}`) &&
-    (await tryGit(git, repoRoot, ["merge-base", "--is-ancestor", branch, upstream])) === undefined
+    (!(await isAncestor(repoRoot, branch, upstream, git)) ||
+      (await isAncestor(repoRoot, "HEAD", upstream, git)))
   ) {
     return branch;
   }
@@ -220,10 +222,17 @@ async function resolveBaseComparisonRef(
   if (!localBase) {
     return upstream;
   }
-  const upstreamIsOlder =
-    (await tryGit(git, repoRoot, ["merge-base", "--is-ancestor", upstreamBase, localBase])) !==
-    undefined;
-  return upstreamIsOlder ? branch : upstream;
+  return (await isAncestor(repoRoot, upstreamBase, localBase, git)) ? branch : upstream;
+}
+
+async function isAncestor(
+  repoRoot: string,
+  ancestor: string,
+  descendant: string,
+  git: GitRunner,
+): Promise<boolean> {
+  const args = ["merge-base", "--is-ancestor", ancestor, descendant];
+  return (await tryGit(git, repoRoot, args)) !== undefined;
 }
 
 async function refExists(repoRoot: string, ref: string, git: GitRunner): Promise<boolean> {
@@ -376,14 +385,10 @@ function binaryFileNames(names: string): string[] {
   const deleted = names.replace(/ and \/dev\/null$/, "");
   const same = /^("?)a\/(.+)\1 and \1b\/\2\1$/.exec(names)?.[2];
   const sides =
-    same !== undefined
-      ? [same]
-      : created !== names
-        ? [created]
-        : deleted !== names
-          ? [deleted]
-          : names.split(/ and (?="?b\/)/);
-  return sides.map((name) => name.replace(/^("?)[ab]\/(.*)\1$/, "$2"));
+    created !== names ? [created] : deleted !== names ? [deleted] : names.split(/ and (?="?b\/)/);
+  return same !== undefined
+    ? [same]
+    : sides.map((name) => name.replace(/^("?)[ab]\/(.*)\1$/, "$2"));
 }
 
 function fileListWarning(message: string, names: readonly string[]): string[] {

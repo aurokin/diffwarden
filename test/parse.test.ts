@@ -155,15 +155,23 @@ describe("parseReviewOutput", () => {
     expect(parsed.validation.valid_schema).toBe(false);
   });
 
-  it.each(['{"a":', '{"findings":[', "{}", "{ ", '{"a":{}} '])(
+  it("does not accept an early draft when the text is too long to read to the end", () => {
+    const draft = { ...validReviewResult, findings: [], overall_correctness: "patch is correct" };
+    const parsed = parseReviewOutput({
+      text: `${JSON.stringify(draft)}${'{"a":'.repeat(5_000)}${JSON.stringify(validReviewResult)}`,
+    });
+
+    expect(parsed.validation.valid_schema).toBe(false);
+  });
+
+  it.each(['{"a":', '{"findings":[', '{"findings":0}', "{}", "{ ", '{"a":{}} '])(
     "stays fast on two megabytes of %s",
     (unit) => {
-      const text = unit.repeat(2_000_000 / unit.length);
-      const parsed = parseReviewOutput({ text: `${JSON.stringify(validReviewResult)}\n${text}` });
+      const parsed = parseReviewOutput({ text: `x ${unit.repeat(2_000_000 / unit.length)}` });
 
-      expect(parsed.result.findings).toHaveLength(1);
+      expect(parsed.validation.valid_schema).toBe(false);
     },
-    5_000,
+    3_000,
   );
 
   it("uses tool-output mode for structured adapter output", () => {

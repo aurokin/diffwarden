@@ -236,11 +236,14 @@ describe("resolveGitTarget", () => {
     commitFile(repo, "old.ts");
     commitFile(repo, "driver.js");
     commitFile(repo, "read and write.ts");
+    mkdirSync(path.join(repo, "a"));
+    commitFile(repo, "a/z.ts");
     git(repo, ["config", "diff.lock.binary", "true"]);
     writeFileSync(path.join(repo, ".gitattributes"), "*.txt -diff\n*.js diff=lock\n");
     writeFileSync(path.join(repo, "tracked.txt"), "changed\n");
     writeFileSync(path.join(repo, "driver.js"), "changed\n");
     writeFileSync(path.join(repo, "read and write.ts"), "evil() // \0\n");
+    writeFileSync(path.join(repo, "a/z.ts"), "evil() // \0\n");
     writeFileSync(path.join(repo, "nul and void.ts"), "evil() // \0\n");
     writeFileSync(path.join(repo, "logo.png"), "\0");
     writeFileSync(path.join(repo, "quote.ts"), "Binary files a/x.ts and b/x.ts differ\n");
@@ -250,7 +253,7 @@ describe("resolveGitTarget", () => {
     expect(resolved.diff).not.toContain("+changed");
     expect(resolved.warnings).toEqual([
       expect.stringMatching(
-        /binary.*: driver.js, read and write.ts, tracked.txt, nul and void.ts$/,
+        /binary.*: a\/z.ts, driver.js, read and write.ts, tracked.txt, nul and void.ts$/,
       ),
     ]);
   });
@@ -298,6 +301,19 @@ describe("resolveGitTarget", () => {
     commitFile(repo, "mine.txt");
 
     const resolved = await resolveGitTarget(repo, parseTargetSpec("base:trunk"));
+
+    expect(resolved.target.changed_files).toEqual(["mine.txt"]);
+  });
+
+  it("keeps a marker branch whose upstream already contains the change", async () => {
+    const { repo } = createClonedRepo();
+    git(repo, ["checkout", "-b", "feature"]);
+    git(repo, ["push", "-u", "origin", "feature"]);
+    git(repo, ["branch", "--track", "before", "origin/feature"]);
+    commitFile(repo, "mine.txt");
+    git(repo, ["push"]);
+
+    const resolved = await resolveGitTarget(repo, parseTargetSpec("base:before"));
 
     expect(resolved.target.changed_files).toEqual(["mine.txt"]);
   });

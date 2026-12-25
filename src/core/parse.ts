@@ -128,21 +128,22 @@ function hasSameOutcome(left: ReviewResult, right: ReviewResult): boolean {
 
 /** Bounds the scans that text full of unclosed objects would otherwise cause. */
 const maxScannedCharacters = 50_000_000;
+const maxObjects = 200;
 
 /**
  * Parse the outermost JSON objects in a text that have one of `keys`, in order. An object nested in
- * another one is data its author quoted, not an answer.
+ * another one is data its author quoted, not an answer. Returns nothing when the text exceeds the
+ * limits, because the part that was not read could hold the actual answer.
  */
 export function extractJsonObjects(text: string, keys: readonly string[]): unknown[] {
   const objects: unknown[] = [];
   // Prose and code such as "if (x) {" never open a JSON object.
   const objectStart = /\{\s*["}]/g;
   let scanned = 0;
-  for (
-    let match = objectStart.exec(text);
-    match !== null && scanned < maxScannedCharacters;
-    match = objectStart.exec(text)
-  ) {
+  for (let match = objectStart.exec(text); match !== null; match = objectStart.exec(text)) {
+    if (scanned > maxScannedCharacters || objects.length > maxObjects) {
+      return [];
+    }
     const start = match.index;
     const end = jsonObjectEnd(text, start);
     scanned += (end ?? text.length) - start;
