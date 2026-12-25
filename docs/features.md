@@ -171,7 +171,11 @@ confidence remain the reviewers' own.
 Verification costs at most one more run per reviewer (per lane with `--focus`), each with a fresh
 `--timeout` budget and, where configured, its own `maxBudgetUsd` cap. Reviews without findings
 skip it. In JSON, each finding has a `verification`
-object, and the artifact's `verification` array records each verifier run and its usage.
+object, and the artifact's `verification` array records each verifier run and its usage. Saved
+reports list the combined findings with their verdicts as `verified_findings`.
+
+A finding stays unverified when the verdict is unclear, gives no reason for a rejection, or cites a
+different location. Findings that point outside the repository are never sent to a verifier.
 
 ## CI Gating
 

@@ -235,7 +235,7 @@ function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\"'\"'")}'`;
 }
 
-function renderTarget(target: ReviewTargetResolved): string {
+export function renderTarget(target: ReviewTargetResolved): string {
   if (target.kind === "base" && target.base_ref) {
     return `base:${target.base_ref}`;
   }

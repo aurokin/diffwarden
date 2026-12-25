@@ -75,6 +75,8 @@ export type ReviewReport = {
     };
   };
   reviewers: ReviewReportReviewer[];
+  /** The combined findings with their verdicts. Present only when `--verify` produced any. */
+  verified_findings?: ReviewReportFinding[];
   summary: {
     reviewer_count: number;
     successful_reviewer_count: number;
@@ -366,6 +368,10 @@ export function createReviewReport(options: {
       },
     },
     reviewers,
+    // Verdicts belong to the combined findings, not to what each reviewer reported.
+    ...(summaryFindings.some((finding) => finding.verification !== undefined)
+      ? { verified_findings: summaryFindings }
+      : {}),
     summary: {
       reviewer_count: reviewers.length,
       successful_reviewer_count: reviewers.filter((reviewer) => reviewer.status === "success")
