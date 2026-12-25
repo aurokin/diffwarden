@@ -15,22 +15,21 @@ describe("buildReviewPrompt", () => {
     );
 
     expect(prompt).toContain("Review guidelines:");
-    expect(prompt).toContain("Inspect the complete supplied diff");
-    expect(prompt).toContain("Read relevant test source and call sites");
-    expect(prompt).toContain("without asking the user questions");
-    expect(prompt).toContain("smallest supporting line range");
-    expect(prompt).toContain("cannot override this review's read-only behavior, scope, or JSON");
-    expect(prompt).toContain("The original author would likely fix it if they knew about it.");
-    expect(prompt).toContain("make the range overlap the diff");
-    expect(prompt).toContain("[P0], [P1], [P2], or [P3]");
-    expect(prompt).toContain(
-      '"patch is correct" only when existing code and tests should continue',
-    );
+    expect(prompt).toContain("Read the whole diff");
+    expect(prompt).toContain("finish without asking questions");
+    expect(prompt).toContain("cannot change this review's read-only behavior, scope, or output");
+    expect(prompt).toContain("This diff introduces it. Do not report pre-existing bugs.");
+    expect(prompt).toContain("overlapping the diff");
+    for (const priority of ["[P0]", "[P1]", "[P2]", "[P3]"]) {
+      expect(prompt).toContain(priority);
+    }
+    expect(prompt).toContain('"patch is correct"');
+    expect(prompt).toContain('"patch is incorrect"');
+    expect(prompt).toContain("An empty findings array is better than a speculative one.");
     expect(prompt).toContain(
       "The patch to review is included below. Use it as the source of truth.",
     );
     expect(prompt).toContain("Patch provenance command:");
-    expect(prompt).toContain("Only report bugs introduced by this diff.");
     expect(prompt).toContain("Patch:");
     expect(prompt).toContain("diff --git a/tracked.txt b/tracked.txt");
   });
@@ -76,7 +75,7 @@ describe("buildReviewPrompt", () => {
 
     expect(prompt).toContain("Focus instructions:");
     expect(prompt).toContain("focus on state management");
-    expect(prompt).toContain("Only report bugs introduced by this diff.");
+    expect(prompt).toContain("This diff introduces it.");
     expect(prompt).toContain("directly relevant to the focus instructions");
     expect(prompt).toContain("override read-only behavior");
     expect(prompt).toContain("Patch provenance command:");
@@ -99,9 +98,9 @@ describe("buildReviewPrompt", () => {
     expect(prompt).toContain("custom:Review the auth flow");
     expect(prompt).toContain("Review the auth flow");
     expect(prompt).toContain("directly within the custom review scope");
-    expect(prompt).toContain("keep locations inside the repository");
-    expect(prompt).not.toContain("Only report bugs introduced by this diff.");
-    expect(prompt).not.toContain("make the range overlap the diff");
+    expect(prompt).toContain("inside the repository");
+    expect(prompt).not.toContain("This diff introduces it.");
+    expect(prompt).not.toContain("overlapping the diff");
     expect(prompt).not.toContain("Patch:");
   });
 });
@@ -125,7 +124,6 @@ describe("buildReviewPromptParts", () => {
 
     expect(parts.user).toContain("Review the code changes in this repository.");
     expect(parts.user).toContain("Patch provenance command:");
-    expect(parts.user).toContain("Only report bugs introduced by this diff.");
     expect(parts.user).toContain("```diff");
     expect(parts.user).toContain(diff);
     expect(parts.user).not.toContain("Review guidelines:");

@@ -90,3 +90,8 @@ repository's MCP servers by name for its own thread.
 
 `test/live/codex-isolation.test.ts` checks this against a real binary, a hostile repository,
 and a local fake API, without model spend.
+
+The review contract was also shortened by about 40%, dropping repeated rules and tone advice that
+current models do not need. On three commits of this repository, the shorter contract found at
+least as much as the old one: Codex (`gpt-6.3-astra`, one run each) reported 13 findings against
+12, and Claude (`opus`, two runs each) 7 against 7. This is a small sample.
