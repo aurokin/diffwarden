@@ -169,7 +169,8 @@ count toward `--fail-on-findings`. Unverified findings still count. The overall 
 confidence remain the reviewers' own.
 
 Verification costs at most one more run per reviewer (per lane with `--focus`), each with a fresh
-`--timeout` budget. Reviews without findings skip it. In JSON, each finding has a `verification`
+`--timeout` budget and, where configured, its own `maxBudgetUsd` cap. Reviews without findings
+skip it. In JSON, each finding has a `verification`
 object, and the artifact's `verification` array records each verifier run and its usage.
 
 ## CI Gating
