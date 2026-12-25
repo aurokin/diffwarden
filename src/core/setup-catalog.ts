@@ -1,8 +1,8 @@
 import {
-  type ReviewerSdk,
-  type ReviewerTransport,
   defaultReviewerModel,
   defaultReviewerTransport,
+  type ReviewerSdk,
+  type ReviewerTransport,
   reviewerSupportsModelCatalog,
 } from "../adapters/capabilities.js";
 import { claudeAdapter } from "../adapters/claude.js";
@@ -22,8 +22,7 @@ import type { ListModelsInput, ModelCatalogEntry } from "../adapters/types.js";
  */
 
 export type ModelCatalogResult =
-  | { status: "ok"; models: ModelCatalogEntry[] }
-  | { status: "unavailable"; reason: string };
+  { status: "ok"; models: ModelCatalogEntry[] } | { status: "unavailable"; reason: string };
 
 export type ModelCatalogDraft = {
   id: string;
@@ -74,11 +73,7 @@ export type ModelCatalogSession = {
 };
 
 export function createModelCatalogSession(
-  dependencies: {
-    fetch?: ModelCatalogFetch;
-    timeoutMs?: number;
-    env?: NodeJS.ProcessEnv;
-  } = {},
+  dependencies: { fetch?: ModelCatalogFetch; timeoutMs?: number; env?: NodeJS.ProcessEnv } = {},
 ): ModelCatalogSession {
   const fetch = dependencies.fetch ?? catalogFetch;
   const timeoutMs = dependencies.timeoutMs ?? defaultCatalogTimeoutMs;

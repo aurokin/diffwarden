@@ -2,8 +2,8 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readFileSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -22,8 +22,11 @@ import {
   claudeCliDisallowedToolsArg,
   claudeCliReviewToolsArg,
 } from "../src/adapters/claude-tool-policy.js";
-import { assertShellSafeMcpServerName, cliSpecs } from "../src/adapters/cli-specs.js";
-import { antigravitySourceGeminiDir } from "../src/adapters/cli-specs.js";
+import {
+  antigravitySourceGeminiDir,
+  assertShellSafeMcpServerName,
+  cliSpecs,
+} from "../src/adapters/cli-specs.js";
 import type { CliEngine, CliInvocation, CliRunResult } from "../src/adapters/cli-types.js";
 import {
   codexCliCwdArg,
@@ -55,8 +58,8 @@ import {
   geminiCliReviewPolicyToml,
   geminiCliReviewTrustedFoldersFileName,
   geminiCliSkipTrustFlag,
-  geminiCliTrustWorkspaceEnvVar,
   geminiCliTrustedFoldersPathEnvVar,
+  geminiCliTrustWorkspaceEnvVar,
 } from "../src/adapters/gemini-tool-policy.js";
 import {
   grokCliAllowRules,

@@ -33,8 +33,8 @@ import {
   geminiCliReviewMcpAllowlist,
   geminiCliReviewPolicyCliFlags,
   geminiCliSkipTrustFlag,
-  geminiCliTrustWorkspaceEnvVar,
   geminiCliTrustedFoldersPathEnvVar,
+  geminiCliTrustWorkspaceEnvVar,
 } from "../src/adapters/gemini-tool-policy.js";
 import {
   grokCliDisallowedToolsArg,
@@ -702,7 +702,7 @@ describe("createCliAdapter", () => {
   it("rejects Copilot CLI preflight when PATH resolves to a repo-local executable", async () => {
     const harness = createHarness("copilot");
     const repoExecutable = path.join(harness.cwd, "copilot");
-    writeFileSync(repoExecutable, fakeCliScript("copilot"), "utf8");
+    writeFileSync(repoExecutable, fakeCliScript(), "utf8");
     chmodSync(repoExecutable, 0o755);
     const adapter = createCliAdapter("copilot");
     const reviewer = {
@@ -731,7 +731,7 @@ describe("createCliAdapter", () => {
   it("rejects Copilot CLI runs when the configured executable is inside the review workspace", async () => {
     const harness = createHarness("copilot");
     const repoExecutable = path.join(harness.cwd, "copilot");
-    writeFileSync(repoExecutable, fakeCliScript("copilot"), "utf8");
+    writeFileSync(repoExecutable, fakeCliScript(), "utf8");
     chmodSync(repoExecutable, 0o755);
     const adapter = createCliAdapter("copilot");
     const reviewer = createReviewer("copilot", repoExecutable);
@@ -2341,7 +2341,7 @@ describe("createCliAdapter", () => {
       readonly: true,
       env: harness.env,
     });
-    writeFileSync(harness.executable, `${fakeCliScript("gemini")}\n// changed after prepare\n`);
+    writeFileSync(harness.executable, `${fakeCliScript()}\n// changed after prepare\n`);
     chmodSync(harness.executable, 0o755);
 
     await expect(
@@ -2445,7 +2445,7 @@ describe("createCliAdapter", () => {
     const safeBin = path.join(harness.cwd, "safe-bin");
     mkdirSync(safeBin);
     const safeExecutable = path.join(safeBin, "gemini");
-    writeFileSync(safeExecutable, fakeCliScript("gemini"), "utf8");
+    writeFileSync(safeExecutable, fakeCliScript(), "utf8");
     chmodSync(safeExecutable, 0o755);
     writeFileSync(
       path.join(harness.cwd, "gemini"),
@@ -3161,7 +3161,7 @@ function createHarness(engine: CliEngine) {
   mkdirSync(bin, { recursive: true });
   const executable = path.join(bin, engine);
   const invocationPath = path.join(root, `${engine}-invocation.json`);
-  writeFileSync(executable, fakeCliScript(engine), "utf8");
+  writeFileSync(executable, fakeCliScript(), "utf8");
   chmodSync(executable, 0o755);
 
   return {
@@ -3228,7 +3228,7 @@ function createInput(reviewer: ReviewReviewerConfig, harness: ReturnType<typeof 
   } satisfies ReviewAdapterInput;
 }
 
-function fakeCliScript(engine: CliEngine): string {
+function fakeCliScript(): string {
   return `#!/usr/bin/env node
 const fs = require("node:fs");
 const path = require("node:path");

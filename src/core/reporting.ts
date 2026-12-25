@@ -15,6 +15,7 @@ import type {
   ReviewArtifactFinding,
   ReviewBatchArtifact,
   ReviewBatchLaneArtifact,
+  ReviewFindingVerification,
   ReviewPlan,
   ReviewReviewerArtifact,
   ReviewRunArtifact,
@@ -57,6 +58,7 @@ export type ReviewReportFinding =
       code_location: ReviewArtifactFinding["code_location"];
       reviewer_ids?: string[];
       lane_ids?: string[];
+      verification?: Omit<ReviewFindingVerification, "reason">;
     };
 
 export type ReviewReport = {
@@ -73,6 +75,8 @@ export type ReviewReport = {
     };
   };
   reviewers: ReviewReportReviewer[];
+  /** The combined findings with their verdicts. Present only when `--verify` produced any. */
+  verified_findings?: ReviewReportFinding[];
   summary: {
     reviewer_count: number;
     successful_reviewer_count: number;
@@ -108,6 +112,7 @@ export type ReviewReportProvenance = {
     effort?: string;
     timeout_seconds?: number;
     strict: boolean;
+    verify?: boolean;
     fail_on_findings?: string;
     format?: ReviewReportOutputFormat;
     output_mode?: ReviewReportOutputFormat;
@@ -187,6 +192,7 @@ export type ReviewReportProvenanceInput = {
   effort?: string;
   timeoutSeconds?: number;
   strict?: boolean;
+  verify?: boolean;
   failOnFindings?: string;
   format?: ReviewReportOutputFormat;
   outputMode?: ReviewReportOutputFormat;
@@ -362,6 +368,10 @@ export function createReviewReport(options: {
       },
     },
     reviewers,
+    // Verdicts belong to the combined findings, not to what each reviewer reported.
+    ...(summaryFindings.some((finding) => finding.verification !== undefined)
+      ? { verified_findings: summaryFindings }
+      : {}),
     summary: {
       reviewer_count: reviewers.length,
       successful_reviewer_count: reviewers.filter((reviewer) => reviewer.status === "success")
@@ -742,6 +752,7 @@ function reportProvenance(
       ...(input?.effort !== undefined ? { effort: input.effort } : {}),
       ...(input?.timeoutSeconds !== undefined ? { timeout_seconds: input.timeoutSeconds } : {}),
       strict: input?.strict === true,
+      ...(input?.verify === true ? { verify: true } : {}),
       ...(input?.failOnFindings !== undefined ? { fail_on_findings: input.failOnFindings } : {}),
       ...(input?.format !== undefined ? { format: input.format } : {}),
       ...(input?.outputMode !== undefined ? { output_mode: input.outputMode } : {}),
@@ -781,7 +792,18 @@ function reportFinding(finding: ReviewArtifactFinding, mode: ReportingMode): Rev
     ...("lane_ids" in finding && Array.isArray(finding.lane_ids)
       ? { lane_ids: finding.lane_ids as string[] }
       : {}),
+    ...(finding.verification !== undefined
+      ? { verification: reportVerification(finding.verification) }
+      : {}),
   };
+}
+
+/** The verdict's reason quotes code, so metadata reports leave it out like the finding body. */
+function reportVerification(
+  verification: ReviewFindingVerification,
+): Omit<ReviewFindingVerification, "reason"> {
+  const { reason: _reason, ...rest } = verification;
+  return rest;
 }
 
 function isBatchArtifact(artifact: ReviewRunArtifact): artifact is ReviewBatchArtifact {

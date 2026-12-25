@@ -3,19 +3,19 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import path from "node:path";
 import {
-  type ReviewerAuthSignal,
-  type ReviewerSdk,
-  type ReviewerTransport,
   defaultReviewerModel,
   defaultReviewerTransport,
   getReviewerAuthSignal,
   getReviewerCapability,
   getTransportCapability,
+  type ReviewerAuthSignal,
+  type ReviewerSdk,
+  type ReviewerTransport,
   reviewerSdkPackage,
   reviewerSdkValues,
 } from "../adapters/capabilities.js";
 import { resolveExecutable } from "../adapters/cli-process.js";
-import { type HumanStyle, createStyle } from "./human-render.js";
+import { createStyle, type HumanStyle } from "./human-render.js";
 import type { ReviewerPreflightReport } from "./runner.js";
 
 /**

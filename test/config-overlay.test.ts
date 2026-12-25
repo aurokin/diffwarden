@@ -4,9 +4,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  addReviewersToLocalConfig,
   addReviewerToSetInUserConfig,
   addReviewerToUserConfig,
-  addReviewersToLocalConfig,
   editReviewerInLocalConfig,
   editReviewerInUserConfig,
   loadDiffwardenConfig,
@@ -128,6 +128,7 @@ describe("mergeConfigOverlay", () => {
 
     const sets = merged.reviewerSets as Record<string, unknown>;
     expect(Object.keys(sets).sort()).toEqual(["__proto__", "safe"]);
+    // biome-ignore lint/suspicious/noProto: an own key with this name is what is tested
     expect(sets.__proto__).toEqual(["c"]);
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
     expect(Object.getPrototypeOf(merged)).toBeNull();

@@ -14,8 +14,8 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { invalidCli, missingAuth } from "../core/errors.js";
 import {
-  type TomlStatement,
   parseTomlStatements,
+  type TomlStatement,
   tomlString,
   tomlStringValue,
 } from "./codex-toml.js";

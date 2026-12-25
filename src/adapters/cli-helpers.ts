@@ -1,6 +1,6 @@
 import { invalidCli } from "../core/errors.js";
-import { getTransportCapability } from "./capabilities.js";
 import type { ReviewerTransportCapability } from "./capabilities.js";
+import { getTransportCapability } from "./capabilities.js";
 import { claudeModelCanDisableThinking } from "./claude-thinking.js";
 import type { CliEngine } from "./cli-types.js";
 import { codexCliWebSearchPolicy, codexWebSearchMode } from "./codex-options.js";

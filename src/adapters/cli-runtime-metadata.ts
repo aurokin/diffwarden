@@ -1,7 +1,7 @@
 import {
-  type ResolutionSource,
   effortResolutionMetadata,
   modelResolutionMetadata,
+  type ResolutionSource,
 } from "./metadata.js";
 
 type JsonRecord = Record<string, unknown>;

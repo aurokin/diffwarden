@@ -727,7 +727,7 @@ export function copilotSessionEventText(event: Record<string, unknown>): string 
   // Duplication hazard: deltas and ephemeral events re-carry message content
   // that arrives again on the final assistant.message. The flag check is
   // truthy on purpose — dropping more is the safe direction for debug output.
-  if (type.includes("delta") || type.includes("ephemeral") || Boolean(event.ephemeral)) {
+  if (type.includes("delta") || type.includes("ephemeral") || event.ephemeral) {
     return undefined;
   }
 

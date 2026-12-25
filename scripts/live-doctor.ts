@@ -2,11 +2,11 @@ import { constants } from "node:fs";
 import { access, realpath } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { defaultReviewerTransport, isReviewerSdk } from "../src/adapters/capabilities.js";
 import type { ReviewerSdk, ReviewerTransport } from "../src/adapters/capabilities.js";
+import { defaultReviewerTransport, isReviewerSdk } from "../src/adapters/capabilities.js";
 import { resolveCopilotBundledRuntimeExecutable } from "../src/adapters/copilot.js";
-import { loadDiffwardenConfig } from "../src/core/config.js";
 import type { DiffwardenConfig } from "../src/core/config.js";
+import { loadDiffwardenConfig } from "../src/core/config.js";
 import { tryGetRepoRoot } from "../src/core/git.js";
 
 type Check = {

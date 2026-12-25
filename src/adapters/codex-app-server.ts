@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { constants } from "node:fs";
 import { access, rm } from "node:fs/promises";
-import { type Socket, createConnection } from "node:net";
+import { createConnection, type Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -14,8 +14,8 @@ import {
   missingRequirement,
   reviewerFailed,
 } from "../core/errors.js";
-import { reviewResultStrictJsonSchema } from "../core/schema.js";
 import type { ReviewTargetResolved } from "../core/schema.js";
+import { reviewResultStrictJsonSchema } from "../core/schema.js";
 import { version } from "../version.js";
 import { defaultReviewerTransport } from "./capabilities.js";
 import {
@@ -45,16 +45,16 @@ import {
   codexReviewToolConfig,
 } from "./codex-tool-policy.js";
 import {
-  type ResolutionSource,
   effortResolutionMetadata,
   modelResolutionMetadata,
+  type ResolutionSource,
 } from "./metadata.js";
 import {
-  type DeltaCoalescer,
-  type ReviewerActivitySink,
   activitySinkFromDebugOutput,
   boundedMarkerName,
   createDeltaCoalescer,
+  type DeltaCoalescer,
+  type ReviewerActivitySink,
 } from "./reviewer-activity.js";
 import type {
   ListModelsInput,

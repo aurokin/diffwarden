@@ -34,7 +34,7 @@ export function buildReviewPrompt(
 
   return [
     reviewRubric({ diffBacked: true }),
-    ...diffEngagementPieces(target, diff, options),
+    ...diffEngagementPieces(target, options),
     reviewResultInstructions(),
     ...patchPieces(diff),
   ].join("\n\n");
@@ -54,7 +54,7 @@ export function buildReviewPromptParts(
     reviewResultInstructions(),
   ].join("\n\n");
   const user = diffBacked
-    ? [...diffEngagementPieces(target, diff, options), ...patchPieces(diff)].join("\n\n")
+    ? [...diffEngagementPieces(target, options), ...patchPieces(diff)].join("\n\n")
     : customEngagementPieces(target).join("\n\n");
 
   return { system, user };
@@ -62,7 +62,6 @@ export function buildReviewPromptParts(
 
 function diffEngagementPieces(
   target: ReviewTargetResolved,
-  diff: string,
   options: ReviewPromptOptions,
 ): string[] {
   return [
@@ -88,13 +87,23 @@ function customEngagementPieces(target: ReviewTargetResolved): string[] {
 }
 
 function patchPieces(diff: string): string[] {
-  // A patch may itself contain fences; the outer fence must be longer than any of them.
+  // Joined with blank lines by the caller, so the fence lines stay separate pieces.
+  const fence = fenceFor(diff);
+  return ["", "Patch:", `${fence}diff`, diff, fence];
+}
+
+export function fencedBlock(language: string, content: string): string {
+  const fence = fenceFor(content);
+  return [`${fence}${language}`, content, fence].join("\n");
+}
+
+// Content may itself contain fences; the outer fence must be longer than any of them.
+function fenceFor(content: string): string {
   let longestRun = 2;
-  for (const [run] of diff.matchAll(/`{3,}/g)) {
+  for (const [run] of content.matchAll(/`{3,}/g)) {
     longestRun = Math.max(longestRun, run.length);
   }
-  const fence = "`".repeat(longestRun + 1);
-  return ["", "Patch:", `${fence}diff`, diff, fence];
+  return "`".repeat(longestRun + 1);
 }
 
 function toolsSection(tools: readonly string[], options: { diffBacked: boolean }): string {
@@ -226,7 +235,7 @@ function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\"'\"'")}'`;
 }
 
-function renderTarget(target: ReviewTargetResolved): string {
+export function renderTarget(target: ReviewTargetResolved): string {
   if (target.kind === "base" && target.base_ref) {
     return `base:${target.base_ref}`;
   }

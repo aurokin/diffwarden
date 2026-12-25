@@ -37,8 +37,22 @@ export const reviewFindingSchema = z
   })
   .strict();
 
+/**
+ * Verdict from the opt-in verification pass (`--verify`). "unverified" covers an unsure verifier
+ * as well as a missing or failed verdict; `reason` says which.
+ */
+export const reviewFindingVerificationSchema = z
+  .object({
+    status: z.enum(["confirmed", "rejected", "unverified"]),
+    reviewer_id: z.string().min(1),
+    confidence_score: z.number().min(0).max(1).optional(),
+    reason: z.string(),
+  })
+  .strict();
+
 export const reviewArtifactFindingSchema = reviewFindingSchema.extend({
   reviewer_ids: z.array(z.string().min(1)).optional(),
+  verification: reviewFindingVerificationSchema.optional(),
 });
 
 export const reviewBatchArtifactFindingSchema = reviewArtifactFindingSchema.extend({
@@ -311,6 +325,19 @@ export const reviewReviewerArtifactSchema = reviewReviewerArtifactV2Schema.super
   },
 );
 
+/** One verifier invocation. Present only when the run opted into `--verify` and had findings. */
+export const reviewVerificationRunSchema = z
+  .object({
+    reviewer_id: z.string().min(1),
+    status: z.enum(["success", "failed"]),
+    finding_count: z.number().int().positive(),
+    usage: z.unknown().optional(),
+    adapter_metadata: z.record(z.string(), z.unknown()).optional(),
+    error: reviewerErrorSchema.optional(),
+    timing_ms: z.number().nonnegative(),
+  })
+  .strict();
+
 export const reviewArtifactSchema = z
   .object({
     schema_version: z.literal(2),
@@ -321,6 +348,7 @@ export const reviewArtifactSchema = z
     result: reviewArtifactResultSchema,
     raw_text: z.string().optional(),
     validation: reviewValidationSchema,
+    verification: z.array(reviewVerificationRunSchema).optional(),
     warnings: z.array(z.string()).optional(),
     timing_ms: z.number().nonnegative().optional(),
   })
@@ -410,6 +438,8 @@ export type ReviewPriority = z.infer<typeof reviewPrioritySchema>;
 export type OverallCorrectness = z.infer<typeof overallCorrectnessSchema>;
 export type ArtifactOverallCorrectness = z.infer<typeof artifactOverallCorrectnessSchema>;
 export type ReviewFinding = z.infer<typeof reviewFindingSchema>;
+export type ReviewFindingVerification = z.infer<typeof reviewFindingVerificationSchema>;
+export type ReviewVerificationRun = z.infer<typeof reviewVerificationRunSchema>;
 export type ReviewArtifactFinding = z.infer<typeof reviewArtifactFindingSchema>;
 export type ReviewBatchArtifactFinding = z.infer<typeof reviewBatchArtifactFindingSchema>;
 export type ReviewResult = z.infer<typeof reviewResultSchema>;
@@ -450,6 +480,8 @@ export type ReviewEvent =
   | ReviewReviewerDebugOutputEvent
   | ReviewReviewerResultEvent
   | ReviewReviewerFailedEvent
+  | ReviewVerificationStartedEvent
+  | ReviewVerificationFinishedEvent
   | ReviewLaneFinishedEvent
   | ReviewLaneFailedEvent
   | ReviewFinalResultEvent
@@ -515,6 +547,26 @@ export type ReviewReviewerFailedEvent = ReviewEventEnvelope & {
   lane_id?: string;
   reviewer_id: string;
   error: ReviewerError;
+  timing_ms: number;
+};
+
+/** Emitted per verifier, only when the run opted into `--verify` and has findings. */
+export type ReviewVerificationStartedEvent = ReviewEventEnvelope & {
+  type: "verification_started";
+  lane_id?: string;
+  reviewer_id: string;
+  finding_count: number;
+};
+
+export type ReviewVerificationFinishedEvent = ReviewEventEnvelope & {
+  type: "verification_finished";
+  lane_id?: string;
+  reviewer_id: string;
+  confirmed: number;
+  rejected: number;
+  unverified: number;
+  /** Set when the verifier failed; its findings stay unverified. */
+  error?: ReviewerError;
   timing_ms: number;
 };
 

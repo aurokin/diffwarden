@@ -211,7 +211,7 @@ Edit, remove, and manage set membership of existing reviewers with the same atom
 user-config-only write contract:
 
 ```bash
-diffwarden reviewers edit codex --model gpt-5.1-codex  # patch one field, keep the rest
+diffwarden reviewers edit codex --model gpt-6.3-astra  # patch one field, keep the rest
 diffwarden reviewers edit grok --enabled               # clear a disabled placeholder
 diffwarden reviewers set add 1 codex                   # add a configured id to set "1"
 diffwarden reviewers set remove 1 codex                # remove it from set "1"
@@ -286,7 +286,7 @@ CLI flags take precedence over environment defaults.
 ```bash
 DIFFWARDEN_REVIEWERS=cursor,claude,pi:openrouter-high
 DIFFWARDEN_REVIEWER_SET=2
-DIFFWARDEN_MODEL=anthropic/claude-sonnet-4-5
+DIFFWARDEN_MODEL=anthropic/claude-sonnet-5-6
 DIFFWARDEN_FALLBACK_MODEL=sonnet
 DIFFWARDEN_EFFORT=high
 # Optional: only set this when a review should have a wall-clock cap.
@@ -564,7 +564,7 @@ auto-refreshes OAuth tokens with file locking, without spawning the CLI.
       "id": "pi-shared-codex-high",
       "engine": "pi",
       "provider": "openai-codex",
-      "model": "gpt-5.5",
+      "model": "gpt-6.3-astra",
       "effort": "high",
       "sdkOptions": {
         "authSource": "shared"
@@ -821,7 +821,7 @@ Diffwarden still disables the MCP servers it adds and all hooks, but not its oth
 Run the configured Droid CLI profile through the normal CLI:
 
 ```bash
-diffwarden review --target base:main --reviewer droid-cli --model claude-opus-4-7 --effort high
+diffwarden review --target base:main --reviewer droid-cli --model claude-opus-5-6 --effort high
 ```
 
 ## Claude Auth Mode

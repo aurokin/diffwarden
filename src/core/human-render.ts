@@ -4,10 +4,12 @@ import type {
   ReviewArtifactFinding,
   ReviewBatchArtifact,
   ReviewEvent,
+  ReviewFindingVerification,
   ReviewRunArtifact,
   ReviewTargetResolved,
 } from "./schema.js";
 import { asciiGlyphs, unicodeGlyphs, visibleLength, wrapText } from "./terminal-caps.js";
+import { countVerdicts, type VerificationCounts } from "./verify.js";
 
 export type HumanReviewRenderOptions = {
   color?: boolean;
@@ -71,6 +73,18 @@ export function renderHumanReviewEvent(
       return `${style.danger("✗")} ${formatLanePrefix(event.lane_id)}${
         event.reviewer_id
       } failed${formatTiming(event.timing_ms)}: ${event.error.message}`;
+    case "verification_started":
+      return `${style.accent("→")} ${formatLanePrefix(event.lane_id)}${
+        event.reviewer_id
+      } verifying ${event.finding_count} finding${event.finding_count === 1 ? "" : "s"}`;
+    case "verification_finished":
+      return event.error !== undefined
+        ? `${style.danger("✗")} ${formatLanePrefix(event.lane_id)}${
+            event.reviewer_id
+          } verification failed${formatTiming(event.timing_ms)}: ${event.error.message}`
+        : `${style.success("✓")} ${formatLanePrefix(event.lane_id)}${
+            event.reviewer_id
+          } verified: ${formatVerificationCounts(event)}${formatTiming(event.timing_ms)}`;
     case "lane_finished":
       return `${style.success("✓")} Lane ${event.lane_id} finished${formatTiming(event.timing_ms)}`;
     case "lane_failed":
@@ -287,6 +301,10 @@ function bannerMeta(artifact: ReviewRunArtifact): string[] {
           counts.p3 > 0 ? `${counts.p3} P3` : undefined,
           counts.unspecified > 0 ? `${counts.unspecified} unprioritized` : undefined,
         ].filter((part): part is string => part !== undefined);
+  const { rejected } = countVerdicts(artifact.result.findings.map((item) => item.verification));
+  if (rejected > 0) {
+    parts.push(`${rejected} rejected`);
+  }
   if (artifact.timing_ms !== undefined) {
     parts.push(`${(artifact.timing_ms / 1000).toFixed(0)}s`);
   }
@@ -351,6 +369,7 @@ export function renderAgentReviewSummary(artifact: ReviewRunArtifact): string {
     `Verdict: ${artifact.result.overall_correctness}`,
     `Confidence: ${formatConfidence(artifact.result.overall_confidence_score)}`,
     `Findings: ${formatAgentFindingCount(findingTotal, counts)}`,
+    ...agentVerificationLine(artifact.result.findings),
     `Reviewers: ${formatReviewers(artifact)}`,
     `Reviewer status: ${successfulReviewers.length} passed, ${failedReviewers.length} failed`,
   ];
@@ -516,6 +535,7 @@ function renderAgentBatchReviewSummary(artifact: ReviewBatchArtifact): string {
     `Verdict: ${artifact.result.overall_correctness}`,
     `Confidence: ${formatConfidence(artifact.result.overall_confidence_score)}`,
     `Findings: ${formatAgentFindingCount(findingTotal, counts)}`,
+    ...agentVerificationLine(artifact.result.findings),
     `Lanes: ${successfulLanes.length} passed, ${failedLanes.length} failed`,
   ];
   const reviewerFailures = batchReviewerFailures(artifact);
@@ -612,12 +632,31 @@ function renderFindingCard(
       ? [`lanes ${finding.lane_ids.join(", ")}`]
       : []),
     `confidence ${formatConfidence(finding.confidence_score)}`,
+    ...(finding.verification !== undefined ? [verificationLabel(finding.verification)] : []),
   ];
   return [
     `${paint(glyphs.spine)} ${style.bold(paint(label))}  ${style.bold(finding.title)}`,
     style.muted(`   ${metaParts.join(` ${glyphs.dot} `)}`),
     ...wrapText(finding.body, width, "   "),
+    ...(finding.verification !== undefined && finding.verification.status !== "confirmed"
+      ? wrapText(`Verifier: ${finding.verification.reason}`, width, "   ").map(style.muted)
+      : []),
   ];
+}
+
+function verificationLabel(verification: ReviewFindingVerification): string {
+  return `${verification.status} by ${verification.reviewer_id}`;
+}
+
+export function formatVerificationCounts(counts: VerificationCounts): string {
+  return `${counts.confirmed} confirmed, ${counts.rejected} rejected, ${counts.unverified} unverified`;
+}
+
+function agentVerificationLine(findings: RenderFinding[]): string[] {
+  const verifications = findings.map((finding) => finding.verification);
+  return verifications.some((verification) => verification !== undefined)
+    ? [`Verification: ${formatVerificationCounts(countVerdicts(verifications))}`]
+    : [];
 }
 
 /** Repo-relative when the file sits under the run's cwd — absolute paths bloat every card. */
@@ -655,6 +694,11 @@ function renderAgentFinding(index: number, finding: RenderFinding): string[] {
   }
   if (finding.lane_ids !== undefined && finding.lane_ids.length > 0) {
     lines.push(`Lanes: ${finding.lane_ids.join(", ")}`);
+  }
+  if (finding.verification !== undefined) {
+    lines.push(
+      `Verification: ${verificationLabel(finding.verification)}: ${finding.verification.reason}`,
+    );
   }
 
   const body = finding.body.trim();
@@ -761,12 +805,18 @@ function formatTarget(kind: string, target: ReviewTargetResolved): string {
 
 function compareFindings(left: RenderFinding, right: RenderFinding): number {
   return (
+    rejectedSortValue(left) - rejectedSortValue(right) ||
     prioritySortValue(left) - prioritySortValue(right) ||
     left.code_location.absolute_file_path.localeCompare(right.code_location.absolute_file_path) ||
     left.code_location.line_range.start - right.code_location.line_range.start ||
     left.code_location.line_range.end - right.code_location.line_range.end ||
     left.title.localeCompare(right.title)
   );
+}
+
+/** Findings the verifier rejected go last, whatever their priority. */
+function rejectedSortValue(finding: RenderFinding): number {
+  return finding.verification?.status === "rejected" ? 1 : 0;
 }
 
 function prioritySortValue(finding: RenderFinding): number {

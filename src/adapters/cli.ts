@@ -3,8 +3,6 @@ import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { invalidCli, missingRequirement, reviewerFailed } from "../core/errors.js";
-import { antigravityTranscriptDebugCapture } from "./antigravity-transcript.js";
-import { assertNoAntigravityWorkspaceConfig } from "./antigravity-workspace.js";
 import {
   antigravityCliEffort,
   antigravityUsesLogin,
@@ -12,14 +10,16 @@ import {
   assertAntigravityExecutableSupportsReviewPolicy,
   assertAntigravitySignedIn,
 } from "./antigravity.js";
+import { antigravityTranscriptDebugCapture } from "./antigravity-transcript.js";
+import { assertNoAntigravityWorkspaceConfig } from "./antigravity-workspace.js";
 import { unsupportedCliEffortMessage } from "./capabilities.js";
-import { claudeCliStdin } from "./claude-cli.js";
-import { claudeCliReviewPolicyCliFlags, claudeReviewEnv } from "./claude-tool-policy.js";
 import {
   assertClaudeExecutableSupportsReviewPolicy,
   claudeCliOptionalFlagSupport,
   claudeDefaultFallbackModel,
 } from "./claude.js";
+import { claudeCliStdin } from "./claude-cli.js";
+import { claudeCliReviewPolicyCliFlags, claudeReviewEnv } from "./claude-tool-policy.js";
 import {
   claudeCliEffort,
   cliCapability,
@@ -42,18 +42,18 @@ import type { CliEngine, CliInvocation, CliRunResult } from "./cli-types.js";
 import { applyCodexExecFlags, codexExecFlagSupport } from "./codex-exec-flags.js";
 import { codexCliWebSearchPolicy, codexWebSearchMetadata } from "./codex-options.js";
 import {
+  assertCopilotExecutableSupportsReviewPolicy,
+  copilotAdapter,
+  copilotCliRemoteOptOutArg,
+  copilotModelAdvertisesMaxEffort,
+} from "./copilot.js";
+import {
   copilotCliEffortFlag,
   copilotCliReviewPolicyCliFlags,
   copilotCliReviewPolicyFlagsForArgs,
   copilotReviewPolicyMetadata,
   copilotUnsafeEnvKeys,
 } from "./copilot-tool-policy.js";
-import {
-  assertCopilotExecutableSupportsReviewPolicy,
-  copilotAdapter,
-  copilotCliRemoteOptOutArg,
-  copilotModelAdvertisesMaxEffort,
-} from "./copilot.js";
 import { cursorCliSupportsStreamJsonOutput } from "./cursor-policy.js";
 import {
   assertDroidIgnoresRepoConfig,
@@ -62,43 +62,43 @@ import {
   droidGuardedEnv,
 } from "./droid-repo-config.js";
 import {
+  assertDroidExecutableSupportsReviewPolicy,
   type DroidCliReviewPolicyOptions,
   type DroidCliReviewPolicySupport,
-  assertDroidExecutableSupportsReviewPolicy,
   droidCliReviewPolicyMetadata,
 } from "./droid-tool-policy.js";
+import { assertGeminiExecutableSupportsReviewPolicy } from "./gemini.js";
 import {
   geminiCliReviewPolicyCliFlags,
   geminiCliReviewTrustedFoldersFileName,
-  geminiCliTrustWorkspaceEnvVar,
   geminiCliTrustedFoldersPathEnvVar,
+  geminiCliTrustWorkspaceEnvVar,
 } from "./gemini-tool-policy.js";
-import { assertGeminiExecutableSupportsReviewPolicy } from "./gemini.js";
-import { grokCliReviewPolicyCliFlags } from "./grok-tool-policy.js";
 import {
   assertGrokExecutableSupportsReviewPolicy,
   grokCliSupportsStreamingJsonOutput,
   grokEffortFallback,
   grokSandboxStartError,
 } from "./grok.js";
+import { grokCliReviewPolicyCliFlags } from "./grok-tool-policy.js";
 import {
-  type ResolutionSource,
   effortResolutionMetadata,
   mergeResolutionMetadataRecords,
   modelResolutionMetadata,
+  type ResolutionSource,
 } from "./metadata.js";
 import { neutralWorkspaceEnv, neutralWorkspaceEnvKeys } from "./neutral-workspace.js";
 import {
-  type OpencodeMajor,
   applyOpencodeV2Invocation,
   assertOpencodeReviewSupported,
   detectOpencodeMajor,
+  type OpencodeMajor,
   opencodeProjectConfigOffEnv,
 } from "./opencode-policy.js";
 import {
-  type PiCliSupport,
   assertPiCliIgnoresRepoConfig,
   inspectPiCli,
+  type PiCliSupport,
   piCliNoApproveFlag,
 } from "./pi-cli-policy.js";
 import { currentPiModel } from "./pi-provider.js";
@@ -891,15 +891,6 @@ function cliTempRoot(env: NodeJS.ProcessEnv | undefined, cwd: string): string {
 function cliTempReviewRoots(input: ReviewAdapterInput | ReviewAdapterPreflightInput): string[] {
   const repoRoot = "target" in input ? input.target.repo_root : input.repoRoot;
   return [repoRoot, input.cwd].filter((root): root is string => Boolean(root));
-}
-
-function isNodeErrorWithCode(error: unknown, code: string): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error as { code?: unknown }).code === code
-  );
 }
 
 async function prepareCodexCliInvocation(

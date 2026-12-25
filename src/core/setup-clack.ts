@@ -12,22 +12,22 @@ import {
   text,
 } from "@clack/prompts";
 import {
-  type ReviewerSdk,
-  type ReviewerTransport,
   defaultReviewerModel,
   defaultReviewerTransport,
   getReviewerCapability,
   getTransportCapability,
+  type ReviewerSdk,
+  type ReviewerTransport,
 } from "../adapters/capabilities.js";
 import type { ConfiguredReviewerSummary, PublicReviewerEntry } from "./config.js";
 import type { ReviewerDiscoveryCandidate } from "./discovery.js";
 import {
-  CUSTOM_MODEL_CHOICE,
-  type ModelCatalogResult,
-  type ModelCatalogSession,
   buildModelAutocompleteOptions,
+  CUSTOM_MODEL_CHOICE,
   catalogEffortChoices,
   createModelCatalogSession,
+  type ModelCatalogResult,
+  type ModelCatalogSession,
 } from "./setup-catalog.js";
 
 /**

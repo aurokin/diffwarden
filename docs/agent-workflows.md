@@ -95,6 +95,8 @@ For no-focus runs:
   `final_result.artifact` is authoritative; treat it as the equivalent of `--json`.
 - Under concurrency, `reviewer_result`/`reviewer_failed` arrive in completion order, but
   the `reviewers` array in `final_result.artifact` always follows selection order.
+- With `--verify`, a run that has findings emits `verification_started` and
+  `verification_finished` per verifier, after all reviewer events and before `final_result`.
 - `--out`, `--report`, and `--fail-on-findings` operate on the final artifact and behave
   identically across formats. In `ndjson` mode a terminal `error` frame is emitted and the
   process exits non-zero without throwing, so the stream stays a clean sequence of frames.

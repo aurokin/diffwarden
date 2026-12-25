@@ -13,8 +13,9 @@ import type {
   ReviewReviewerConfig,
 } from "../adapters/types.js";
 import type { DiffwardenConfig } from "./config.js";
-import { type DebugOutputRecorder, createDebugOutputRecorder } from "./debug-output.js";
+import { createDebugOutputRecorder, type DebugOutputRecorder } from "./debug-output.js";
 import { parseChangedLineRanges } from "./diff.js";
+import type { ReviewErrorCode } from "./errors.js";
 import {
   DiffwardenError,
   invalidCli,
@@ -23,15 +24,14 @@ import {
   timeoutError,
   validationFailed,
 } from "./errors.js";
-import type { ReviewErrorCode } from "./errors.js";
 import type { ResolvedDiff } from "./git.js";
 import { tryGetRepoRoot } from "./git.js";
 import { parseReviewOutput } from "./parse.js";
 import { buildReviewPrompt, buildReviewPromptParts } from "./prompt.js";
 import {
-  type RepairEvaluation,
   buildRepairPrompt,
   evaluateRepairResponse,
+  type RepairEvaluation,
   repairResponseJsonSchema,
 } from "./repair.js";
 import { type ReviewerOverrideSource, resolveReviewerConfigs } from "./reviewer.js";
@@ -43,14 +43,25 @@ import type {
   ReviewBatchArtifactResult,
   ReviewBatchLaneArtifact,
   ReviewEvent,
+  ReviewerError,
+  ReviewFindingVerification,
   ReviewLane,
   ReviewPlan,
   ReviewReviewerArtifact,
-  ReviewTargetResolved,
   ReviewValidation,
-  ReviewerError,
+  ReviewVerificationRun,
 } from "./schema.js";
 import { validateReviewResult } from "./validate.js";
+import {
+  assignVerifiers,
+  buildVerificationPrompt,
+  citedRepoFile,
+  countVerdicts,
+  mergeVerifications,
+  readVerdicts,
+  unverified,
+  type VerificationAssignment,
+} from "./verify.js";
 
 export type RunReviewOptions = {
   cwd: string;
@@ -69,6 +80,8 @@ export type RunReviewOptions = {
   env?: NodeJS.ProcessEnv;
   adapters?: Partial<Record<string, ReviewAdapter>>;
   promptFocus?: string;
+  /** Opt-in second pass that asks a reviewer to disprove each aggregated finding (--verify). */
+  verify?: boolean;
   /** Opt-in bounded raw transport capture (--debug-reviewer-output). */
   debugReviewerOutput?: boolean;
   /**
@@ -146,7 +159,18 @@ export async function* runReviewEvents(
       env,
     });
 
-    const artifact = finalizeArtifact({ reviewerArtifacts, options, changedLineRanges, start });
+    const reviewed = finalizeArtifact({ reviewerArtifacts, options, changedLineRanges, start });
+    const artifact =
+      options.verify === true && reviewed.result.findings.length > 0
+        ? yield* verificationPhase({
+            artifact: reviewed,
+            preflightOutcomes,
+            options,
+            changedLineRanges,
+            env,
+            start,
+          })
+        : reviewed;
     yield event({ type: "final_result", artifact });
     return artifact;
   } catch (error) {
@@ -624,6 +648,190 @@ function finalizeArtifact(params: {
     ...(warnings.length > 0 ? { warnings } : {}),
     timing_ms: timingMs,
   };
+}
+
+type VerifierOutcome = {
+  run: ReviewVerificationRun;
+  verdicts: Map<number, ReviewFindingVerification>;
+};
+
+/**
+ * Ask reviewers to disprove the aggregated findings and annotate each with the verdict. A failed
+ * verifier never fails the run or drops a finding: its findings are marked unverified.
+ */
+async function* verificationPhase(params: {
+  artifact: ReviewArtifact;
+  preflightOutcomes: PreflightOutcome[];
+  options: RunReviewOptions;
+  changedLineRanges: ReturnType<typeof parseChangedLineRanges>;
+  env: NodeJS.ProcessEnv;
+  start: number;
+}): AsyncGenerator<ReviewEvent, ReviewArtifact, void> {
+  const { artifact, preflightOutcomes, options, changedLineRanges, env, start } = params;
+  // Only reviewers that just produced schema-valid output are trusted to return usable verdicts.
+  const verifiers = new Map<string, ReviewerContext>();
+  preflightOutcomes.forEach((outcome, index) => {
+    if (
+      outcome.type === "context" &&
+      artifact.reviewers?.[index]?.validation?.valid_schema === true
+    ) {
+      verifiers.set(outcome.context.reviewer.id, outcome.context);
+    }
+  });
+
+  // A verifier reads the cited file, so a finding must not send it elsewhere on the machine.
+  const files = await Promise.all(
+    artifact.result.findings.map((finding) =>
+      citedRepoFile(options.resolved.target.repo_root, finding.code_location.absolute_file_path),
+    ),
+  );
+  const outside = files.filter((file) => file === undefined).length;
+  const assignments = assignVerifiers(artifact.result.findings, [...verifiers.keys()], files);
+  for (const assignment of assignments) {
+    yield event({
+      type: "verification_started",
+      reviewer_id: assignment.reviewerId,
+      finding_count: assignment.candidates.length,
+    });
+  }
+
+  const outcomes = new Array<VerifierOutcome>(assignments.length);
+  const settled = settleInCompletionOrder(
+    assignments.map((assignment) =>
+      runVerifier({
+        assignment,
+        context: verifiers.get(assignment.reviewerId),
+        options,
+        changedLineRanges,
+        env,
+      }),
+    ),
+  );
+  for await (const { index, value: outcome } of settled) {
+    outcomes[index] = outcome;
+    yield event({
+      type: "verification_finished",
+      reviewer_id: outcome.run.reviewer_id,
+      ...countVerdicts(outcome.verdicts.values()),
+      ...(outcome.run.error !== undefined ? { error: outcome.run.error } : {}),
+      timing_ms: outcome.run.timing_ms,
+    });
+  }
+
+  const verdicts = new Map(outcomes.flatMap((outcome) => [...outcome.verdicts]));
+  const findings = artifact.result.findings.map((finding, index) => {
+    const verification = verdicts.get(index);
+    return verification === undefined ? finding : { ...finding, verification };
+  });
+  const warnings = [
+    ...(artifact.warnings ?? []),
+    ...outcomes.flatMap(({ run }) =>
+      run.error === undefined
+        ? []
+        : [
+            `Verification by ${run.reviewer_id} failed, so ${run.finding_count} finding(s) stay unverified: ${run.error.message}`,
+          ],
+    ),
+    ...(outside > 0
+      ? [`${outside} finding(s) point outside the repository and were not verified.`]
+      : []),
+    ...(findings.every((finding) => finding.verification?.status === "rejected")
+      ? ["Verification rejected every finding. The overall verdict is still the reviewers' own."]
+      : []),
+  ];
+
+  return {
+    ...artifact,
+    result: { ...artifact.result, findings },
+    verification: outcomes.map((outcome) => outcome.run),
+    ...(warnings.length > 0 ? { warnings } : {}),
+    timing_ms: Date.now() - start,
+  };
+}
+
+async function runVerifier(params: {
+  assignment: VerificationAssignment;
+  context: ReviewerContext | undefined;
+  options: RunReviewOptions;
+  changedLineRanges: ReturnType<typeof parseChangedLineRanges>;
+  env: NodeJS.ProcessEnv;
+}): Promise<VerifierOutcome> {
+  const { assignment, context, options } = params;
+  const started = Date.now();
+  const base = {
+    reviewer_id: assignment.reviewerId,
+    finding_count: assignment.candidates.length,
+  };
+  let spent: Pick<ReviewVerificationRun, "usage" | "adapter_metadata"> = {};
+  try {
+    if (context === undefined) {
+      throw reviewerFailed(`Verifier is not available: ${assignment.reviewerId}`);
+    }
+    const reviewer = verifierConfig(context.reviewer);
+    const { output, parsed } = await runReviewerAttempt(
+      {
+        cwd: options.cwd,
+        resolved: options.resolved,
+        reviewer,
+        adapter: context.adapter,
+        ...(context.runContext !== undefined ? { runContext: context.runContext } : {}),
+        promptSelection: {
+          prompt: buildVerificationPrompt(
+            options.resolved.target,
+            options.resolved.diff,
+            assignment.candidates,
+          ),
+        },
+        changedLineRanges: params.changedLineRanges,
+        env: params.env,
+      },
+      // The review already spent its own budget; verification gets a fresh one.
+      reviewer.timeoutMs,
+    );
+    spent = {
+      ...(output.usage !== undefined ? { usage: output.usage } : {}),
+      ...(output.metadata !== undefined ? { adapter_metadata: output.metadata } : {}),
+    };
+    if (!parsed.validation.valid_schema) {
+      throw parseFailed("Verifier output could not be parsed");
+    }
+    return {
+      run: {
+        ...base,
+        status: "success",
+        ...spent,
+        timing_ms: Date.now() - started,
+      },
+      verdicts: await readVerdicts(parsed.result, assignment, options.resolved.target.repo_root),
+    };
+  } catch (error) {
+    const failure = reviewerError(error);
+    return {
+      run: {
+        ...base,
+        status: "failed",
+        ...spent,
+        error: failure,
+        timing_ms: Date.now() - started,
+      },
+      verdicts: new Map(
+        assignment.candidates.map(({ index }) => [
+          index,
+          unverified(assignment.reviewerId, `Verification failed: ${failure.message}`),
+        ]),
+      ),
+    };
+  }
+}
+
+/** Codex native review replaces the prompt with its own rubric, so verdicts need structured mode. */
+function verifierConfig(reviewer: ReviewReviewerConfig): ReviewReviewerConfig {
+  return reviewer.sdk === "codex" && reviewer.appServerOptions?.reviewMode === "native"
+    ? {
+        ...reviewer,
+        appServerOptions: { ...reviewer.appServerOptions, reviewMode: "structured" },
+      }
+    : reviewer;
 }
 
 type DistributiveOmit<T, K extends keyof T> = T extends unknown ? Omit<T, K> : never;
@@ -1471,6 +1679,12 @@ function mergeLaneFindings(lanes: SuccessfulLaneArtifact[]): ReviewBatchArtifact
         ...new Set([...(existing.reviewer_ids ?? []), ...(finding.reviewer_ids ?? [])]),
       ];
       existing.lane_ids = [...new Set([...existing.lane_ids, lane.id])];
+      const { verification: _previous, ...rest } = existing;
+      const verification = mergeVerifications(existing.verification, finding.verification);
+      findingsByKey.set(key, {
+        ...rest,
+        ...(verification !== undefined ? { verification } : {}),
+      });
     }
   }
 

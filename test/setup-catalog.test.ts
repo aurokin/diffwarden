@@ -1,13 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { ModelCatalogEntry } from "../src/adapters/types.js";
 import {
-  CUSTOM_MODEL_CHOICE,
-  type ModelCatalogDraft,
-  type ModelCatalogResult,
   buildModelAutocompleteOptions,
   buildModelSelectOptions,
+  CUSTOM_MODEL_CHOICE,
   catalogEffortChoices,
   createModelCatalogSession,
+  type ModelCatalogDraft,
+  type ModelCatalogResult,
 } from "../src/core/setup-catalog.js";
 
 // The interactive flows that consume the catalog session can't run in CI (no TTY), so the

@@ -1,10 +1,9 @@
 import {
-  type ReviewerSdk,
   defaultReviewerModel,
   isReviewerSdk,
+  type ReviewerSdk,
   reviewerCapabilityDefaults,
   reviewerDefaultEffort,
-  reviewerSdkValues,
   reviewerTransportDefaults,
   validateReviewerCapabilityOverrides,
 } from "../adapters/capabilities.js";

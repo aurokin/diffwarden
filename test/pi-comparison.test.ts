@@ -5,6 +5,7 @@ import { createExtensionRuntime } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { cliSpecs } from "../src/adapters/cli-specs.js";
 import type { CliRunResult } from "../src/adapters/cli-types.js";
+import { createPiAdapter } from "../src/adapters/pi.js";
 import {
   piCliAmbientDisableArgs,
   piCliReviewSurfaceArgs,
@@ -12,7 +13,6 @@ import {
   piReviewOutputToolName,
   piSdkReviewTools,
 } from "../src/adapters/pi-tool-policy.js";
-import { createPiAdapter } from "../src/adapters/pi.js";
 import type { ReviewAdapterInput, ReviewReviewerConfig } from "../src/adapters/types.js";
 import { reviewResultJsonSchema } from "../src/core/schema.js";
 
