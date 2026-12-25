@@ -210,6 +210,8 @@ export type WriteReviewReportOptions = {
   provenance?: ReviewReportProvenanceInput;
   now?: Date;
   runId?: string;
+  /** Set when the user did not name the directory, so links in the repository are not followed. */
+  confineTo?: { cwd: string; repoRoot: string };
 };
 
 export type WriteReviewReportResult = {
@@ -269,9 +271,11 @@ export function resolveReportingOptions(options: {
 export async function assertReportDirStaysInRepo(options: {
   cwd: string;
   repoRoot: string;
-  dir: string;
+  reportsDir: string;
+  now?: Date;
 }): Promise<void> {
-  const { cwd, repoRoot, dir } = options;
+  const { cwd, repoRoot } = options;
+  const dir = datedReportDir(options.reportsDir, options.now ?? new Date());
   const realDir = path.relative(await realpathOrResolve(repoRoot), await realpathOrResolve(dir));
   if (realDir.split(path.sep).some((segment) => segment.toLowerCase() === ".git")) {
     throw invalidConfig(`Reports cannot be written inside the .git directory: ${dir}`);
@@ -282,6 +286,15 @@ export async function assertReportDirStaysInRepo(options: {
       `The report directory ${dir} leads outside the repository through a symbolic link. Pass --report-dir with the real path if that is intended.`,
     );
   }
+}
+
+function datedReportDir(reportsDir: string, now: Date): string {
+  return path.join(
+    reportsDir,
+    String(now.getUTCFullYear()),
+    String(now.getUTCMonth() + 1).padStart(2, "0"),
+    String(now.getUTCDate()).padStart(2, "0"),
+  );
 }
 
 export async function writeReviewReport(
@@ -300,12 +313,15 @@ export async function writeReviewReport(
     now,
     runId,
   });
-  const dir = path.join(
-    options.reporting.dir,
-    String(now.getUTCFullYear()),
-    String(now.getUTCMonth() + 1).padStart(2, "0"),
-    String(now.getUTCDate()).padStart(2, "0"),
-  );
+  if (options.confineTo !== undefined) {
+    // Checked before the review too; the date may have changed since.
+    await assertReportDirStaysInRepo({
+      ...options.confineTo,
+      reportsDir: options.reporting.dir,
+      now,
+    });
+  }
+  const dir = datedReportDir(options.reporting.dir, now);
   const filePath = path.join(dir, `${safeTimestamp(now)}-${runId}.json`);
 
   await mkdir(dir, { recursive: true });

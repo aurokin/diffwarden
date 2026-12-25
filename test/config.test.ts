@@ -517,7 +517,7 @@ describe("project config limits", () => {
           engine: "pi",
           provider: "vercel-ai-gateway",
           model: "@cf/openai/gpt-6~latest",
-          providerOptions: { apiKeyEnv: "VERCEL_AI_GATEWAY_API_KEY" },
+          providerOptions: { apiKeyEnv: "AI_GATEWAY_API_KEY" },
         },
       ],
       reporting: { enabled: true, dir: "..reports/diffwarden" },

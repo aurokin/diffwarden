@@ -127,25 +127,34 @@ function hasSameOutcome(left: ReviewResult, right: ReviewResult): boolean {
 }
 
 /** Bounds the scans that text full of unclosed objects would otherwise cause. */
-const maxObjectStarts = 200;
+const maxScannedCharacters = 50_000_000;
 
 /**
- * Parse the JSON objects in a text that start with one of `keys`, in order. Schemas here are
- * strict, so a match cannot start with any other key, and other code in the text is skipped.
+ * Parse the outermost JSON objects in a text that have one of `keys`, in order. An object nested in
+ * another one is data its author quoted, not an answer.
  */
 export function extractJsonObjects(text: string, keys: readonly string[]): unknown[] {
-  const starts = [...text.matchAll(new RegExp(`\\{\\s*"(?:${keys.join("|")})"\\s*:`, "g"))]
-    .map((match) => match.index)
-    .slice(-maxObjectStarts);
   const objects: unknown[] = [];
-  let resumeAt = 0;
-  for (const start of starts) {
-    const end = start < resumeAt ? undefined : jsonObjectEnd(text, start);
+  // Prose and code such as "if (x) {" never open a JSON object.
+  const objectStart = /\{\s*["}]/g;
+  let scanned = 0;
+  for (
+    let match = objectStart.exec(text);
+    match !== null && scanned < maxScannedCharacters;
+    match = objectStart.exec(text)
+  ) {
+    const start = match.index;
+    const end = jsonObjectEnd(text, start);
+    scanned += (end ?? text.length) - start;
     const object = end === undefined ? undefined : parseJsonObject(text.slice(start, end));
-    if (end !== undefined && object !== undefined) {
-      objects.push(object);
-      resumeAt = end;
+    if (end === undefined || object === undefined) {
+      objectStart.lastIndex = start + 1;
+      continue;
     }
+    if (keys.some((key) => Object.hasOwn(object as object, key))) {
+      objects.push(object);
+    }
+    objectStart.lastIndex = end;
   }
   return objects;
 }

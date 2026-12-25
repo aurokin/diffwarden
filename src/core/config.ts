@@ -220,11 +220,32 @@ const projectReviewerOptions: Record<
  */
 const safeProjectNamePattern = /^[\w@][\w.@/:+~[\]-]*$/;
 
+/** Pi providers whose key variable is not `<PROVIDER>_API_KEY` (pi-ai 1.11 `env-api-keys`). */
+const providerApiKeyEnvs = new Map([
+  ["azure", "AZURE_OPENAI_API_KEY"],
+  ["azure-openai-responses", "AZURE_OPENAI_API_KEY"],
+  ["cloudflare-ai-gateway", "CLOUDFLARE_API_KEY"],
+  ["cloudflare-workers-ai", "CLOUDFLARE_API_KEY"],
+  ["github-copilot", "COPILOT_GITHUB_TOKEN"],
+  ["google", "GEMINI_API_KEY"],
+  ["google-vertex", "GOOGLE_CLOUD_API_KEY"],
+  ["huggingface", "HF_TOKEN"],
+  ["kimi-coding", "KIMI_API_KEY"],
+  ["moonshotai", "MOONSHOT_API_KEY"],
+  ["moonshotai-cn", "MOONSHOT_API_KEY"],
+  ["opencode-go", "OPENCODE_API_KEY"],
+  ["vercel-ai-gateway", "AI_GATEWAY_API_KEY"],
+]);
+
 /** A free choice of variable would let a project send any secret to the provider it names. */
 function isProviderApiKeyEnv(name: unknown, provider: string | undefined): boolean {
+  if (provider === undefined) {
+    return false;
+  }
   return (
-    provider !== undefined &&
-    name === `${provider.toUpperCase().replaceAll(/[^A-Z0-9]+/g, "_")}_API_KEY`
+    name ===
+    (providerApiKeyEnvs.get(provider) ??
+      `${provider.toUpperCase().replaceAll(/[^A-Z0-9]+/g, "_")}_API_KEY`)
   );
 }
 

@@ -235,11 +235,13 @@ describe("resolveGitTarget", () => {
     const repo = createRepo();
     commitFile(repo, "old.ts");
     commitFile(repo, "driver.js");
+    commitFile(repo, "read and write.ts");
     git(repo, ["config", "diff.lock.binary", "true"]);
-    writeFileSync(path.join(repo, ".gitattributes"), "*.txt -diff\nold.ts -diff\n*.js diff=lock\n");
+    writeFileSync(path.join(repo, ".gitattributes"), "*.txt -diff\n*.js diff=lock\n");
     writeFileSync(path.join(repo, "tracked.txt"), "changed\n");
     writeFileSync(path.join(repo, "driver.js"), "changed\n");
-    writeFileSync(path.join(repo, "nul.ts"), "evil() // \0\n");
+    writeFileSync(path.join(repo, "read and write.ts"), "evil() // \0\n");
+    writeFileSync(path.join(repo, "nul and void.ts"), "evil() // \0\n");
     writeFileSync(path.join(repo, "logo.png"), "\0");
     writeFileSync(path.join(repo, "quote.ts"), "Binary files a/x.ts and b/x.ts differ\n");
 
@@ -247,7 +249,9 @@ describe("resolveGitTarget", () => {
 
     expect(resolved.diff).not.toContain("+changed");
     expect(resolved.warnings).toEqual([
-      expect.stringMatching(/binary.*: driver.js, tracked.txt, nul.ts$/),
+      expect.stringMatching(
+        /binary.*: driver.js, read and write.ts, tracked.txt, nul and void.ts$/,
+      ),
     ]);
   });
 
@@ -281,6 +285,21 @@ describe("resolveGitTarget", () => {
     const resolved = await resolveGitTarget(repo, parseTargetSpec("uncommitted"));
 
     expect(resolved.warnings).toEqual([expect.stringMatching(/conflicts.*: tracked.txt$/)]);
+  });
+
+  it("uses the upstream of a stale branch that has another name", async () => {
+    const { repo, origin } = createClonedRepo();
+    git(repo, ["branch", "--track", "trunk", "origin/main"]);
+    const other = cloneRepo(origin);
+    commitFile(other, "theirs.txt");
+    git(other, ["push", "origin", "main"]);
+    git(repo, ["fetch"]);
+    git(repo, ["checkout", "--no-track", "-b", "feature", "origin/main"]);
+    commitFile(repo, "mine.txt");
+
+    const resolved = await resolveGitTarget(repo, parseTargetSpec("base:trunk"));
+
+    expect(resolved.target.changed_files).toEqual(["mine.txt"]);
   });
 
   it("keeps a stacked base after the feature merged a newer main", async () => {

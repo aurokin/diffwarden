@@ -266,9 +266,7 @@ export async function resolveExecutable(
     throw missingRequirement(`CLI executable not found: ${executable}`);
   }
 
-  for (const directory of ((env === undefined ? process.env.PATH : env.PATH) ?? "").split(
-    path.delimiter,
-  )) {
+  for (const directory of (searchPath(env) ?? "").split(path.delimiter)) {
     if (!directory) {
       continue;
     }
@@ -284,6 +282,18 @@ export async function resolveExecutable(
   }
 
   throw missingRequirement(`CLI executable not found: ${executable}`);
+}
+
+/** Windows spells it "Path", and a copied environment loses the case-insensitive lookup. */
+export function searchPath(
+  env: NodeJS.ProcessEnv | undefined,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  if (env === undefined || env.PATH !== undefined || platform !== "win32") {
+    return (env ?? process.env).PATH;
+  }
+  const key = Object.keys(env).find((name) => name.toUpperCase() === "PATH");
+  return key === undefined ? undefined : env[key];
 }
 
 function deleteEnvKey(env: NodeJS.ProcessEnv, key: string): void {

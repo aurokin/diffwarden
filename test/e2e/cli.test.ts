@@ -247,6 +247,17 @@ describe("diffwarden CLI e2e", () => {
       await runDiffwarden(repo, [...review, "--report-dir", "out"]);
       expect(readdirSync(outside)).toHaveLength(1);
 
+      const year = String(new Date().getUTCFullYear());
+      mkdirSync(path.join(repo, "real"));
+      symlinkSync(outside, path.join(repo, "real", year));
+      writeFileSync(
+        path.join(repo, "diffwarden.config.json"),
+        JSON.stringify({ reporting: { enabled: true, dir: "real" } }),
+      );
+      await expect(runDiffwarden(repo, review)).rejects.toMatchObject({
+        stderr: expect.stringContaining("leads outside the repository"),
+      });
+
       writeFileSync(
         path.join(repo, "diffwarden.config.json"),
         JSON.stringify({ reporting: { enabled: true, dir: ".git/refs/heads" } }),

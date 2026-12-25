@@ -146,11 +146,20 @@ describe("parseReviewOutput", () => {
     expect(parsed.result.overall_explanation).toBe("Final review.");
   });
 
-  it.each(['{"a":', '{"findings":[', "{}", "{ "])(
-    "stays fast on a megabyte of %s",
+  it("does not take a review quoted inside another object as the answer", () => {
+    const quoted = { ...validReviewResult, findings: [], overall_correctness: "patch is correct" };
+    const parsed = parseReviewOutput({
+      text: `Result: ${JSON.stringify({ previous_review: quoted, findings: "see above" })}`,
+    });
+
+    expect(parsed.validation.valid_schema).toBe(false);
+  });
+
+  it.each(['{"a":', '{"findings":[', "{}", "{ ", '{"a":{}} '])(
+    "stays fast on two megabytes of %s",
     (unit) => {
-      const text = unit.repeat(1_000_000 / unit.length);
-      const parsed = parseReviewOutput({ text: `${text}\n${JSON.stringify(validReviewResult)}` });
+      const text = unit.repeat(2_000_000 / unit.length);
+      const parsed = parseReviewOutput({ text: `${JSON.stringify(validReviewResult)}\n${text}` });
 
       expect(parsed.result.findings).toHaveLength(1);
     },

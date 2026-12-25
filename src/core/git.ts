@@ -200,9 +200,15 @@ async function resolveBaseComparisonRef(
     "--symbolic-full-name",
     `${branch}@{upstream}`,
   ]);
-  // A branch that tracks another one, as `git checkout -b topic origin/main` sets up, is its own
-  // base: the upstream lacks its commits.
-  if (!upstream?.endsWith(`/${branch}`)) {
+  if (upstream === undefined || upstream === "") {
+    return branch;
+  }
+  // A branch with its own commits that tracks another one, as `git checkout -b topic origin/main`
+  // sets up, is its own base: the upstream lacks those commits.
+  if (
+    !upstream.endsWith(`/${branch}`) &&
+    (await tryGit(git, repoRoot, ["merge-base", "--is-ancestor", branch, upstream])) === undefined
+  ) {
     return branch;
   }
   const [localBase, upstreamBase] = await Promise.all(
@@ -345,9 +351,10 @@ function hiddenContentWarnings(diff: string): string[] {
   const binary = diff
     // Content lines start with "+", "-" or a space, so these can only come from Git itself.
     .split("\n")
-    .flatMap((line) => /^Binary files (.+) and (.+) differ$/.exec(line)?.slice(1) ?? [])
-    .filter((name) => name !== "/dev/null")
-    .map((name) => name.replace(/^("?)[ab]\//, "$1"));
+    .flatMap((line) => {
+      const names = /^Binary files (.+) differ$/.exec(line)?.[1];
+      return names === undefined ? [] : binaryFileNames(names);
+    });
   const conflicted = [...diff.matchAll(/^(?:diff --cc|\* Unmerged path) (.+)$/gm)].map(
     ([, name]) => name ?? "",
   );
@@ -361,6 +368,22 @@ function hiddenContentWarnings(diff: string): string[] {
       conflicted,
     ),
   ];
+}
+
+/** Split "a/<old> and b/<new>"; either side can be /dev/null, quoted, or contain " and " itself. */
+function binaryFileNames(names: string): string[] {
+  const created = names.replace(/^\/dev\/null and /, "");
+  const deleted = names.replace(/ and \/dev\/null$/, "");
+  const same = /^("?)a\/(.+)\1 and \1b\/\2\1$/.exec(names)?.[2];
+  const sides =
+    same !== undefined
+      ? [same]
+      : created !== names
+        ? [created]
+        : deleted !== names
+          ? [deleted]
+          : names.split(/ and (?="?b\/)/);
+  return sides.map((name) => name.replace(/^("?)[ab]\/(.*)\1$/, "$2"));
 }
 
 function fileListWarning(message: string, names: readonly string[]): string[] {
