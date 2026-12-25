@@ -204,7 +204,7 @@ describe("reviewerCapabilities", () => {
       readonlyCapability: "tool-restricted",
     });
     expect(getTransportCapability("copilot", "sdk")).toMatchObject({
-      captureMode: "text",
+      captureMode: "native-structured",
       readonlyCapability: "tool-restricted",
     });
     expect(getTransportCapability("copilot", "cli")).toMatchObject({
@@ -235,7 +235,7 @@ describe("reviewerCapabilities", () => {
     expect(reviewerSdkPackage("claude")).toBe("@anthropic-ai/claude-agent-sdk");
     expect(reviewerSdkPackage("pi")).toBe("@earendil-works/pi-coding-agent");
     expect(reviewerSdkPackage("droid")).toBe("@factory/droid-sdk");
-    expect(reviewerSdkPackage("copilot")).toBe("@github/copilot-sdk");
+    expect(reviewerSdkPackage("copilot")).toBe("@microsoft/copilot-sdk");
 
     // CLI-only engines expose no sdk transport, so no SDK package.
     expect(reviewerSdkPackage("codex")).toBeUndefined();

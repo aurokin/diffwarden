@@ -249,11 +249,11 @@ const reviewerCapabilityDefinitions = {
       sdk: {
         transport: "sdk",
         supported: true,
-        sdkPackage: "@github/copilot-sdk",
+        sdkPackage: "@microsoft/copilot-sdk",
         supportsModel: true,
         supportsEffort: true,
         supportsModelCatalog: true,
-        captureMode: "text",
+        captureMode: "native-structured",
         readonlyCapability: "tool-restricted",
       },
       cli: {

@@ -21,7 +21,7 @@ These are repository SDK versions, independent of installed CLIs and review-prom
 | Cursor | 1.0.18 | 1.0.31 (1.7.0 since Diffwarden 0.6.1) |
 | Pi | 0.75.3 | 0.84.4 (1.11 since Diffwarden 0.6.1) |
 | Droid | 0.3.0 | 0.9.1 |
-| Copilot | 1.0.0 | 1.0.13 |
+| Copilot | 1.0.0 | 1.0.13 (`@microsoft/copilot-sdk` 2.0.16 since Diffwarden 0.8.0) |
 | Codex | No SDK dependency | App-server protocol checked against CLI 0.153.4; 0.177.3 and 0.180.0 since 0.6.1 |
 
 Codex's original review source was May 28 commit `462deb0426bf`. The review-process
@@ -824,7 +824,10 @@ DIFFWARDEN_LIVE_CLI=droid DIFFWARDEN_ALLOW_MODEL_SPEND=1 pnpm test:live:cli
 diffwarden review --target uncommitted --reviewer copilot
 ```
 
-The Copilot SDK adapter uses `@github/copilot-sdk` with `mode: "empty"`. Diffwarden disables
+The Copilot SDK adapter uses `@microsoft/copilot-sdk` 2.x, the successor of the deprecated
+`@github/copilot-sdk`, with `mode: "empty"`. SDK 2 loads the runtime into the calling process by
+default; Diffwarden starts it as a child process instead, which keeps the review's environment and
+working directory isolated. Diffwarden disables
 config discovery, custom instructions, MCP Apps, extensions, custom agents,
 plugin/skill/instruction directories, session telemetry, coauthor behavior, and schedule
 management for review sessions. SDK runs use a temporary Copilot home with filtered auth state
@@ -843,6 +846,19 @@ The SDK permission handler
 approves `read` permission requests and rejects shell, write, URL, MCP, memory, custom-tool,
 hook, extension, and other permission kinds.
 
+Reviews are sent with `responseSchema`, so models that support it must answer in the review
+format. The schema leaves out length and range limits, which Anthropic models reject; core still
+checks the full schema. The model list does not say which models support schemas. If the provider
+refuses the schema before the model answers, Diffwarden repeats the request without it and records
+`fallbackReason: "output_schema_rejected"`.
+
+In empty mode the SDK turns off OS keychain access, where `copilot login` normally stores its
+token. Diffwarden uses the first login it finds, in this order: `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`,
+or `GITHUB_TOKEN`; a token stored in the Copilot configuration file; then `gh auth token`. The
+GitHub account needs Copilot access. `diffwarden doctor --reviewer copilot` shows which source
+applies, and artifacts record it as `copilotAuthSource`, never the token itself. The CLI transport
+does not use the `gh` fallback, for reviews or for its model list.
+
 The SDK path listens for `session.idle` after `session.send()` instead of calling
 `sendAndWait()`, whose SDK default wait timeout is not Diffwarden policy. A configured reviewer
 timeout, when set, remains the run-level circuit breaker.
@@ -852,13 +868,13 @@ By default the SDK path reads Copilot auth from `sdkOptions.baseDirectory`, then
 and points the runtime at that staged home. Diffwarden rejects SDK reviews when the source
 Copilot home resolves inside the reviewed workspace, because Copilot's read/search tools are
 intentionally allowed to inspect repository files. Explicit `sdkOptions.executable` runtime
-overrides must speak the SDK's protocol (3 for `@github/copilot-sdk` 1.0.x; CLI 1.0.129 speaks 4
-and is rejected with instructions). They and GitHub CLI auth directories derived from `GH_CONFIG_DIR`, `XDG_CONFIG_HOME`,
+overrides must speak the SDK's protocol (4 for `@microsoft/copilot-sdk` 2.0.x, which Copilot CLI
+1.0.129 speaks; others are rejected with instructions). They and GitHub CLI auth directories derived from `GH_CONFIG_DIR`, `XDG_CONFIG_HOME`,
 `HOME`, `USERPROFILE`, or Windows AppData must also resolve outside the reviewed workspace.
 Set `sdkOptions.executable` to force the SDK runtime to spawn a Copilot-named runtime binary
 or readable `.js` runtime entry. Diffwarden launches `.js` entries through Node. Otherwise,
 Diffwarden resolves the native executable bundled in the SDK's optional
-`@github/copilot-sdk-{platform}` package. The resolved
+`@microsoft/copilot-sdk-{platform}` package. The resolved
 runtime must live outside the reviewed workspace; source-checkout development installs should
 configure an external runtime or use Copilot CLI transport when reviewing the Diffwarden
 repository itself.
