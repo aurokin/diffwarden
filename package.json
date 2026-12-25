@@ -74,7 +74,7 @@
     "@cursor/sdk": "^1.7.0",
     "@earendil-works/pi-coding-agent": "~1.11.0",
     "@factory/droid-sdk": "^0.9.1",
-    "@github/copilot-sdk": "^1.0.13",
+    "@microsoft/copilot-sdk": "2.0.16",
     "commander": "^15.1.0",
     "zod": "^4.6.7"
   },

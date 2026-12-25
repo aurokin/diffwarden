@@ -16,6 +16,7 @@ import {
   copilotCliRemoteOptOutArg,
   copilotModelCatalogEntries,
   createCopilotAdapter,
+  readGithubCliToken,
 } from "../src/adapters/copilot.js";
 import {
   copilotReviewAvailableTools,
@@ -26,6 +27,7 @@ import {
   createCopilotSdkPermissionHandler,
 } from "../src/adapters/copilot-tool-policy.js";
 import type { ReviewAdapterInput, ReviewReviewerConfig } from "../src/adapters/types.js";
+import { reviewResultPortableJsonSchema } from "../src/core/schema.js";
 import { isIntegrationDisabled } from "./integration.js";
 import {
   createLiveAdapterInput,
@@ -37,7 +39,7 @@ import {
 
 describe("createCopilotAdapter", () => {
   it("loads the installed Copilot SDK entrypoint", async () => {
-    await expect(import("@github/copilot-sdk")).resolves.toMatchObject({
+    await expect(import("@microsoft/copilot-sdk")).resolves.toMatchObject({
       CopilotClient: expect.any(Function),
       RuntimeConnection: expect.any(Object),
     });
@@ -69,7 +71,7 @@ describe("createCopilotAdapter", () => {
     );
     expect(preflight?.metadata).toMatchObject({
       transport: "sdk",
-      preferredCaptureMode: "text",
+      preferredCaptureMode: "native-structured",
       readonlyCapability: "tool-restricted",
       sdkVersion: "1.0.0-test",
       copilotToolPolicy: "read-search-allowlist",
@@ -786,8 +788,11 @@ describe("createCopilotAdapter", () => {
 
     expect(JSON.stringify(calls.clientOptions?.env)).not.toMatch(/secret|example\.com/);
     expect(calls.clientOptions?.env).toMatchObject({ COPILOT_OFFLINE: "true" });
+    expect(calls.clientOptions?.github).toEqual({ useLoggedInUser: false });
     expect(calls.sessionConfig).toMatchObject({
-      provider: { baseUrl: expect.stringContaining("http://127.0.0.1:") },
+      model: "diffwarden-probe/probe",
+      inference: { providers: [{ baseUrl: expect.stringContaining("http://127.0.0.1:") }] },
+      github: { capi: { enabled: false } },
     });
     expect(calls.sendOptions).toBeUndefined();
   });
@@ -882,7 +887,9 @@ describe("createCopilotAdapter", () => {
       input({ reviewer: createReviewer({ model: "gpt-test", effort: "max" }) }),
     );
 
-    expect(calls.sessionConfig).toMatchObject({ reasoningEffort: expected });
+    expect(calls.sessionConfig).toMatchObject({
+      inference: { reasoningEffort: expected },
+    });
     expect(output.metadata).toMatchObject({ requestedEffort: "max", resolvedEffort: expected });
   });
 
@@ -992,7 +999,8 @@ describe("createCopilotAdapter", () => {
     });
     expect(output.metadata).toMatchObject({
       transport: "sdk",
-      captureMode: "text",
+      captureMode: "native-structured",
+      copilotAuthSource: "copilot-config",
       readonlyCapability: "tool-restricted",
       sdkVersion: "1.0.0-test",
       copilotToolPolicy: "read-search-allowlist",
@@ -1075,41 +1083,44 @@ describe("createCopilotAdapter", () => {
     expect(calls.sessionConfig).toMatchObject({
       clientName: "diffwarden",
       workingDirectory: "/repo",
-      availableTools: [...copilotSdkReviewAvailableTools],
-      excludedTools: [...copilotReviewExcludedTools],
       enableConfigDiscovery: false,
-      skipCustomInstructions: true,
-      customAgentsLocalOnly: true,
-      coauthorEnabled: false,
-      manageScheduleEnabled: false,
-      requestExtensions: false,
-      enableMcpApps: false,
-      mcpServers: {},
-      enableSkills: false,
-      installedPlugins: [],
-      enableFileHooks: false,
-      enableHostGitOperations: false,
-      enableSessionStore: false,
-      customAgents: [],
-      skillDirectories: [],
-      pluginDirectories: [],
-      instructionDirectories: [],
-      defaultAgent: {
-        excludedTools: [...copilotReviewExcludedTools],
-      },
-      streaming: false,
-      includeSubAgentStreamingEvents: false,
-      mcpOAuthTokenStorage: "in-memory",
-      enableSessionTelemetry: false,
-      infiniteSessions: { enabled: false },
       model: "gpt-requested",
-      reasoningEffort: "high",
+      inference: { reasoningEffort: "high" },
+      tools: {
+        availableTools: [...copilotSdkReviewAvailableTools],
+        excludedTools: [...copilotReviewExcludedTools],
+        manageScheduleEnabled: false,
+      },
+      agents: {
+        definitions: [],
+        directories: [],
+        includedBuiltinAgents: [],
+        localDiscoveryOnly: true,
+        default: { excludedTools: [...copilotReviewExcludedTools] },
+      },
+      skills: {
+        enabled: false,
+        directories: [],
+        includedBuiltinSkills: [],
+        disabledSkills: ["*", "customize-cloud-agent"],
+      },
+      instructions: { skipCustomInstructions: true, directories: [], onDemandDiscovery: false },
+      hooks: { directories: [], enableRepositoryHooks: false, enableHostHooks: false },
+      mcp: { servers: {}, enableApps: false, oauthTokenStorage: "in-memory" },
+      plugins: { directories: [] },
+      extensions: { enabled: false },
+      git: { coauthorEnabled: false, enableHostGitOperations: false },
+      github: { telemetryEnabled: false },
+      state: { infiniteSessions: { enabled: false }, enableCrossSessionStore: false },
+      events: { streaming: false, includeSubAgentStreamingEvents: false },
     });
-    expect(calls.sessionConfig?.disabledSkills).toEqual(["*", "customize-cloud-agent"]);
-    expect(calls.sendOptions).toEqual({ prompt: "review prompt" });
+    expect(calls.sendOptions).toEqual({
+      prompt: "review prompt",
+      responseSchema: reviewResultPortableJsonSchema,
+    });
     expect(calls.usedSendAndWait).not.toBe(true);
     await expect(
-      calls.sessionConfig?.onPermissionRequest?.(
+      calls.sessionConfig?.permissions?.onRequest?.(
         { kind: "read", path: "/repo/file.ts", intention: "" },
         { sessionId: "test" },
       ),
@@ -1121,7 +1132,7 @@ describe("createCopilotAdapter", () => {
       throw new Error("Copilot SDK tool-output temp dir was not captured");
     }
     await expect(
-      calls.sessionConfig?.onPermissionRequest?.(
+      calls.sessionConfig?.permissions?.onRequest?.(
         { kind: "read", path: path.join(toolOutputTempDir, "large-output.txt"), intention: "" },
         { sessionId: "test" },
       ),
@@ -1129,7 +1140,7 @@ describe("createCopilotAdapter", () => {
       kind: "approve-once",
     });
     await expect(
-      calls.sessionConfig?.onPermissionRequest?.(
+      calls.sessionConfig?.permissions?.onRequest?.(
         { kind: "read", path: "/outside/file.ts", intention: "" },
         { sessionId: "test" },
       ),
@@ -1137,7 +1148,7 @@ describe("createCopilotAdapter", () => {
       kind: "reject",
     });
     await expect(
-      calls.sessionConfig?.onPermissionRequest?.(
+      calls.sessionConfig?.permissions?.onRequest?.(
         {
           kind: "write",
           fileName: "/repo/file.ts",
@@ -1237,6 +1248,150 @@ describe("createCopilotAdapter", () => {
     }
   });
 
+  it("signs in with the GitHub CLI token only when no other login is available", async () => {
+    const home = mkdtempSync(path.join(tmpdir(), "diffwarden-copilot-auth-home-"));
+    const executable = createCopilotRuntimeFixture();
+    const reviewer = createReviewer({ sdkOptions: { executable } });
+
+    const fromCli = createMockCopilotAdapter({ githubCliToken: "gho_cli" });
+    const output = await fromCli.adapter.run(input({ reviewer, env: { HOME: home } }));
+    expect(fromCli.calls.clientOptions?.github).toEqual({ token: "gho_cli" });
+    expect(output.metadata).toMatchObject({ copilotAuthSource: "github-cli" });
+    expect(JSON.stringify(output)).not.toContain("gho_cli");
+    expect(JSON.stringify(fromCli.calls.clientOptions?.env)).not.toContain("gho_cli");
+
+    const fromEnv = createMockCopilotAdapter({ githubCliToken: "gho_cli" });
+    await fromEnv.adapter.run(input({ reviewer, env: { HOME: home, GH_TOKEN: "gho_env" } }));
+    expect(fromEnv.calls.askedGithubCli).toBeUndefined();
+    expect(fromEnv.calls.clientOptions?.github).toBeUndefined();
+  });
+
+  it.each([
+    ["gho_cli", "passed", "Copilot login found in the GitHub CLI"],
+    [undefined, "warning", 'Sign in with "gh auth login"'],
+  ])("reports the sign-in source in preflight (gh token %s)", async (token, status, detail) => {
+    const { adapter } = createMockCopilotAdapter(
+      token === undefined ? {} : { githubCliToken: token },
+    );
+
+    const preflight = await adapter.preflight?.({
+      cwd: "/repo",
+      reviewer: createReviewer({ sdkOptions: { executable: createCopilotRuntimeFixture() } }),
+      readonly: true,
+      env: { HOME: "/home/test" },
+    });
+
+    expect(preflight?.checks?.find((check) => check.name === "auth")).toMatchObject({
+      status,
+      detail: expect.stringContaining(detail),
+    });
+    expect(JSON.stringify(preflight)).not.toContain("gho_cli");
+  });
+
+  it("asks again without an output schema when the provider rejects it", async () => {
+    const { adapter, calls } = createMockCopilotAdapter({
+      rejectSchema: "400 Invalid parameter: 'response_format' of type 'json_schema' unsupported",
+      content: JSON.stringify({
+        findings: [],
+        overall_correctness: "patch is correct",
+        overall_explanation: "copilot ok",
+        overall_confidence_score: 1,
+      }),
+    });
+
+    const output = await adapter.run(input());
+
+    expect(calls.sends).toEqual([
+      { prompt: "review prompt", responseSchema: reviewResultPortableJsonSchema },
+      { prompt: "review prompt" },
+    ]);
+    expect(output.structured).toMatchObject({ overall_explanation: "copilot ok" });
+    expect(output.metadata).toMatchObject({
+      captureMode: "text",
+      fallbackReason: "output_schema_rejected",
+    });
+  });
+
+  it("asks again without a schema when the session refuses to send one", async () => {
+    const { adapter, calls } = createMockCopilotAdapter({
+      sendSchemaError: "responseSchema is not supported for this route",
+    });
+
+    const output = await adapter.run(input());
+
+    expect(calls.sends).toHaveLength(2);
+    expect(output.metadata).toMatchObject({ fallbackReason: "output_schema_rejected" });
+  });
+
+  it("recognizes a schema rejection by the parameter the provider names", async () => {
+    const { adapter, calls } = createMockCopilotAdapter({
+      rejectSchema: "Unsupported parameter",
+      rejectDetails: { providerErrorParam: "response_format" },
+    });
+
+    await adapter.run(input());
+
+    expect(calls.sends).toHaveLength(2);
+  });
+
+  it("does not repeat a review after the model has answered", async () => {
+    const { adapter, calls } = createMockCopilotAdapter({
+      rejectSchema: "structured output did not match",
+      preReviewEvents: [{ type: "assistant.usage", data: { model: "gpt-5.4", inputTokens: 10 } }],
+    });
+
+    await expect(adapter.run(input())).rejects.toMatchObject({ code: "reviewer_failed" });
+    expect(calls.sends).toHaveLength(1);
+  });
+
+  it("does not take a denied tool call that mentions a schema for a rejection", async () => {
+    const { adapter, calls } = createMockCopilotAdapter({
+      rejectSchema: "quota exceeded",
+      preReviewEvents: [
+        {
+          type: "session.error",
+          data: { errorType: "permission", message: "denied json-schema.ts" },
+        },
+      ],
+    });
+
+    await expect(adapter.run(input())).rejects.toMatchObject({
+      message: expect.stringContaining("quota exceeded"),
+    });
+    expect(calls.sends).toHaveLength(1);
+  });
+
+  it.each([
+    ["query", "Not logged in", "missing_auth"],
+    ["authentication", "no account", "missing_auth"],
+    [undefined, "Not logged in", "missing_auth"],
+    [undefined, "the author changed", "reviewer_failed"],
+  ])("classifies a %s session error saying %s as %s", async (errorType, message, code) => {
+    const { adapter } = createMockCopilotAdapter({
+      rejectSchema: message,
+      ...(errorType !== undefined ? { rejectErrorType: errorType } : {}),
+    });
+
+    await expect(adapter.run(input())).rejects.toMatchObject({ code });
+  });
+
+  it("does not repeat a review that failed for another reason", async () => {
+    const { adapter, calls } = createMockCopilotAdapter({ rejectSchema: "quota exceeded" });
+
+    await expect(adapter.run(input())).rejects.toMatchObject({
+      message: expect.stringContaining("quota exceeded"),
+    });
+    expect(calls.sends).toHaveLength(1);
+  });
+
+  it("fails when the session is aborted before it finishes", async () => {
+    const { adapter } = createMockCopilotAdapter({ emitAbortedIdle: true });
+
+    await expect(adapter.run(input())).rejects.toMatchObject({
+      message: expect.stringContaining("aborted before it finished"),
+    });
+  });
+
   it("does not start a Copilot session when the SDK base directory is inside the repo root", async () => {
     const { adapter, calls } = createMockCopilotAdapter();
 
@@ -1274,7 +1429,10 @@ describe("createCopilotAdapter", () => {
       overall_correctness: "patch is correct",
       overall_explanation: "copilot ok",
     });
-    expect(calls.sendOptions).toEqual({ prompt: "review prompt" });
+    expect(calls.sendOptions).toEqual({
+      prompt: "review prompt",
+      responseSchema: reviewResultPortableJsonSchema,
+    });
   });
 
   it("ignores stale session idle events emitted while the review prompt send is pending", async () => {
@@ -1459,7 +1617,7 @@ describe("createCopilotAdapter", () => {
     expect(calls.clientOptions?.workingDirectory).toBe("/repo");
     expect(calls.sessionConfig?.workingDirectory).toBe("/repo");
     await expect(
-      calls.sessionConfig?.onPermissionRequest?.(
+      calls.sessionConfig?.permissions?.onRequest?.(
         { kind: "read", path: "/repo/other/file.ts", intention: "" },
         { sessionId: "test" },
       ),
@@ -1914,7 +2072,8 @@ describe("copilotAdapter SDK debug output", () => {
       },
       usage: { model: "model", modelCalls: 1 },
       metadata: {
-        captureMode: "text",
+        captureMode: "native-structured",
+        copilotAuthSource: "none",
         readonlyCapability: "tool-restricted",
         transport: "sdk",
         ...copilotReviewPolicyMetadata(),
@@ -1935,19 +2094,18 @@ describe("copilotAdapter SDK debug output", () => {
     const { adapter, calls, reviewer, env } = debugAdapterSetup();
 
     await adapter.run(input({ reviewer, env }));
-    const { onPermissionRequest: baselineHandler, ...baselineConfig } = calls.sessionConfig ?? {};
+    const { permissions: baselinePermissions, ...baselineConfig } = calls.sessionConfig ?? {};
     const baselineSend = calls.sendOptions;
     await adapter.run(input({ reviewer, env, debugOutput: { onChunk: () => {} } }));
-    const { onPermissionRequest: debuggedHandler, ...debuggedConfig } = calls.sessionConfig ?? {};
+    const { permissions: debuggedPermissions, ...debuggedConfig } = calls.sessionConfig ?? {};
 
     // Debug capture is pure observation on a second subscription: same
     // session config (streaming stays off — no config change) and same prompt.
-    expect(typeof baselineHandler).toBe("function");
-    expect(typeof debuggedHandler).toBe("function");
+    expect(typeof baselinePermissions?.onRequest).toBe("function");
+    expect(typeof debuggedPermissions?.onRequest).toBe("function");
     expect(debuggedConfig).toEqual(baselineConfig);
     expect(debuggedConfig).toMatchObject({
-      streaming: false,
-      includeSubAgentStreamingEvents: false,
+      events: { streaming: false, includeSubAgentStreamingEvents: false },
     });
     expect(calls.sendOptions).toEqual(baselineSend);
   });
@@ -2148,9 +2306,64 @@ describe("copilot model catalog", () => {
       }),
     ).rejects.toMatchObject({
       code: "missing_auth",
-      message: 'copilot is not authenticated — run "copilot" and use /login',
+      // One fixed line: the SDK's own error text never reaches the model picker.
+      message: expect.stringMatching(/^Copilot is not signed in\. (?!.*status 401)/),
     });
     expect(readdirSync(tempRoot)).toEqual([]);
+  });
+
+  it("does not use the gh login for the cli transport's catalog", async () => {
+    const tempRoot = mkdtempSync(path.join(tmpdir(), "diffwarden-copilot-catalog-test-"));
+    const { adapter, calls } = createMockCopilotAdapter({
+      githubCliToken: "gho_cli",
+      listModelsError: "Request failed with status 401",
+    });
+
+    await expect(
+      adapter.listModels?.({
+        cwd: "/repo",
+        reviewer: createReviewer({ transport: "cli" }),
+        env: catalogEnv(tempRoot),
+      }),
+    ).rejects.toMatchObject({
+      message: 'copilot is not authenticated — run "copilot" and use /login',
+    });
+    expect(calls.askedGithubCli).toBeUndefined();
+    expect(calls.clientOptions?.github).toBeUndefined();
+  });
+
+  it("looks up the gh login outside the workspace, with absolute paths", async () => {
+    const root = realpathSync(mkdtempSync(path.join(tmpdir(), "diffwarden-copilot-gh-")));
+    const repo = path.join(root, "repo");
+    const bin = path.join(root, "bin");
+    mkdirSync(path.join(repo, "bin"), { recursive: true });
+    mkdirSync(bin);
+    const script = '#!/bin/sh\nprintf "%s|%s|%s" "$GH_CONFIG_DIR" "$PWD" "$*"\n';
+    for (const directory of [bin, path.join(repo, "bin")]) {
+      writeFileSync(path.join(directory, "gh"), script);
+      chmodSync(path.join(directory, "gh"), 0o755);
+    }
+    const env = { GH_CONFIG_DIR: "../gh-config" };
+
+    await expect(readGithubCliToken({ ...env, PATH: bin }, [repo], repo)).resolves.toBe(
+      `${path.join(root, "gh-config")}|${realpathSync(tmpdir())}|auth token --hostname github.com`,
+    );
+    await expect(
+      readGithubCliToken({ ...env, PATH: path.join(repo, "bin") }, [repo], repo),
+    ).resolves.toBeUndefined();
+  });
+
+  it("stops a gh lookup that is aborted", async () => {
+    const bin = mkdtempSync(path.join(tmpdir(), "diffwarden-copilot-gh-"));
+    writeFileSync(path.join(bin, "gh"), "#!/bin/sh\nexec /bin/sleep 20\n");
+    chmodSync(path.join(bin, "gh"), 0o755);
+    const controller = new AbortController();
+    const pending = readGithubCliToken({ PATH: bin }, ["/repo"], "/repo", {
+      signal: controller.signal,
+    });
+    setTimeout(() => controller.abort(), 50);
+
+    await expect(pending).rejects.toMatchObject({ message: expect.stringMatching(/aborted/) });
   });
 
   it("tears down the client and staged directory when aborted mid-fetch", async () => {
@@ -2234,6 +2447,10 @@ function createMockCopilotAdapter(result: Partial<MockCopilotResult> = {}) {
     readPackageVersion: async () => "1.0.0-test",
     resolveBundledRuntimeExecutable: async () =>
       result.bundledRuntimeExecutable ?? "/sdk/bundled/copilot/index.js",
+    readGithubCliToken: async () => {
+      calls.askedGithubCli = true;
+      return result.githubCliToken;
+    },
   });
   return { adapter, calls };
 }
@@ -2241,11 +2458,12 @@ function createMockCopilotAdapter(result: Partial<MockCopilotResult> = {}) {
 function mockCopilotSdk(
   calls: MockCopilotCalls,
   result: Partial<MockCopilotResult>,
-): typeof import("@github/copilot-sdk") {
+): typeof import("@microsoft/copilot-sdk") {
   class MockCopilotClient {
     constructor(options?: unknown) {
       if (options !== undefined) {
-        calls.clientOptions = options as NonNullable<MockCopilotCalls["clientOptions"]>;
+        const { runtime, ...rest } = options as { runtime: MockRuntimeOptions } & MockClientOptions;
+        calls.clientOptions = { ...runtime, ...rest };
       }
       if (result.throwOnClientConstruction === true) {
         throw new Error("client construction failed");
@@ -2326,6 +2544,17 @@ function mockCopilotSdk(
         ...(result.emitSubagentUsageAfterRootUsage !== undefined
           ? { emitSubagentUsageAfterRootUsage: result.emitSubagentUsageAfterRootUsage }
           : {}),
+        ...(result.rejectSchema !== undefined ? { rejectSchema: result.rejectSchema } : {}),
+        ...(result.rejectErrorType !== undefined
+          ? { rejectErrorType: result.rejectErrorType }
+          : {}),
+        ...(result.rejectDetails !== undefined ? { rejectDetails: result.rejectDetails } : {}),
+        ...(result.sendSchemaError !== undefined
+          ? { sendSchemaError: result.sendSchemaError }
+          : {}),
+        ...(result.emitAbortedIdle !== undefined
+          ? { emitAbortedIdle: result.emitAbortedIdle }
+          : {}),
         ...(result.preReviewEvents !== undefined
           ? { preReviewEvents: result.preReviewEvents }
           : {}),
@@ -2364,12 +2593,13 @@ function mockCopilotSdk(
   return {
     CopilotClient: MockCopilotClient,
     RuntimeConnection: {
-      forStdio(options?: unknown) {
-        calls.runtimeConnectionOptions = options;
-        return { kind: "stdio", options };
+      forSpawnedStdio(options: MockRuntimeOptions) {
+        const { path: runtimePath, args } = options;
+        calls.runtimeConnectionOptions = { path: runtimePath, args };
+        return options;
       },
     },
-  } as unknown as typeof import("@github/copilot-sdk");
+  } as unknown as typeof import("@microsoft/copilot-sdk");
 }
 
 class MockCopilotSession {
@@ -2414,10 +2644,45 @@ class MockCopilotSession {
     return this.handlers.size;
   }
 
-  async send(options: unknown): Promise<string> {
+  async send(options: { prompt: string; responseSchema?: unknown }): Promise<string> {
     this.calls.sendOptions = options;
+    this.calls.sends = [...(this.calls.sends ?? []), options];
     for (const event of this.result.preReviewEvents ?? []) {
       this.emit(event as MockCopilotEvent);
+    }
+    if (this.result.sendSchemaError !== undefined && options.responseSchema !== undefined) {
+      throw new Error(this.result.sendSchemaError);
+    }
+    if (this.result.rejectSchema !== undefined && options.responseSchema !== undefined) {
+      const message = this.result.rejectSchema;
+      queueMicrotask(() =>
+        this.emit({
+          type: "session.error",
+          id: "schema-error",
+          parentId: null,
+          timestamp: new Date().toISOString(),
+          data: {
+            message,
+            ...(this.result.rejectErrorType !== undefined
+              ? { errorType: this.result.rejectErrorType }
+              : {}),
+            ...this.result.rejectDetails,
+          },
+        }),
+      );
+      return "message-id";
+    }
+    if (this.result.emitAbortedIdle === true) {
+      queueMicrotask(() =>
+        this.emit({
+          type: "session.idle",
+          id: "aborted-idle",
+          parentId: null,
+          timestamp: new Date().toISOString(),
+          data: { aborted: true },
+        }),
+      );
+      return "message-id";
     }
     if (this.result.emitIdleAfterSendBeforeReview === true) {
       return await new Promise((resolve) => {
@@ -2751,6 +3016,16 @@ type MockCopilotResult = {
   tools?: string[];
   afterCreateSession?: () => void;
   emitInitialIdle?: boolean;
+  /** Provider message returned for any prompt that carries an output schema. */
+  rejectSchema?: string;
+  rejectErrorType?: string;
+  /** Extra session.error fields sent with rejectSchema. */
+  rejectDetails?: Record<string, unknown>;
+  /** Error thrown by send() itself for any prompt that carries an output schema. */
+  sendSchemaError?: string;
+  emitAbortedIdle?: boolean;
+  /** Token the GitHub CLI would return. */
+  githubCliToken?: string;
   emitRecoverableModelCallError?: boolean;
   emitRecoverablePermissionSessionError?: boolean;
   emitNonRecoverableSessionError?: boolean;
@@ -2775,23 +3050,34 @@ type MockCopilotResult = {
   listModelsError?: string;
 };
 
+type MockClientOptions = {
+  mode?: string;
+  github?: { token?: string; useLoggedInUser?: boolean };
+  telemetry?: Record<string, unknown>;
+};
+
+type MockRuntimeOptions = {
+  path?: string;
+  args?: string[];
+  workingDirectory?: string;
+  baseDirectory?: string;
+  env?: NodeJS.ProcessEnv;
+};
+
 type MockCopilotCalls = {
-  clientOptions?: {
-    mode?: string;
-    workingDirectory?: string;
-    baseDirectory?: string;
-    env?: NodeJS.ProcessEnv;
-    telemetry?: Record<string, unknown>;
-  };
+  /** Client options with the spawned runtime's own options merged in. */
+  clientOptions?: MockClientOptions & MockRuntimeOptions;
   runtimeConnectionOptions?: unknown;
   sessionConfig?: {
-    onPermissionRequest?: (
-      request: Record<string, unknown>,
-      invocation: { sessionId: string },
-    ) => unknown;
+    permissions?: {
+      onRequest?: (request: Record<string, unknown>, invocation: { sessionId: string }) => unknown;
+    };
     [key: string]: unknown;
   };
-  sendOptions?: unknown;
+  sendOptions?: { prompt: string; responseSchema?: unknown };
+  /** Every prompt sent, across sessions. */
+  sends?: Array<{ prompt: string; responseSchema?: unknown }>;
+  askedGithubCli?: boolean;
   usedSendAndWait?: boolean;
   aborted?: boolean;
   disconnected?: boolean;
@@ -2832,7 +3118,7 @@ type MockCopilotEvent =
       parentId: string | null;
       timestamp: string;
       agentId?: string;
-      data: Record<string, never>;
+      data: { aborted?: boolean };
     }
   | {
       type: "session.error";

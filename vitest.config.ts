@@ -10,6 +10,7 @@ export default defineConfig({
       "test/claude-adapter.test.ts",
       "test/cli-adapter.test.ts",
       "test/codex-app-server-adapter.test.ts",
+      "test/copilot-runtime.test.ts",
       "test/git.test.ts",
     ],
     fileParallelism: false,

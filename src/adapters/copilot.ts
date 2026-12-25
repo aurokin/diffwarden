@@ -7,9 +7,9 @@ import type {
   CopilotClient,
   CopilotClientOptions,
   CopilotSession,
-  SessionConfig,
+  CreateSessionOptions,
   SessionEvent,
-} from "@github/copilot-sdk";
+} from "@microsoft/copilot-sdk";
 import { normalizeJsonLikeAdapterOutput } from "../core/adapter-output.js";
 import {
   DiffwardenError,
@@ -18,6 +18,7 @@ import {
   reviewerFailed,
 } from "../core/errors.js";
 import { tryGetRepoRoot } from "../core/git.js";
+import { reviewResultPortableJsonSchema } from "../core/schema.js";
 import { providerQualifiedModel } from "./cli-helpers.js";
 import { execCliFile, resolveExecutable } from "./cli-process.js";
 import {
@@ -51,12 +52,13 @@ import type {
 import { pathIsInsideReviewWorkspace } from "./workspace-paths.js";
 
 // Preflight imports this package directly so broken/missing published entrypoints fail before run.
-const copilotPackageName = "@github/copilot-sdk";
+const copilotPackageName = "@microsoft/copilot-sdk";
 const defaultCopilotExecutable = "copilot";
 const copilotRuntimeArgs = ["--no-auto-update", "--no-remote"];
 const maxSdkWaitMs = 2_147_483_647;
 const copilotIdleWithoutAssistantMessageSettleMs = 250;
 const copilotToolProbeTimeoutMs = 20_000;
+const copilotToolProbeProvider = "diffwarden-probe";
 const copilotToolProbeProviderUrl = "http://127.0.0.1:9/v1";
 const require = createRequire(import.meta.url);
 const copilotAuthStateKeys = new Set([
@@ -75,12 +77,13 @@ const copilotSdkProcessEnvUnsetKeys = [
   "NODE_PATH",
 ];
 
-type CopilotSdk = typeof import("@github/copilot-sdk");
+type CopilotSdk = typeof import("@microsoft/copilot-sdk");
 
 type CopilotAdapterDependencies = {
   loadSdk: () => Promise<CopilotSdk>;
   readPackageVersion: () => Promise<string | undefined>;
   resolveBundledRuntimeExecutable: () => Promise<string>;
+  readGithubCliToken: typeof readGithubCliToken;
 };
 
 type CopilotRunContext = {
@@ -97,6 +100,13 @@ type CopilotSessionResult = {
 
 type CopilotReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
 
+/** Where a session signs in, in the order the runtime itself uses. Never holds the credential. */
+type CopilotAuthSource = "environment" | "copilot-config" | "github-cli" | "none";
+
+type CopilotLookupLimits = { signal?: AbortSignal; timeoutMs?: number };
+
+const cliTransportSignInMessage = 'copilot is not authenticated — run "copilot" and use /login';
+
 type CopilotRunDeadline = {
   expiresAtMs?: number;
 };
@@ -111,24 +121,17 @@ type CopilotStagedBaseDirectory = {
   cleanup(): Promise<void>;
 };
 
-type CopilotReviewSessionConfig = SessionConfig & {
-  enableSkills?: boolean;
-  disabledSkills?: string[];
-  installedPlugins?: [];
-  enableFileHooks?: boolean;
-  enableHostGitOperations?: boolean;
-  enableSessionStore?: boolean;
-};
-
 const defaultCopilotAdapterDependencies: CopilotAdapterDependencies = {
   loadSdk: loadCopilotSdk,
   readPackageVersion: readCopilotPackageVersion,
   resolveBundledRuntimeExecutable: resolveCopilotBundledRuntimeExecutable,
+  readGithubCliToken,
 };
 
 export function createCopilotAdapter(
-  dependencies: CopilotAdapterDependencies = defaultCopilotAdapterDependencies,
+  overrides: Partial<CopilotAdapterDependencies> = {},
 ): ReviewAdapter {
+  const dependencies = { ...defaultCopilotAdapterDependencies, ...overrides };
   return {
     name: "copilot",
     async preflight(input: ReviewAdapterPreflightInput): Promise<ReviewAdapterPreflightResult> {
@@ -143,15 +146,19 @@ export function createCopilotAdapter(
         copilotRunContext(input.runContext)?.packageVersion ??
         (await dependencies.readPackageVersion());
       const reviewRoot = copilotReviewRoot(input);
+      const deadline = createCopilotRunDeadline(input.timeoutMs);
       const runtime = await stageCopilotSdkRuntime(
         dependencies,
         input.reviewer,
         input.env,
         [reviewRoot, input.target.repo_root],
         copilotSourcePathRoot(input),
+        {
+          ...(input.signal !== undefined ? { signal: input.signal } : {}),
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+        },
       );
       const stagedBaseDirectory = runtime.staged;
-      const deadline = createCopilotRunDeadline(input.timeoutMs);
       let client: CopilotClient | undefined;
       let session: CopilotSession | undefined;
 
@@ -163,32 +170,45 @@ export function createCopilotAdapter(
             stagedBaseDirectory.baseDirectory,
             runtime.resolvedExecutable,
             reviewRoot,
+            runtime.githubToken,
           ),
         );
         client = constructedClient;
         const effort = await resolveCopilotSdkRunEffort(constructedClient, input, deadline);
-        session = await withCopilotDeadline({
-          signal: input.signal,
-          deadline,
-          timeoutMessage: "Copilot reviewer timed out starting session",
-          abortMessage: "Copilot reviewer aborted before session startup",
-          operation: () =>
-            constructedClient.createSession(
-              copilotSessionConfig(
-                input.reviewer,
-                effort,
-                reviewRoot,
-                stagedBaseDirectory.toolOutputTempDir,
+        const review = async (responseSchema: Record<string, unknown> | undefined) => {
+          session = await withCopilotDeadline({
+            signal: input.signal,
+            deadline,
+            timeoutMessage: "Copilot reviewer timed out starting session",
+            abortMessage: "Copilot reviewer aborted before session startup",
+            operation: () =>
+              constructedClient.createSession(
+                copilotSessionConfig(
+                  input.reviewer,
+                  effort,
+                  reviewRoot,
+                  stagedBaseDirectory.toolOutputTempDir,
+                ),
               ),
-            ),
-          onCancel: () => constructedClient.stop(),
-          onLateValue: (lateSession) => lateSession.disconnect(),
+            onCancel: () => constructedClient.stop(),
+            onLateValue: (lateSession) => lateSession.disconnect(),
+          });
+          await assertCopilotSessionReviewTools(session, input, deadline);
+          return runCopilotSession(session, input, deadline, responseSchema);
+        };
+        let schemaRejected = false;
+        const result = await review(reviewResultPortableJsonSchema).catch(async (error) => {
+          // The model list does not say which models take an output schema. The provider refuses
+          // before generating anything, so asking again without one costs no review output.
+          if (!(error instanceof CopilotSchemaRejectedError)) {
+            throw error;
+          }
+          schemaRejected = true;
+          await session?.disconnect().catch(() => undefined);
+          return review(undefined);
         });
-        await assertCopilotSessionReviewTools(session, input, deadline);
-        const result = await runCopilotSession(session, input, deadline);
-        const output = normalizeJsonLikeAdapterOutput(
-          result.content,
-          copilotOutputMetadata(input.reviewer, {
+        const output = normalizeJsonLikeAdapterOutput(result.content, {
+          ...copilotOutputMetadata(input.reviewer, {
             baseDirectory: stagedBaseDirectory.baseDirectory,
             sourceBaseDirectory: stagedBaseDirectory.sourceBaseDirectory,
             executable: runtime.executable,
@@ -202,7 +222,11 @@ export function createCopilotAdapter(
             // observation, so there is no streaming gate to reflect.
             debugCapture: input.debugOutput !== undefined,
           }),
-        );
+          copilotAuthSource: runtime.authSource,
+          ...(schemaRejected
+            ? { captureMode: "text", fallbackReason: "output_schema_rejected" }
+            : {}),
+        });
         if (result.usage !== undefined) {
           output.usage = result.usage;
         }
@@ -214,8 +238,8 @@ export function createCopilotAdapter(
 
         const detail = errorMessage(error);
         throwIfCopilotProtocolMismatch(detail, runtime);
-        if (isCopilotAuthFailure(detail)) {
-          throw missingAuth(`Copilot authentication failed: ${detail}`);
+        if (isCopilotAuthFailure(error)) {
+          throw missingAuth(copilotAuthFailureMessage(runtime.authSource, detail));
         }
         throw reviewerFailed(`Copilot reviewer failed: ${detail}`);
       } finally {
@@ -234,14 +258,17 @@ export function createCopilotAdapter(
       const sdk = await dependencies.loadSdk();
       const cwd = path.resolve(input.cwd ?? process.cwd());
       throwIfAborted(input.signal, "Copilot model catalog fetch aborted");
-      // No review target here — the workspace-isolation asserts run scoped to the setup
-      // flow's cwd, keeping the same fail-closed boundary for repo-local runtimes/auth.
+      // No review target here — the workspace-isolation asserts cover the setup flow's cwd and
+      // the repository around it, keeping the same fail-closed boundary for repo-local
+      // runtimes/auth.
+      const workspaceRoots = [cwd, (await tryGetRepoRoot(cwd)) ?? cwd];
       const runtime = await stageCopilotSdkRuntime(
         dependencies,
         input.reviewer,
         input.env,
-        [cwd],
+        workspaceRoots,
         cwd,
+        { ...(input.signal !== undefined ? { signal: input.signal } : {}) },
       );
       let client: CopilotClient | undefined;
       // The SDK's listModels() takes no signal, so stopping the client is the only
@@ -263,6 +290,7 @@ export function createCopilotAdapter(
             runtime.staged.baseDirectory,
             runtime.resolvedExecutable,
             cwd,
+            runtime.githubToken,
           ),
         );
         await client.start();
@@ -276,8 +304,13 @@ export function createCopilotAdapter(
         throwIfAborted(input.signal, "Copilot model catalog fetch aborted");
         const detail = errorMessage(error);
         throwIfCopilotProtocolMismatch(detail, runtime);
-        if (isCopilotAuthFailure(detail)) {
-          throw missingAuth('copilot is not authenticated — run "copilot" and use /login');
+        if (isCopilotAuthFailure(error)) {
+          // The model picker prints this line, so leave out the SDK's own error text.
+          throw missingAuth(
+            copilotEffectiveTransport(input.reviewer) === "cli"
+              ? cliTransportSignInMessage
+              : copilotAuthFailureMessage(runtime.authSource),
+          );
         }
         throw reviewerFailed(`Copilot model catalog fetch failed: ${detail}`);
       } finally {
@@ -293,13 +326,16 @@ type CopilotStagedRuntime = {
   resolvedExecutable: string;
   staged: CopilotStagedBaseDirectory;
   env: NodeJS.ProcessEnv;
+  authSource: CopilotAuthSource;
+  /** Only set when the GitHub CLI supplied it; other sources reach the runtime by themselves. */
+  githubToken: string | undefined;
 };
 
 /**
  * Shared staging for review runs and catalog listing: resolve the runtime executable, enforce
  * the workspace-isolation boundaries, stage the isolated base directory (with auth state), and
- * build the process env. `workspaceRoots` is [reviewRoot, repo_root] for reviews and [cwd] for
- * catalog listing. Callers own `staged.cleanup()`.
+ * build the process env. `workspaceRoots` is [reviewRoot, repo_root] for reviews and the cwd
+ * plus its repository for catalog listing. Callers own `staged.cleanup()`.
  */
 async function stageCopilotSdkRuntime(
   dependencies: CopilotAdapterDependencies,
@@ -307,6 +343,7 @@ async function stageCopilotSdkRuntime(
   env: NodeJS.ProcessEnv | undefined,
   workspaceRoots: readonly string[],
   sourcePathRoot: string,
+  limits: CopilotLookupLimits,
 ): Promise<CopilotStagedRuntime> {
   const executable = copilotSdkExecutable(reviewer);
   const resolvedExecutable =
@@ -336,8 +373,121 @@ async function stageCopilotSdkRuntime(
     staged.homeDirectory,
     staged.toolOutputTempDir,
   );
-  return { executable, resolvedExecutable, staged, env: processEnv };
+  try {
+    // CLI reviews never use the gh login, so their catalog must not come from that account.
+    const auth = await resolveCopilotSdkAuth(
+      copilotEffectiveTransport(reviewer) === "cli"
+        ? { ...dependencies, readGithubCliToken: async () => undefined }
+        : dependencies,
+      sourceBaseDirectory,
+      env,
+      workspaceRoots,
+      sourcePathRoot,
+      limits,
+    );
+    return { executable, resolvedExecutable, staged, env: processEnv, ...auth };
+  } catch (error) {
+    await staged.cleanup().catch(() => undefined);
+    throw error;
+  }
 }
+
+const copilotAuthEnvKeys = [
+  "COPILOT_GITHUB_TOKEN",
+  "GH_TOKEN",
+  "GITHUB_TOKEN",
+  "GITHUB_COPILOT_API_TOKEN",
+];
+
+/**
+ * "copilot login" normally stores its token in the OS keychain, which the SDK turns off in empty
+ * mode (it sets COPILOT_DISABLE_KEYTAR), and gh does the same with its own token. Without help an
+ * SDK review would only work with a token in the environment or in plain text. The runtime's last
+ * documented source is "gh auth token", so ask gh from the user's real environment.
+ */
+async function resolveCopilotSdkAuth(
+  dependencies: CopilotAdapterDependencies,
+  sourceBaseDirectory: string,
+  env: NodeJS.ProcessEnv | undefined,
+  workspaceRoots: readonly string[],
+  sourcePathRoot: string,
+  limits: CopilotLookupLimits,
+): Promise<{ authSource: CopilotAuthSource; githubToken: string | undefined }> {
+  const effectiveEnv = env ?? process.env;
+  if (copilotAuthEnvKeys.some((key) => effectiveEnv[key]?.trim())) {
+    return { authSource: "environment", githubToken: undefined };
+  }
+  const { copilotTokens } = await readCopilotSdkAuthState(sourceBaseDirectory);
+  if (copilotTokens !== undefined) {
+    return { authSource: "copilot-config", githubToken: undefined };
+  }
+  const githubToken = await dependencies.readGithubCliToken(
+    env,
+    workspaceRoots,
+    sourcePathRoot,
+    limits,
+  );
+  return { authSource: githubToken === undefined ? "none" : "github-cli", githubToken };
+}
+
+/** The token gh would use for github.com, or undefined when gh is missing or signed out. */
+export async function readGithubCliToken(
+  env: NodeJS.ProcessEnv | undefined,
+  workspaceRoots: readonly string[],
+  sourcePathRoot: string,
+  limits: CopilotLookupLimits = {},
+): Promise<string | undefined> {
+  try {
+    throwIfAborted(limits.signal, "Copilot login lookup aborted");
+    const executable = await resolveExecutable("gh", env);
+    if (await pathIsInsideReviewWorkspace(workspaceRoots, executable)) {
+      return undefined;
+    }
+    const { stdout } = await execCliFile(
+      executable,
+      ["auth", "token", "--hostname", "github.com"],
+      {
+        // gh runs outside the workspace, so relative config paths must not follow its directory.
+        env: absoluteGithubAuthEnv(env ?? process.env, sourcePathRoot),
+        cwd: tmpdir(),
+        timeout: Math.min(10_000, limits.timeoutMs ?? 10_000),
+        ...(limits.signal !== undefined ? { signal: limits.signal } : {}),
+      },
+    );
+    return stdout.trim() || undefined;
+  } catch {
+    throwIfAborted(limits.signal, "Copilot login lookup aborted");
+    return undefined;
+  }
+}
+
+function absoluteGithubAuthEnv(env: NodeJS.ProcessEnv, sourcePathRoot: string): NodeJS.ProcessEnv {
+  const absolute = { ...env };
+  for (const key of ["GH_CONFIG_DIR", "XDG_CONFIG_HOME", "HOME", "USERPROFILE", "APPDATA"]) {
+    const value = env[key]?.trim();
+    if (value) {
+      absolute[key] = resolveCopilotReviewPath(value, sourcePathRoot);
+    }
+  }
+  return absolute;
+}
+
+const copilotSignInHelp =
+  'SDK reviews cannot read a Copilot login from the OS keychain. Sign in with "gh auth login", set COPILOT_GITHUB_TOKEN, or use transport: "cli".';
+
+function copilotAuthFailureMessage(source: CopilotAuthSource, detail?: string): string {
+  const message =
+    source === "none"
+      ? `Copilot is not signed in. ${copilotSignInHelp}`
+      : `Copilot did not accept the login from ${copilotAuthSourceLabels[source]}.`;
+  return detail === undefined ? message : `${message} (${detail})`;
+}
+
+const copilotAuthSourceLabels: Record<Exclude<CopilotAuthSource, "none">, string> = {
+  environment: "environment variables",
+  "copilot-config": "the Copilot configuration file",
+  "github-cli": "the GitHub CLI",
+};
 
 function copilotEffectiveTransport(reviewer: ReviewReviewerConfig): "sdk" | "cli" {
   return reviewer.transport === "cli" ? "cli" : "sdk";
@@ -514,8 +664,9 @@ async function assertCopilotRuntimeReviewTools(
         staged.baseDirectory,
         runtime.resolvedExecutable,
         staged.homeDirectory,
+        undefined,
       ),
-      useLoggedInUser: false,
+      github: { useLoggedInUser: false },
     });
     client = probeClient;
     const tools = await withCopilotDeadline({
@@ -524,16 +675,31 @@ async function assertCopilotRuntimeReviewTools(
       timeoutMessage: "Copilot SDK runtime timed out resolving review tools",
       abortMessage: "Copilot SDK tool check aborted",
       operation: async () => {
+        const config = copilotSessionConfig(
+          input.reviewer,
+          undefined,
+          staged.homeDirectory,
+          staged.toolOutputTempDir,
+        );
+        // Tool names depend on the model family, so probe with the requested model.
+        const modelId = providerQualifiedModel(input.reviewer) ?? "diffwarden-tool-probe";
         const session = await probeClient.createSession({
-          ...copilotSessionConfig(
-            input.reviewer,
-            undefined,
-            staged.homeDirectory,
-            staged.toolOutputTempDir,
-          ),
-          // Tool names depend on the model family, so probe with the requested model.
-          model: providerQualifiedModel(input.reviewer) ?? "diffwarden-tool-probe",
-          provider: { type: "openai", baseUrl: copilotToolProbeProviderUrl, apiKey: "unused" },
+          ...config,
+          model: `${copilotToolProbeProvider}/probe`,
+          inference: {
+            providers: [
+              {
+                name: copilotToolProbeProvider,
+                type: "openai",
+                baseUrl: copilotToolProbeProviderUrl,
+                apiKey: "unused",
+              },
+            ],
+            models: [
+              { provider: copilotToolProbeProvider, id: "probe", modelId, wireModel: modelId },
+            ],
+          },
+          github: { ...config.github, capi: { enabled: false } },
         });
         const resolved = (await resolveCopilotSessionTools(session)) ?? [];
         await session.disconnect().catch(() => undefined);
@@ -613,6 +779,14 @@ async function prepareCopilotAdapter(
     sourcePathRoot,
   );
   const effort = copilotSdkEffort(input.reviewer.effort);
+  const { authSource } = await resolveCopilotSdkAuth(
+    dependencies,
+    baseDirectory,
+    input.env,
+    [reviewRoot, input.cwd],
+    sourcePathRoot,
+    { ...(input.signal !== undefined ? { signal: input.signal } : {}) },
+  );
 
   return {
     preflight: {
@@ -624,9 +798,11 @@ async function prepareCopilotAdapter(
         },
         {
           name: "auth",
-          status: "skipped",
+          status: authSource === "none" ? "warning" : "passed",
           detail:
-            "Copilot SDK authentication is delegated to the Copilot runtime and stored Copilot/GitHub credentials.",
+            authSource === "none"
+              ? `No Copilot login found. ${copilotSignInHelp}`
+              : `Copilot login found in ${copilotAuthSourceLabels[authSource]}; Copilot checks it when the review starts.`,
         },
         {
           name: "runtime",
@@ -672,6 +848,7 @@ async function prepareCopilotAdapter(
         ...(input.reviewer.model !== undefined ? { model: input.reviewer.model } : {}),
         ...copilotModelMetadata(input.reviewer),
         ...copilotSdkEffortMetadata(input.reviewer),
+        copilotAuthSource: authSource,
         copilotBaseDirectory: baseDirectory,
         copilotBaseDirectorySource: copilotBaseDirectorySource(input.reviewer, input.env),
         copilotRuntimeSource: executable === undefined ? "sdk-bundled" : "config",
@@ -731,7 +908,7 @@ export function copilotCliRemoteOptOutArg(helpOutput: string): string {
 
 async function loadCopilotSdk(): Promise<CopilotSdk> {
   try {
-    return await import("@github/copilot-sdk");
+    return await import("@microsoft/copilot-sdk");
   } catch (error) {
     throw missingRequirement(`Failed to load ${copilotPackageName}: ${errorMessage(error)}`);
   }
@@ -788,7 +965,7 @@ export async function resolveCopilotBundledRuntimeExecutable(): Promise<string> 
 
 function copilotBundledRuntimeCandidates(packageRoot: string): string[] {
   const sdkRequire = createRequire(path.join(packageRoot, "package.json"));
-  // Copilot SDK 1.0.13 ships its native runtime in platform optional dependencies.
+  // The SDK ships its native runtime in platform optional dependencies.
   const report = process.platform === "linux" ? process.report.getReport() : undefined;
   const header = isRecord(report) ? report.header : undefined;
   const platform =
@@ -796,11 +973,11 @@ function copilotBundledRuntimeCandidates(packageRoot: string): string[] {
       ? "linuxmusl"
       : process.platform;
   const target = `${platform}-${process.arch}`;
-  const runtimePackage = `@github/copilot-sdk-${target}`;
+  const runtimePackage = `@microsoft/copilot-sdk-${target}`;
   const searchPaths = sdkRequire.resolve.paths(runtimePackage) ?? [];
   const executable = process.platform === "win32" ? "copilot-runtime.exe" : "copilot-runtime";
   return searchPaths.map((base) =>
-    path.join(base, "@github", `copilot-sdk-${target}`, "prebuilds", target, executable),
+    path.join(base, "@microsoft", `copilot-sdk-${target}`, "prebuilds", target, executable),
   );
 }
 
@@ -1216,16 +1393,19 @@ function copilotClientOptions(
   baseDirectory: string,
   resolvedExecutable: string,
   workingDirectory: string,
+  githubToken: string | undefined,
 ): CopilotClientOptions {
   return {
     mode: "empty",
-    workingDirectory,
-    baseDirectory,
-    env,
-    // Keep runtime environment and cwd isolated; JavaScript overrides launch through Node.
-    connection: sdk.RuntimeConnection.forStdio({
+    // SDK 2 loads the runtime into this process by default. A child process keeps the review's
+    // environment and working directory isolated, and a runtime crash out of Diffwarden.
+    runtime: sdk.RuntimeConnection.forSpawnedStdio({
       ...copilotRuntimeLaunchCommand(resolvedExecutable),
+      baseDirectory,
+      workingDirectory,
+      env,
     }),
+    ...(githubToken !== undefined ? { github: { token: githubToken } } : {}),
   };
 }
 
@@ -1252,54 +1432,52 @@ function copilotSessionConfig(
   effort: CopilotReasoningEffort | undefined,
   reviewRoot: string,
   toolOutputTempDir: string,
-): SessionConfig {
+): CreateSessionOptions {
   const model = providerQualifiedModel(reviewer);
-  const config: CopilotReviewSessionConfig = {
+  return {
     clientName: "diffwarden",
     workingDirectory: reviewRoot,
-    availableTools: [...copilotSdkReviewAvailableTools],
-    excludedTools: [...copilotReviewExcludedTools],
     enableConfigDiscovery: false,
-    skipCustomInstructions: true,
-    customAgentsLocalOnly: true,
-    coauthorEnabled: false,
-    manageScheduleEnabled: false,
-    requestExtensions: false,
-    enableMcpApps: false,
-    mcpServers: {},
-    enableSkills: false,
-    disabledSkills: ["*", "customize-cloud-agent"],
-    installedPlugins: [],
-    enableFileHooks: false,
-    enableHostGitOperations: false,
-    enableSessionStore: false,
-    customAgents: [],
-    skillDirectories: [],
-    pluginDirectories: [],
-    instructionDirectories: [],
-    defaultAgent: {
+    ...(model !== undefined ? { model } : {}),
+    ...(effort !== undefined ? { inference: { reasoningEffort: effort } } : {}),
+    tools: {
+      availableTools: [...copilotSdkReviewAvailableTools],
       excludedTools: [...copilotReviewExcludedTools],
+      manageScheduleEnabled: false,
     },
-    streaming: false,
-    includeSubAgentStreamingEvents: false,
-    mcpOAuthTokenStorage: "in-memory",
-    enableSessionTelemetry: false,
-    infiniteSessions: { enabled: false },
-    onPermissionRequest: createCopilotSdkPermissionHandler(reviewRoot, [toolOutputTempDir]),
+    permissions: {
+      onRequest: createCopilotSdkPermissionHandler(reviewRoot, [toolOutputTempDir]),
+    },
+    agents: {
+      definitions: [],
+      directories: [],
+      includedBuiltinAgents: [],
+      localDiscoveryOnly: true,
+      default: { excludedTools: [...copilotReviewExcludedTools] },
+    },
+    skills: {
+      enabled: false,
+      directories: [],
+      includedBuiltinSkills: [],
+      disabledSkills: ["*", "customize-cloud-agent"],
+    },
+    instructions: { skipCustomInstructions: true, directories: [], onDemandDiscovery: false },
+    hooks: { directories: [], enableRepositoryHooks: false, enableHostHooks: false },
+    mcp: { servers: {}, enableApps: false, oauthTokenStorage: "in-memory" },
+    plugins: { directories: [] },
+    extensions: { enabled: false },
+    git: { coauthorEnabled: false, enableHostGitOperations: false },
+    github: { telemetryEnabled: false },
+    state: { infiniteSessions: { enabled: false }, enableCrossSessionStore: false },
+    events: { streaming: false, includeSubAgentStreamingEvents: false },
   };
-  if (model !== undefined) {
-    config.model = model;
-  }
-  if (effort !== undefined) {
-    config.reasoningEffort = effort;
-  }
-  return config;
 }
 
 async function runCopilotSession(
   session: CopilotSession,
   input: ReviewAdapterInput,
   deadline: CopilotRunDeadline,
+  responseSchema: Record<string, unknown> | undefined,
 ): Promise<CopilotSessionResult> {
   // Debug capture rides a second, debug-only subscription so a defect in the
   // summary renderer stays structurally separated from the result handler
@@ -1312,7 +1490,7 @@ async function runCopilotSession(
   const unsubscribeDebug =
     activity === undefined ? undefined : session.on((event: SessionEvent) => activity.event(event));
   try {
-    return await runCopilotSessionInner(session, input, deadline);
+    return await runCopilotSessionInner(session, input, deadline, responseSchema);
   } finally {
     // Both paths — success and throw — drop the debug subscription and flush.
     unsubscribeDebug?.();
@@ -1324,21 +1502,29 @@ async function runCopilotSessionInner(
   session: CopilotSession,
   input: ReviewAdapterInput,
   deadline: CopilotRunDeadline,
+  responseSchema: Record<string, unknown> | undefined,
 ): Promise<CopilotSessionResult> {
   let lastAssistantContent: string | undefined;
   let lastAssistantModel: string | undefined;
   let usage: CopilotUsageTotals | undefined;
   let lastUsageEffort: string | undefined;
+  let modelAnswered = false;
   const unsubscribe = session.on((event: SessionEvent) => {
     if (!isRootCopilotSessionEvent(event)) {
       return;
     }
     if (event.type === "assistant.message") {
+      modelAnswered = true;
+      if (event.data.toolRequests !== undefined && event.data.toolRequests.length > 0) {
+        // Text sent along with tool calls is commentary, not the review.
+        return;
+      }
       lastAssistantContent = event.data.content;
       lastAssistantModel = event.data.model ?? lastAssistantModel;
       return;
     }
     if (event.type === "assistant.usage") {
+      modelAnswered = true;
       usage = addCopilotUsage(usage, event.data);
       lastAssistantModel = event.data.model ?? lastAssistantModel;
       lastUsageEffort = event.data.reasoningEffort ?? lastUsageEffort;
@@ -1346,12 +1532,24 @@ async function runCopilotSessionInner(
   });
 
   try {
-    await waitForCopilotIdle(session, input, deadline, () => ({
+    await waitForCopilotIdle(session, input, deadline, responseSchema, () => ({
       content: lastAssistantContent,
       usage,
       model: lastAssistantModel,
       effort: lastUsageEffort,
     }));
+  } catch (error) {
+    // Only the error that ended the run counts, since a denied tool call may mention schemas too,
+    // and only before the model answered, so a retry never repeats paid work.
+    if (
+      responseSchema !== undefined &&
+      !modelAnswered &&
+      !(error instanceof DiffwardenError) &&
+      isCopilotSchemaRejection(error)
+    ) {
+      throw new CopilotSchemaRejectedError(errorMessage(error));
+    }
+    throw error;
   } finally {
     unsubscribe();
   }
@@ -1366,6 +1564,29 @@ async function runCopilotSessionInner(
     ...(lastAssistantModel !== undefined ? { model: lastAssistantModel } : {}),
     ...(lastUsageEffort !== undefined ? { effort: lastUsageEffort } : {}),
   };
+}
+
+class CopilotSchemaRejectedError extends Error {}
+
+/** Whether a provider or the runtime refused the output schema rather than the request itself. */
+function isCopilotSchemaRejection(error: unknown): boolean {
+  const details = error instanceof CopilotSessionError ? error.data : undefined;
+  const text = [errorMessage(error), details?.providerErrorParam, details?.providerErrorCode].join(
+    " ",
+  );
+  return /response.?(?:format|schema)|json.?schema|structured.?output|output_config|output_format|text\.format/i.test(
+    text,
+  );
+}
+
+/** The error that ended a session; run() decides how to report it. */
+class CopilotSessionError extends Error {
+  constructor(
+    message: string,
+    readonly data?: Extract<SessionEvent, { type: "session.error" }>["data"],
+  ) {
+    super(message);
+  }
 }
 
 const copilotAdditiveUsageFields = [
@@ -1412,6 +1633,7 @@ async function waitForCopilotIdle(
   session: CopilotSession,
   input: ReviewAdapterInput,
   deadline: CopilotRunDeadline,
+  responseSchema: Record<string, unknown> | undefined,
   currentResult: () => {
     content: string | undefined;
     usage: unknown;
@@ -1422,7 +1644,7 @@ async function waitForCopilotIdle(
   let unsubscribeIdle: (() => void) | undefined;
   let promptStarted = false;
   let finishIdle: (() => void) | undefined;
-  let sessionError: string | undefined;
+  let sessionError: CopilotSessionError | undefined;
   let sawIdleBeforePromptStarted = false;
   let sawIdleWithoutAssistantMessage = false;
   let idleWithoutAssistantMessageTimer: NodeJS.Timeout | undefined;
@@ -1445,6 +1667,11 @@ async function waitForCopilotIdle(
     finishIdle = finish;
     unsubscribeIdle = session.on((event: SessionEvent) => {
       if (!isRootCopilotSessionEvent(event)) {
+        return;
+      }
+      if (event.type === "session.idle" && event.data.aborted === true) {
+        sessionError ??= new CopilotSessionError("the session was aborted before it finished");
+        finish();
         return;
       }
       if (event.type === "session.idle" && !promptStarted) {
@@ -1478,16 +1705,17 @@ async function waitForCopilotIdle(
         return;
       }
       if (event.type === "session.error" && !isRecoverableCopilotSessionError(event.data)) {
-        sessionError = sessionError ?? formatEventData(event.data);
+        sessionError ??= new CopilotSessionError(formatEventData(event.data), event.data);
         finish();
         return;
       }
       if (event.type === "session.shutdown" && promptStarted) {
         if (event.data.shutdownType === "error" && sessionError === undefined) {
-          sessionError =
+          sessionError = new CopilotSessionError(
             typeof event.data.errorReason === "string" && event.data.errorReason.trim()
               ? event.data.errorReason.trim()
-              : formatEventData(event.data);
+              : formatEventData(event.data),
+          );
         }
         finish();
       }
@@ -1501,7 +1729,10 @@ async function waitForCopilotIdle(
       timeoutMessage: "Copilot reviewer timed out waiting for session idle",
       abortMessage: "Copilot reviewer aborted before sending prompt",
       operation: async () => {
-        await session.send({ prompt: input.prompt });
+        await session.send({
+          prompt: input.prompt,
+          ...(responseSchema !== undefined ? { responseSchema } : {}),
+        });
         promptStarted = true;
         if (copilotSessionResultHasAssistantMessage(currentResult())) {
           await new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -1513,7 +1744,7 @@ async function waitForCopilotIdle(
     });
     const result = currentResult();
     if (sessionError !== undefined) {
-      throw reviewerFailed(`Copilot reviewer failed: ${sessionError}`);
+      throw sessionError;
     }
     if (result.content === undefined) {
       throw reviewerFailed("Copilot reviewer became idle without producing an assistant message");
@@ -1987,8 +2218,13 @@ function throwIfAborted(signal: AbortSignal | undefined, message: string): void 
   throw reviewerFailed(message);
 }
 
-function isCopilotAuthFailure(detail: string): boolean {
-  return /auth|login|log in|not authenticated|unauthorized|forbidden|401|403/i.test(detail);
+function isCopilotAuthFailure(error: unknown): boolean {
+  if (error instanceof CopilotSessionError && error.data?.errorType === "authentication") {
+    return true;
+  }
+  return /\b(?:o?auth|authenticat\w*|authoriz\w*|unauthenticated|unauthorized|forbidden|log ?in|logged in|signed in|401|403)\b/i.test(
+    errorMessage(error),
+  );
 }
 
 function helpOutputHasFlag(output: string, flag: string): boolean {

@@ -154,6 +154,32 @@ export const reviewResultStrictJsonSchema = {
   },
 } as const;
 
+/**
+ * The strict schema without value limits. Anthropic models reject minLength, minimum, and maximum
+ * in an output schema, so engines that serve several providers send this one. Core still applies
+ * the full schema to the answer.
+ */
+export const reviewResultPortableJsonSchema = withoutValueLimits(
+  reviewResultStrictJsonSchema,
+) as Record<string, unknown>;
+
+function withoutValueLimits(schema: unknown): unknown {
+  if (Array.isArray(schema)) {
+    return schema.map(withoutValueLimits);
+  }
+  if (typeof schema !== "object" || schema === null) {
+    return schema;
+  }
+  return Object.fromEntries(
+    Object.entries(schema)
+      .filter(([key, value]) => {
+        const limit = key === "minLength" || key === "minimum" || key === "maximum";
+        return !(limit && typeof value === "number");
+      })
+      .map(([key, value]) => [key, withoutValueLimits(value)]),
+  );
+}
+
 export const reviewArtifactResultSchema = reviewResultSchema.extend({
   findings: z.array(reviewArtifactFindingSchema),
   overall_correctness: artifactOverallCorrectnessSchema,

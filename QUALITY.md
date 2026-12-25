@@ -37,7 +37,8 @@ model calls. Prefer pure seams here for command construction, parsing, validatio
 runner orchestration, and resolver command selection.
 
 `test:process` covers fake CLI/app-server process canaries: executable resolution, stdio capture,
-exit classification, abort/reaping, and app-server lifecycle behavior. Do not add process tests
+exit classification, abort/reaping, app-server lifecycle behavior, and Copilot reviews through the
+real SDK runtime against a local model server. Do not add process tests
 just to inspect deterministic argv/env construction or parser behavior; cover those in
 `test:unit`.
 
