@@ -102,6 +102,20 @@ describe("citedRepoFile", () => {
     expect(await citedRepoFile(repo, `${repo}/link/../secret`)).toBeUndefined();
     expect(await citedRepoFile(repo, "src/a.ts/below")).toBeUndefined();
   });
+
+  it("checks the path it returns when a cited directory is missing", async () => {
+    await symlink(path.join(base, "outside", "secret"), path.join(repo, "leak"));
+    await symlink(path.join(base, "outside", "nested"), path.join(repo, "link"));
+    expect(await citedRepoFile(repo, "leak")).toBeUndefined();
+    expect(await citedRepoFile(repo, "missing/../leak")).toBeUndefined();
+    expect(await citedRepoFile(repo, "link/../leak")).toBeUndefined();
+    expect(await citedRepoFile(repo, "link/missing/../a")).toBeUndefined();
+  });
+
+  it("keeps a cited link apart from its target", async () => {
+    await symlink(path.join("src", "a.ts"), path.join(repo, "tool"));
+    expect(await citedRepoFile(repo, "tool")).toBe(path.join(repo, "tool"));
+  });
 });
 
 describe("readVerdicts", () => {

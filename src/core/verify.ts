@@ -24,7 +24,7 @@ export type VerificationCandidate = {
   /** Label used in the prompt and echoed in the verdict. */
   label: string;
   finding: ReviewArtifactFinding;
-  /** Real file the finding cites; see `citedRepoFile`. */
+  /** Checked path the finding cites; see `citedRepoFile`. */
   file: string;
 };
 
@@ -34,9 +34,10 @@ export type VerificationAssignment = {
 };
 
 /**
- * The file a cited path really leads to, spelled from the repository root, or undefined when it
- * leaves the repository or cannot be resolved. Verifiers are sent this path, so the file that was
- * checked is the file they open.
+ * The repository path a finding cites, with links in its directory resolved, or undefined when it
+ * leads outside the repository or cannot be resolved. A cited link stays itself, because Git
+ * reviews the link and not its target. Verifiers are sent this path, so the containment check
+ * resolves this path and not the original spelling.
  */
 export async function citedRepoFile(
   repoRoot: string,
@@ -45,8 +46,11 @@ export async function citedRepoFile(
   // Joining by hand keeps "link/.." intact: path.resolve would drop it without following the link.
   const cited = path.isAbsolute(citedPath) ? citedPath : `${repoRoot}${path.sep}${citedPath}`;
   try {
-    const [root, file] = await Promise.all([realpathOrResolve(repoRoot), realpathOrResolve(cited)]);
-    return isPathInside(root, file) ? path.join(repoRoot, path.relative(root, file)) : undefined;
+    const root = await realpathOrResolve(repoRoot);
+    const file = path.join(await realpathOrResolve(path.dirname(cited)), path.basename(cited));
+    return isPathInside(root, file) && isPathInside(root, await realpathOrResolve(file))
+      ? path.join(repoRoot, path.relative(root, file))
+      : undefined;
   } catch {
     return undefined;
   }
