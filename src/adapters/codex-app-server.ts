@@ -2,16 +2,7 @@ import { type ChildProcess, type ChildProcessWithoutNullStreams, spawn } from "n
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { constants } from "node:fs";
-import {
-  access,
-  copyFile,
-  mkdir,
-  mkdtemp,
-  readFile,
-  rm,
-  symlink,
-  writeFile,
-} from "node:fs/promises";
+import { access, rm } from "node:fs/promises";
 import { type Socket, createConnection } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
@@ -33,6 +24,7 @@ import {
   cliExecutableSelection,
 } from "./cli-helpers.js";
 import { resolveExecutable, trimForMetadata } from "./cli-process.js";
+import { codexCliHome, createIsolatedCodexHome } from "./codex-home.js";
 import {
   type CodexAppServerReviewMode,
   type CodexWebSearchMode,
@@ -45,12 +37,12 @@ import {
 import {
   codexAppServerDeveloperInstructions,
   codexAppServerExecEnabled,
-  codexAppServerIsolatedDisableArgs,
   codexAppServerReviewThreadParams,
   codexAppServerTurnPermissionParams,
   codexNativeReviewEffectiveWebSearchReason,
   codexNativeReviewOutput,
   codexNativeReviewStructuredFindings,
+  codexReviewToolConfig,
 } from "./codex-tool-policy.js";
 import {
   type ResolutionSource,
@@ -74,6 +66,7 @@ import type {
   ReviewAdapterPreflightResult,
   ReviewReviewerConfig,
 } from "./types.js";
+import { pathIsInsideReviewWorkspace } from "./workspace-paths.js";
 
 type JsonRpcMessage = Record<string, unknown>;
 
@@ -182,14 +175,14 @@ export function createCodexAppServerAdapter(): ReviewAdapter {
  * `model/list`) — the CLI transport has no listing surface, so BOTH codex transports list
  * here, using the same binary and auth.json the CLI uses.
  *
- * The connection is FORCED into stdio-isolated mode: setup drafts carry no appServerOptions,
- * so the derived mode would be "auto" — which spawns a detached, unref()'d shared daemon
+ * The connection is FORCED into stdio-isolated mode: a reviewer configured for "auto" would
+ * otherwise spawn a detached, unref()'d shared daemon
  * under the user's real CODEX_HOME whose close() only drops the socket; a catalog fetch would
  * leak that daemon and mutate shared state. Isolated close() kills the child group and removes
  * the temporary CODEX_HOME, so aborting the fetch (timeout, Esc) actively tears down.
  *
- * Isolation does not lose custom catalogs: the temp home's config (isolatedCodexConfig)
- * carries the source home's `model_providers` tables and auth.json — the same inheritance
+ * Isolation does not lose custom catalogs: the temp home (codex-home.ts) carries the source
+ * home's model and provider settings plus auth.json — the same inheritance
  * every stdio-isolated review run uses — so a custom provider's models list identically here.
  */
 export async function codexAppServerListModels(
@@ -197,11 +190,13 @@ export async function codexAppServerListModels(
 ): Promise<ModelCatalogEntry[]> {
   const executableSelection = codexAppServerExecutableSelection(input.reviewer);
   const executable = await resolveExecutable(executableSelection.executable, input.env);
-  const options: CodexAppServerOptions = {
-    ...codexAppServerOptions(input.reviewer, input.env),
-    mode: "stdio-isolated",
-    sharedCodexHome: false,
-  };
+  const options = codexAppServerOptions(
+    {
+      ...input.reviewer,
+      appServerOptions: { ...input.reviewer.appServerOptions, mode: "stdio-isolated" },
+    },
+    input.env,
+  );
 
   const pending = new Map<string | number, PendingRequest>();
   let nextId = 1;
@@ -223,6 +218,7 @@ export async function codexAppServerListModels(
       executable,
       env: input.env,
       options,
+      reviewRoots: input.cwd !== undefined ? [input.cwd] : [],
       onMessage: (message) => {
         if (!isJsonRpcResponse(message)) {
           return;
@@ -375,7 +371,7 @@ async function prepareCodexAppServerAdapter(
   const executableSelection = codexAppServerExecutableSelection(input.reviewer);
   const resolvedExecutable = await resolveExecutable(executableSelection.executable, input.env);
   const options = codexAppServerOptions(input.reviewer, input.env);
-  await assertCodexAuthAvailable(authHomeForMode(options, input.env));
+  await assertCodexAuthAvailable(options.codexHome);
 
   const metadata: ReviewAdapterPreflightResult["metadata"] = {
     readonlyCapability: "enforced",
@@ -422,7 +418,7 @@ async function prepareCodexAppServerAdapter(
           detail:
             options.mode === "stdio-isolated"
               ? "Diffwarden will create and remove a temporary CODEX_HOME for this review."
-              : `Diffwarden will use shared CODEX_HOME ${options.codexHome}; existing Codex config, auth, plugins, apps, and daemon state may apply.`,
+              : `Diffwarden will use shared CODEX_HOME ${options.codexHome}; existing Codex config, auth, plugins, apps, and daemon state may apply. If that home trusts the reviewed repository, its .codex/config.toml applies too, except MCP servers and hooks.`,
         },
         {
           name: "exec",
@@ -540,6 +536,7 @@ class CodexAppServerSession {
       executable: this.executable,
       env: this.input.env,
       options: this.options,
+      reviewRoots: [this.input.target.repo_root, this.input.cwd],
       onMessage: (message) => this.onMessage(message),
       onFailure: (error) => {
         this.rejectAll(error);
@@ -570,7 +567,10 @@ class CodexAppServerSession {
       this.notify("initialized");
       const threadResponse = await this.call("thread/start", {
         cwd: this.input.cwd,
-        ...codexAppServerThreadConfig(this.options),
+        config: {
+          ...codexAppServerThreadConfig(this.options),
+          ...(await this.repositoryMcpServerOverrides()),
+        },
         developerInstructions: [codexAppServerDeveloperInstructions, this.input.systemPrompt]
           .filter(Boolean)
           .join("\n\n"),
@@ -593,6 +593,26 @@ class CodexAppServerSession {
       removeAbortListener();
       await (this.abortCleanup ?? this.close());
     }
+  }
+
+  /**
+   * A shared server applies the reviewed repository's `.codex/config.toml` when the user's
+   * Codex config trusts that repository, and would launch its MCP servers for this thread.
+   * Disable each one by name. Layers Codex already disabled are skipped: overriding a server
+   * that is not otherwise defined is a config error.
+   */
+  private async repositoryMcpServerOverrides(): Promise<Record<string, unknown>> {
+    if (!this.options.sharedCodexHome) {
+      return {};
+    }
+    const response = await this.call("config/read", {
+      cwd: this.input.cwd,
+      includeLayers: true,
+    });
+    const names = repositoryMcpServerNames(response);
+    return names.length === 0
+      ? {}
+      : { mcp_servers: Object.fromEntries(names.map((name) => [name, { enabled: false }])) };
   }
 
   /**
@@ -1109,6 +1129,7 @@ async function openCodexAppServerConnection(options: {
   executable: string;
   env: NodeJS.ProcessEnv | undefined;
   options: CodexAppServerOptions;
+  reviewRoots: readonly string[];
   onMessage: (message: JsonRpcMessage) => void;
   onFailure: (error: Error) => void;
   /** Raw child-stderr tee; only meaningful for stdio-isolated, which owns a child. */
@@ -1124,6 +1145,7 @@ async function openStdioIsolatedConnection(options: {
   executable: string;
   env: NodeJS.ProcessEnv | undefined;
   options: CodexAppServerOptions;
+  reviewRoots: readonly string[];
   onMessage: (message: JsonRpcMessage) => void;
   onFailure: (error: Error) => void;
   onStderrChunk?: (text: string) => void;
@@ -1132,6 +1154,7 @@ async function openStdioIsolatedConnection(options: {
     executable: options.executable,
     env: options.env,
     options: options.options,
+    reviewRoots: options.reviewRoots,
   });
   let stderr = "";
   const stdout = createInterface({ input: spawned.child.stdout });
@@ -1594,13 +1617,26 @@ async function spawnCodexAppServer(options: {
   executable: string;
   env: NodeJS.ProcessEnv | undefined;
   options: CodexAppServerOptions;
+  reviewRoots: readonly string[];
 }): Promise<SpawnedAppServer> {
-  const codexHome = await createIsolatedCodexHome(options.env, options.options);
+  // The home holds provider credentials, which other reviewers could read in the repository.
+  if (await pathIsInsideReviewWorkspace(options.reviewRoots, tmpdir())) {
+    throw reviewerFailed(
+      "Codex temporary directory resolved inside the review workspace; set TMPDIR, TMP, or TEMP outside the repository before running Codex reviews.",
+    );
+  }
+  const sourceHome = options.options.codexHome;
+  await assertCodexAuthAvailable(sourceHome);
+  const codexHome = await createIsolatedCodexHome({
+    sourceHome,
+    prefix: path.join(tmpdir(), "diffwarden-codex-home-"),
+    inheritWebSearch: options.options.webSearchPolicy === "inherit",
+  });
   const env = {
     ...(options.env ?? process.env),
     CODEX_HOME: codexHome,
   };
-  const args = ["app-server", "--listen", "stdio://", ...codexAppServerIsolatedDisableArgs];
+  const args = ["app-server", "--listen", "stdio://"];
   try {
     const child = spawn(options.executable, args, {
       cwd: path.join(codexHome, "workspace"),
@@ -1615,107 +1651,12 @@ async function spawnCodexAppServer(options: {
   }
 }
 
-async function createIsolatedCodexHome(
-  env: NodeJS.ProcessEnv | undefined,
-  options: CodexAppServerOptions,
-): Promise<string> {
-  const sourceHome = codexAuthHome(env);
-  const authPath = path.join(sourceHome, "auth.json");
-  try {
-    await access(authPath, constants.R_OK);
-  } catch {
-    throw missingAuth(`Codex auth.json not found or not readable: ${authPath}`);
-  }
-
-  const codexHome = await mkdtemp(path.join(tmpdir(), "diffwarden-codex-home-"));
-  try {
-    await mkdir(path.join(codexHome, "workspace"));
-    const targetAuthPath = path.join(codexHome, "auth.json");
-    try {
-      await symlink(authPath, targetAuthPath);
-    } catch {
-      await copyFile(authPath, targetAuthPath);
-    }
-    await writeFile(
-      path.join(codexHome, "config.toml"),
-      await isolatedCodexConfig(sourceHome, options),
-      "utf8",
-    );
-    return codexHome;
-  } catch (error) {
-    await rm(codexHome, { force: true, recursive: true });
-    throw error;
-  }
-}
-
-async function isolatedCodexConfig(
-  sourceHome: string,
-  options: CodexAppServerOptions,
-): Promise<string> {
-  const sourceConfig = await readSourceConfig(sourceHome);
-  const providerConfig = sourceConfig === undefined ? "" : extractModelProviderConfig(sourceConfig);
-  const webSearchConfig =
-    options.webSearchPolicy === "inherit" && sourceConfig !== undefined
-      ? extractTopLevelConfigAssignment(sourceConfig, "web_search")
-      : "";
-  return [
-    webSearchConfig,
-    `approval_policy = "never"`,
-    `sandbox_mode = "read-only"`,
-    providerConfig,
-    "",
-  ]
-    .filter((part) => part.length > 0)
-    .join("\n");
-}
-
-async function readSourceConfig(sourceHome: string): Promise<string | undefined> {
-  try {
-    return await readFile(path.join(sourceHome, "config.toml"), "utf8");
-  } catch (error) {
-    if (isNodeErrorWithCode(error, "ENOENT")) {
-      return undefined;
-    }
-    throw error;
-  }
-}
-
-function extractModelProviderConfig(config: string): string {
-  const lines = config.split(/\r?\n/);
-  const selected: string[] = [];
-  let inModelProviderTable = false;
-
-  for (const line of lines) {
-    const header = tomlTableHeader(line);
-    if (header !== undefined) {
-      inModelProviderTable = header === "model_providers" || header.startsWith("model_providers.");
-    }
-    if (inModelProviderTable) {
-      selected.push(line);
-    }
-  }
-
-  return selected.join("\n").trim();
-}
-
-function extractTopLevelConfigAssignment(config: string, key: string): string {
-  for (const line of config.split(/\r?\n/)) {
-    if (tomlTableHeader(line) !== undefined) {
-      return "";
-    }
-    if (new RegExp(`^\\s*${escapeRegExp(key)}\\s*=`).test(line)) {
-      return line.trim();
-    }
-  }
-  return "";
-}
-
 function codexAppServerOptions(
   reviewer: ReviewReviewerConfig,
   env: NodeJS.ProcessEnv | undefined,
 ): CodexAppServerOptions {
   const mode = codexAppServerMode(reviewer);
-  const codexHome = resolveCodexHome(reviewer, env);
+  const codexHome = resolveCodexHome(reviewer, env, mode);
   const webSearchPolicy = codexAppServerWebSearchPolicy(reviewer);
   const webSearchMode = codexWebSearchMode(webSearchPolicy);
   return {
@@ -1733,7 +1674,7 @@ function codexAppServerOptions(
 function codexAppServerMode(reviewer: ReviewReviewerConfig): CodexAppServerMode {
   const value = reviewer.appServerOptions?.mode;
   if (value === undefined) {
-    return "auto";
+    return "stdio-isolated";
   }
   if (value === "auto" || value === "attach" || value === "launch" || value === "stdio-isolated") {
     return value;
@@ -1741,21 +1682,41 @@ function codexAppServerMode(reviewer: ReviewReviewerConfig): CodexAppServerMode 
   throw reviewerFailed(`Invalid Codex appServerOptions.mode: ${String(value)}`);
 }
 
-function codexAppServerThreadConfig(
-  options: CodexAppServerOptions,
-): { config: Record<string, string> } | Record<string, never> {
-  const config: Record<string, string> = {};
+function codexAppServerThreadConfig(options: CodexAppServerOptions): Record<string, unknown> {
+  const config: Record<string, unknown> = { ...codexReviewToolConfig };
   if (options.reviewMode === "native") {
     config.web_search = "disabled";
     if (options.effort !== undefined) {
       config.model_reasoning_effort = options.effort;
     }
-    return { config };
+    return config;
   }
   if (options.webSearchMode !== undefined) {
     config.web_search = options.webSearchMode;
   }
-  return Object.keys(config).length === 0 ? {} : { config };
+  return config;
+}
+
+function repositoryMcpServerNames(response: unknown): string[] {
+  const layers = isRecord(response) && Array.isArray(response.layers) ? response.layers : undefined;
+  if (layers === undefined) {
+    throw reviewerFailed(
+      "codex app-server did not report its config layers, so repository MCP servers cannot be ruled out",
+    );
+  }
+  const names = layers.flatMap((layer) => {
+    if (
+      !isRecord(layer) ||
+      stringAtPath(layer, ["name", "type"]) !== "project" ||
+      typeof layer.disabledReason === "string" ||
+      !isRecord(layer.config) ||
+      !isRecord(layer.config.mcp_servers)
+    ) {
+      return [];
+    }
+    return Object.keys(layer.config.mcp_servers);
+  });
+  return [...new Set(names)];
 }
 
 function codexAppServerWebSearchMetadata(options: CodexAppServerOptions): Record<string, string> {
@@ -1830,18 +1791,22 @@ function codexNativeReviewTarget(
   }
 }
 
+/**
+ * The home shared modes run in, and the one stdio-isolated reads auth and provider settings
+ * from. DIFFWARDEN_CODEX_AUTH_HOME wins only in the isolated mode, where it names that source.
+ */
 function resolveCodexHome(
   reviewer: ReviewReviewerConfig,
   env: NodeJS.ProcessEnv | undefined,
+  mode: CodexAppServerMode,
 ): string {
   const effectiveEnv = env ?? process.env;
   const configured = optionalStringOption(reviewer.appServerOptions, "codexHome");
+  const sharedHome = configured || effectiveEnv.DIFFWARDEN_CODEX_HOME?.trim();
+  const authHome = effectiveEnv.DIFFWARDEN_CODEX_AUTH_HOME?.trim();
   return absoluteHomePath(
-    configured ||
-      effectiveEnv.DIFFWARDEN_CODEX_HOME?.trim() ||
-      effectiveEnv.DIFFWARDEN_CODEX_AUTH_HOME?.trim() ||
-      effectiveEnv.CODEX_HOME?.trim() ||
-      path.join(effectiveEnv.HOME?.trim() || homedir(), ".codex"),
+    (mode === "stdio-isolated" ? authHome || sharedHome : sharedHome || authHome) ||
+      codexCliHome(effectiveEnv),
   );
 }
 
@@ -1849,22 +1814,6 @@ function absoluteHomePath(value: string): string {
   const expanded =
     value === "~" || value.startsWith("~/") ? path.join(homedir(), value.slice(2)) : value;
   return path.resolve(expanded);
-}
-
-function authHomeForMode(
-  options: CodexAppServerOptions,
-  env: NodeJS.ProcessEnv | undefined,
-): string {
-  return options.mode === "stdio-isolated" ? codexAuthHome(env) : options.codexHome;
-}
-
-function codexAuthHome(env: NodeJS.ProcessEnv | undefined): string {
-  const effectiveEnv = env ?? process.env;
-  return (
-    effectiveEnv.DIFFWARDEN_CODEX_AUTH_HOME?.trim() ||
-    effectiveEnv.CODEX_HOME?.trim() ||
-    path.join(effectiveEnv.HOME?.trim() || homedir(), ".codex")
-  );
 }
 
 async function assertCodexAuthAvailable(codexHome: string): Promise<void> {
@@ -2050,15 +1999,6 @@ function booleanAtPath(value: unknown, keys: string[]): boolean | undefined {
     current = current[key];
   }
   return typeof current === "boolean" ? current : undefined;
-}
-
-function tomlTableHeader(line: string): string | undefined {
-  const match = /^\s*\[([^\]]+)\]\s*(?:#.*)?$/.exec(line);
-  return match?.[1]?.trim();
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

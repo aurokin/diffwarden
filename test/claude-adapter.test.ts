@@ -1,9 +1,10 @@
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   claudeDisallowedTools,
+  claudeMinimumVersion,
   claudeReviewTools,
   claudeSdkReviewPolicyCliFlags,
 } from "../src/adapters/claude-tool-policy.js";
@@ -321,6 +322,10 @@ describe("claudeAdapter", () => {
       authMethod: "oauth_token",
       executable: "claude",
     });
+    // A repository's .claude/settings.json must not decide how the review signs in.
+    expect(readFileSync(path.join(fakeBin, "claude.auth-cwd"), "utf8")).toContain(
+      "diffwarden-claude-auth-",
+    );
     expect(calls[0]?.options?.pathToClaudeCodeExecutable).toBe("claude");
     expect(calls[0]?.options?.env).toMatchObject({
       CLAUDE_CODE_OAUTH_TOKEN: "test-setup-token",
@@ -717,6 +722,209 @@ describe("claudeAdapter", () => {
     });
   });
 
+  it.each([
+    ["2.1.256", false],
+    ["2.0.999", false],
+    ["2.1.257", true],
+    ["2.2.0", true],
+    ["unknown", false],
+  ])("checks that Claude Code %s can confine reads", async (version, supported) => {
+    const env = { PATH: createEnvSensitiveFakeClaudeExecutable({ version }) };
+    const runtime = resolveClaudeRuntime({
+      env,
+      reviewer: { id: "claude", sdk: "claude", readonly: true },
+    });
+
+    if (supported) {
+      await expect(runtime).resolves.toMatchObject({ authMode: "claude-code" });
+    } else {
+      await expect(runtime).rejects.toMatchObject({
+        code: "missing_requirement",
+        message: expect.stringContaining("too old to confine a review"),
+      });
+    }
+  });
+
+  it("isolates the run from memory, outside files, and mentions in the diff", async () => {
+    const result = { type: "result", subtype: "success", structured_output: validReview() };
+    const { adapter, calls } = createMockClaudeAdapter([result, result] as MockClaudeResult[]);
+    const env = { ANTHROPIC_API_KEY: "test-key" };
+    const base = input({ env });
+
+    await adapter.run({
+      ...base,
+      cwd: "/repo/src",
+      target: { ...base.target, repo_root: "/repo" },
+    });
+    await adapter.runStructured?.({
+      cwd: "/repo",
+      reviewer: base.reviewer,
+      prompt: "repair this",
+      schema: { type: "object" },
+      env,
+    });
+
+    for (const call of calls) {
+      expect(call.options).toMatchObject({
+        verbatimPrompts: true,
+        settings: { permissions: { blockReadsOutsideWorkingDirectories: true } },
+        settingsDelivery: "argv",
+        mcpServersDelivery: "argv",
+        env: { ...env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" },
+      });
+    }
+    expect(calls[0]?.options).toMatchObject({ additionalDirectories: ["/repo"] });
+  });
+
+  it("stops the SDK run when Claude Code offers a tool outside the policy", async () => {
+    const { adapter } = createMockClaudeStreamAdapter([
+      { type: "system", subtype: "init", tools: ["Read", "Bash"] },
+      { type: "result", subtype: "success", structured_output: validReview() },
+    ] as MockClaudeStreamMessage[]);
+
+    await expect(
+      adapter.run(input({ env: { ANTHROPIC_API_KEY: "test-key" } })),
+    ).rejects.toMatchObject({
+      code: "reviewer_failed",
+      message: expect.stringContaining("Bash"),
+    });
+  });
+
+  it("fails on an API error delivered as a successful result", async () => {
+    const { adapter } = createMockClaudeAdapter([
+      { type: "result", subtype: "success", is_error: true, result: "API Error: 529 Overloaded" },
+    ] as unknown as MockClaudeResult[]);
+
+    await expect(adapter.run(input({ env: { ANTHROPIC_API_KEY: "test-key" } }))).rejects.toThrow(
+      "Claude reviewer failed: API Error: 529 Overloaded",
+    );
+  });
+
+  it("records the model a safety refusal switched to", async () => {
+    const { adapter } = createMockClaudeStreamAdapter([
+      { type: "assistant", message: { model: "claude-opus-5-6", content: [] } },
+      {
+        type: "system",
+        subtype: "model_refusal_fallback",
+        direction: "retry",
+        original_model: "claude-opus-5-6",
+        fallback_model: "claude-sonnet-5-6",
+      },
+      { type: "assistant", message: { model: "claude-sonnet-5-6", content: [] } },
+      { type: "result", subtype: "success", structured_output: validReview() },
+    ] as MockClaudeStreamMessage[]);
+
+    const output = await adapter.run(
+      input({
+        env: { ANTHROPIC_API_KEY: "test-key" },
+        reviewer: { id: "claude", sdk: "claude", model: "opus", readonly: true },
+      }),
+    );
+
+    expect(output.metadata).toMatchObject({
+      requestedModel: "opus",
+      resolvedModel: "claude-sonnet-5-6",
+      modelResolutionSource: "provider-result",
+      modelSwitchReason: "safety-refusal",
+      fallbackModelUsed: "true",
+    });
+  });
+
+  it("sends and reports the lowest effort when a model cannot stop thinking", async () => {
+    const models = [
+      {
+        value: "opus",
+        resolvedModel: "claude-opus-5-6",
+        supportsEffort: true,
+        supportedEffortLevels: ["low", "high"],
+        supportsThinkingOff: false,
+      },
+      {
+        value: "claude-opus-5",
+        supportsEffort: true,
+        supportedEffortLevels: ["low", "high"],
+        supportsThinkingOff: true,
+      },
+    ];
+    const env = { ANTHROPIC_API_KEY: "test-key" };
+    const runOff = async (model: string) => {
+      const reviewer = {
+        id: "claude",
+        sdk: "claude" as const,
+        model,
+        effort: "off",
+        readonly: true,
+      };
+      const prepared = await createMockClaudePreflightAdapter(models).adapter.prepare?.({
+        cwd: process.cwd(),
+        reviewer,
+        readonly: true,
+        env,
+      });
+      const { adapter, calls } = createMockClaudeAdapter([
+        { type: "result", subtype: "success", structured_output: validReview() },
+      ] as MockClaudeResult[]);
+      const output = await adapter.run(input({ env, reviewer, runContext: prepared?.runContext }));
+      return { options: calls[0]?.options, metadata: output.metadata };
+    };
+
+    const always = await runOff("opus");
+    expect(always.options).toMatchObject({ effort: "low" });
+    expect(always.options).not.toHaveProperty("thinking");
+    expect(always.metadata).toMatchObject({
+      effort: "low",
+      requestedEffort: "off",
+      resolvedEffort: "low",
+      thinkingOff: "model-unsupported",
+    });
+
+    const optional = await runOff("claude-opus-5");
+    expect(optional.options).toMatchObject({ thinking: { type: "disabled" } });
+    expect(optional.options).not.toHaveProperty("effort");
+    expect(optional.metadata).toMatchObject({ effort: "off", resolvedEffort: "off" });
+    expect(optional.metadata).not.toHaveProperty("thinkingOff");
+  });
+
+  it("accepts pinned ids through resolvedModel, and unlisted claude-* ids with a warning", async () => {
+    const { adapter } = createMockClaudePreflightAdapter([
+      {
+        value: "sonnet",
+        resolvedModel: "claude-sonnet-5-6",
+        supportsEffort: true,
+        supportedEffortLevels: ["low", "high"],
+      },
+    ]);
+    const preflight = (model: string, fallbackModel?: string) =>
+      adapter.preflight?.({
+        cwd: process.cwd(),
+        reviewer: {
+          id: "claude",
+          sdk: "claude",
+          model,
+          effort: "high",
+          readonly: true,
+          ...(fallbackModel !== undefined ? { fallbackModel } : {}),
+        },
+        readonly: true,
+        env: { ANTHROPIC_API_KEY: "test-key" },
+      });
+    const modelCheck = async (...args: Parameters<typeof preflight>) =>
+      (await preflight(...args))?.checks.find((check) => check.name === "model");
+
+    expect(await modelCheck("claude-sonnet-5-6")).toMatchObject({
+      status: "passed",
+      detail: expect.stringContaining("claude-sonnet-5-6"),
+    });
+    expect(await modelCheck("claude-opus-4-1-20250805")).toMatchObject({
+      status: "warning",
+      detail: expect.stringContaining("claude-opus-4-1-20250805"),
+    });
+    expect(await modelCheck("sonnet", "claude-opus-4-1-20250805")).toMatchObject({
+      status: "warning",
+    });
+    await expect(preflight("gpt-6")).rejects.toMatchObject({ code: "invalid_model" });
+  });
+
   it("fails clearly when no Claude auth path is available", async () => {
     await expect(claudeAdapter.run(input({ env: { PATH: "" } }))).rejects.toMatchObject({
       code: "missing_auth",
@@ -755,7 +963,10 @@ describe("claudeAdapter", () => {
     );
 
     expect(calls[0]?.options?.pathToClaudeCodeExecutable).toBe("claude");
-    expect(calls[0]?.options?.env).toEqual({ PATH: "/fake/bin" });
+    expect(calls[0]?.options?.env).toEqual({
+      PATH: "/fake/bin",
+      CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+    });
     expect(output.metadata).toMatchObject({
       authMode: "claude-code",
       authPreference: "auto",
@@ -1338,7 +1549,18 @@ describe("claudeAdapter", () => {
         supportsEffort: true,
         supportedEffortLevels: ["low", "medium", "high", "max"],
       },
-      { value: "haiku", displayName: "Haiku", supportsEffort: false },
+      {
+        value: "haiku",
+        displayName: "Haiku",
+        supportsEffort: false,
+        resolvedModel: "claude-haiku-4-5-20251001",
+      },
+      {
+        value: "claude-opus-5",
+        supportsEffort: true,
+        supportedEffortLevels: ["low", "high"],
+        supportsThinkingOff: true,
+      },
     ]);
 
     const models = await adapter.listModels?.({
@@ -1349,15 +1571,16 @@ describe("claudeAdapter", () => {
     expect(models).toEqual([
       // Unknown effort support (no supportsEffort flag) stays un-narrowed.
       { value: "default", displayName: "Default (recommended)" },
-      // Native levels plus always-deliverable "off" and low-backed "minimal".
+      // Native levels plus low-backed "minimal"; "off" only where thinking can stop.
       {
         value: "sonnet",
         displayName: "Sonnet",
-        supportedEffortLevels: ["off", "minimal", "low", "medium", "high", "max"],
+        supportedEffortLevels: ["minimal", "low", "medium", "high", "max"],
         default: true,
       },
       // Declared no effort support narrows to off-only.
       { value: "haiku", displayName: "Haiku", supportedEffortLevels: ["off"] },
+      { value: "claude-opus-5", supportedEffortLevels: ["off", "minimal", "low", "high"] },
     ]);
     // Same locked-down query options as model preflight; the query is closed after use.
     expect(calls[0]?.options).toMatchObject({
@@ -1593,7 +1816,17 @@ type MockClaudeModel = {
   displayName?: string;
   supportsEffort?: boolean;
   supportedEffortLevels?: string[];
+  resolvedModel?: string;
+  supportsThinkingOff?: boolean;
 };
+
+/** The SDK yields an error result and then throws instead of finishing (0.3.357). */
+function throwLikeSdk(message: MockClaudeResult | MockClaudeStreamMessage): void {
+  const result = message as { type: string; subtype?: string; is_error?: boolean };
+  if (result.type === "result" && (result.subtype !== "success" || result.is_error === true)) {
+    throw new Error(`Claude Code returned an error result: ${result.subtype}`);
+  }
+}
 
 function createMockClaudeAdapter(results: MockClaudeResult[]) {
   const pendingResults = [...results];
@@ -1603,6 +1836,7 @@ function createMockClaudeAdapter(results: MockClaudeResult[]) {
     const result = pendingResults.shift();
     if (result !== undefined) {
       yield result;
+      throwLikeSdk(result);
     }
   };
 
@@ -1625,6 +1859,7 @@ function createMockClaudeStreamAdapter(messages: MockClaudeStreamMessage[]) {
     calls.push(params);
     for (const message of messages) {
       yield message;
+      throwLikeSdk(message);
     }
   };
 
@@ -1750,6 +1985,7 @@ function createMockClaudeRuntimeAdapter(
     const result = pendingResults.shift();
     if (result !== undefined) {
       yield result;
+      throwLikeSdk(result);
     }
   };
 
@@ -1821,20 +2057,23 @@ if [ "$1" = "--help" ]; then
   echo '${claudeSdkReviewPolicyCliFlags.join(" ")}'
   exit 0
 fi
-echo '2.1.143 (Claude Code)'
+echo '${claudeMinimumVersion} (Claude Code)'
 `,
   );
   chmodSync(executable, 0o755);
   return tempDir;
 }
 
-function createEnvSensitiveFakeClaudeExecutable(options: { policyFlags?: boolean } = {}): string {
+function createEnvSensitiveFakeClaudeExecutable(
+  options: { policyFlags?: boolean; version?: string } = {},
+): string {
   tempDir = mkdtempSync(path.join(tmpdir(), "diffwarden-claude-"));
   const executable = path.join(tempDir, "claude");
   writeFileSync(
     executable,
     `#!/bin/sh
 if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  pwd > "$0.auth-cwd"
   if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
     echo '{"loggedIn":true,"authMethod":"oauth_token"}'
   elif [ -n "$ANTHROPIC_API_KEY" ]; then
@@ -1848,7 +2087,7 @@ if [ "$1" = "--help" ]; then
   echo '${options.policyFlags === false ? "--tools --disallowedTools --permission-mode" : claudeSdkReviewPolicyCliFlags.join(" ")}'
   exit 0
 fi
-echo '2.1.143 (Claude Code)'
+echo '${options.version ?? claudeMinimumVersion} (Claude Code)'
 `,
   );
   chmodSync(executable, 0o755);

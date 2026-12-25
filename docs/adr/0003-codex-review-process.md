@@ -60,3 +60,33 @@ Credential-free tests cover instruction delivery, output schema, async/final ord
 shared-server cancellation, and failure explanations. Source compatibility and these
 tests do not establish equivalent review quality to native detached review. Live model
 acceptance remains opt-in and must be reported separately.
+
+## Update, December 24, 2026
+
+Rechecked against codex-cli 0.177.3 and 0.180.0 and upstream source `c17c32572f`. The decision
+above stands. These parts of it are out of date:
+
+- Upstream removed detached review delivery in `26ad281fd1`. Diffwarden never called it, and
+  the rubric and `review-agent` skill it was adapted from are unchanged since 0.153.4.
+- `thread/start` no longer has `persistExtendedHistory`, and the read-only sandbox policy no
+  longer has `access`. Diffwarden stopped sending both.
+- Disabling the `multi_agent` feature no longer removes subagents. `agents.enabled = false`
+  does, as long as `multi_agent_v2` is also off. Every Codex path now sets both.
+
+Reviews also stopped sharing the user's Codex home by default. When that home trusts a
+repository, Codex launches the repository's `.codex` MCP servers outside the sandbox, which
+breaks the read-only promise. The options were:
+
+- `trust_level = "untrusted"` for the repository: blocks the servers but drops `AGENTS.md`.
+- `--ignore-user-config` with settings passed as `-c` arguments: exposes inline provider
+  credentials in process listings, and resolves relative paths against the reviewed repository.
+- A temporary `CODEX_HOME` with an allowlist of settings and no trust entries: keeps
+  `AGENTS.md`, auth, and custom providers.
+
+The CLI transport and the app-server default use the temporary home. Logins stored in the OS
+keyring are tied to the home's path, so the CLI transport falls back to `--ignore-user-config`
+for those. Shared app-server modes remain as explicit options; there Diffwarden disables the
+repository's MCP servers by name for its own thread.
+
+`test/live/codex-isolation.test.ts` checks this against a real binary, a hostile repository,
+and a local fake API, without model spend.

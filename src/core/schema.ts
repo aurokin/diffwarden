@@ -173,6 +173,8 @@ export const reviewTargetResolvedSchema = z.object({
   kind: z.enum(["uncommitted", "base", "commit", "pr", "custom"]),
   repo_root: z.string(),
   base_ref: z.string().optional(),
+  /** Set when the comparison used another ref than requested, such as the base's upstream. */
+  base_comparison_ref: z.string().optional(),
   base_sha: z.string().optional(),
   head_sha: z.string().optional(),
   commit_sha: z.string().optional(),

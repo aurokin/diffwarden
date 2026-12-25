@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parseReviewOutput } from "../src/core/parse.js";
+import { buildReviewPrompt } from "../src/core/prompt.js";
 import type { ReviewResult } from "../src/core/schema.js";
 
 const validReviewResult: ReviewResult = {
@@ -84,6 +85,94 @@ describe("parseReviewOutput", () => {
     expect(parsed.validation.valid_schema).toBe(true);
     expect(parsed.result.overall_explanation).toBe(validReviewResult.overall_explanation);
   });
+
+  it.each([
+    "The branch `if (x) {` never closes, so:",
+    'It logs {"a": 1 without a closing brace:',
+    '{ "broken": [1, 2,, 3] } was the payload:',
+  ])("finds the review after an abandoned object: %s", (prose) => {
+    const parsed = parseReviewOutput({ text: `${prose}\n${JSON.stringify(validReviewResult)}` });
+
+    expect(parsed.validation.valid_schema).toBe(true);
+    expect(parsed.result.findings).toHaveLength(1);
+  });
+
+  it("does not guess between reviews that disagree", () => {
+    const quoted = JSON.stringify({
+      findings: [],
+      overall_correctness: "patch is correct",
+      overall_explanation: "Fixture from the repository.",
+      overall_confidence_score: 1,
+    });
+    const review = JSON.stringify(validReviewResult);
+
+    for (const text of [`${review}\nThe fixture is:\n${quoted}`, `${quoted}\nFinal:\n${review}`]) {
+      const parsed = parseReviewOutput({ text });
+      expect(parsed.validation.valid_schema).toBe(false);
+      expect(parsed.result.overall_correctness).toBe("unknown");
+    }
+    expect(
+      parseReviewOutput({ text: `${review}\nAgain:\n${review}` }).result.findings,
+    ).toHaveLength(1);
+  });
+
+  it("finds the review after a long table of other objects", () => {
+    const table = '{ "id": 1, "render": fn },\n'.repeat(2_000);
+    const parsed = parseReviewOutput({ text: `${table}${JSON.stringify(validReviewResult)}` });
+
+    expect(parsed.result.findings).toHaveLength(1);
+  });
+
+  it("keeps a clean final review after an echoed prompt", () => {
+    const prompt = buildReviewPrompt(
+      {
+        kind: "custom",
+        repo_root: "/repo",
+        head_sha: "head",
+        instructions: "Review",
+        diff_command: "custom instructions",
+        changed_files: [],
+      },
+      "",
+    );
+    const clean = {
+      findings: [],
+      overall_correctness: "patch is correct",
+      overall_explanation: "Final review.",
+      overall_confidence_score: 0.9,
+    };
+    const parsed = parseReviewOutput({ text: `${prompt}\n${JSON.stringify(clean)}` });
+
+    expect(parsed.result.overall_explanation).toBe("Final review.");
+  });
+
+  it("does not take a review quoted inside another object as the answer", () => {
+    const quoted = { ...validReviewResult, findings: [], overall_correctness: "patch is correct" };
+    const parsed = parseReviewOutput({
+      text: `Result: ${JSON.stringify({ previous_review: quoted, findings: "see above" })}`,
+    });
+
+    expect(parsed.validation.valid_schema).toBe(false);
+  });
+
+  it("does not accept an early draft when the text is too long to read to the end", () => {
+    const draft = { ...validReviewResult, findings: [], overall_correctness: "patch is correct" };
+    const parsed = parseReviewOutput({
+      text: `${JSON.stringify(draft)}${'{"a":'.repeat(5_000)}${JSON.stringify(validReviewResult)}`,
+    });
+
+    expect(parsed.validation.valid_schema).toBe(false);
+  });
+
+  it.each(['{"a":', '{"findings":[', '{"findings":0}', "{}", "{ ", '{"a":{}} '])(
+    "stays fast on two megabytes of %s",
+    (unit) => {
+      const parsed = parseReviewOutput({ text: `x ${unit.repeat(2_000_000 / unit.length)}` });
+
+      expect(parsed.validation.valid_schema).toBe(false);
+    },
+    3_000,
+  );
 
   it("uses tool-output mode for structured adapter output", () => {
     const parsed = parseReviewOutput({ structured: validReviewResult });

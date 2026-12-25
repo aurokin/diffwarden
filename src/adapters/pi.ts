@@ -5,6 +5,7 @@ import type {
   CreateModelRuntimeOptions,
   ModelRuntime,
   ResourceLoader,
+  SessionStats,
   createExtensionRuntime,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -25,6 +26,7 @@ import {
   sdkOutputMetadata,
   sdkPreflightMetadata,
 } from "./metadata.js";
+import { withCurrentPiProvider } from "./pi-provider.js";
 import { piReviewOutputToolName, piSdkReviewTools } from "./pi-tool-policy.js";
 import { activitySinkFromDebugOutput } from "./reviewer-activity.js";
 import type {
@@ -39,7 +41,7 @@ import type {
 } from "./types.js";
 
 const piPackageName = "@earendil-works/pi-coding-agent";
-const piThinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
+const piThinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 const piAuthSources = ["isolated", "shared"] as const;
 const piTransportSettings = ["auto", "sse", "websocket", "websocket-cached"] as const;
 const piMessageDeliveryModes = ["all", "one-at-a-time"] as const;
@@ -74,13 +76,17 @@ export function createPiAdapter(
 ): ReviewAdapter {
   return {
     name: "pi",
-    async preflight(input: ReviewAdapterPreflightInput): Promise<ReviewAdapterPreflightResult> {
+    async preflight(
+      requestedInput: ReviewAdapterPreflightInput,
+    ): Promise<ReviewAdapterPreflightResult> {
+      const input = withCurrentPiReviewer(requestedInput);
       const sdk = await dependencies.loadSdk();
-      const { availableModels, authOptions } = await createPiRuntimeContext(
+      const { modelRuntime, availableModels, authOptions } = await createPiRuntimeContext(
         sdk,
         input.env,
         input.reviewer,
       );
+      await disposePiModelRuntime(modelRuntime);
 
       if (!availableModels.length) {
         throw missingAuth("No authenticated Pi models are available for the Pi reviewer");
@@ -143,134 +149,18 @@ export function createPiAdapter(
         metadata,
       };
     },
-    async run(input: ReviewAdapterInput): Promise<ReviewAdapterOutput> {
+    async run(requestedInput: ReviewAdapterInput): Promise<ReviewAdapterOutput> {
+      const input = withCurrentPiReviewer(requestedInput);
       const sdk = await dependencies.loadSdk();
-      const { modelRuntime, availableModels, authOptions } = await createPiRuntimeContext(
-        sdk,
-        input.env,
-        input.reviewer,
-      );
-
-      if (!availableModels.length) {
-        throw missingAuth("No authenticated Pi models are available for the Pi reviewer");
-      }
-
-      let capturedReview: unknown;
-      let capturedReviewError: string | undefined;
-      const reviewOutputTool = createReviewOutputTool(
-        (review) => {
-          capturedReview = review;
-        },
-        (message) => {
-          capturedReviewError = message;
-        },
-      );
-      const selectedModel = selectPiModel(
-        availableModels,
-        input.reviewer.model,
-        input.reviewer.provider,
-      );
-      const candidateModels = filterPiModelsByProvider(availableModels, input.reviewer.provider);
-      const effort = resolvePiEffort(
-        selectedModel,
-        input.reviewer.effort,
-        input.reviewer.effortSource,
-      );
-      const settingsManager = createPiSettingsManager(sdk, input.reviewer);
-
-      // Event summaries deliberately feed the artifact's debug_output recorder
-      // (mirroring the claude/droid/copilot SDK adapters): raw AgentSession
-      // events embed thinking parts and full tool payloads the debug contract
-      // excludes. Observation only — the prompt invocation is identical either
-      // way, and the review_output capture path stays untouched.
-      const activity = activitySinkFromDebugOutput("pi-sdk", input.debugOutput);
-      let debugCaptureActive = false;
-
+      const context = await createPiRuntimeContext(sdk, input.env, input.reviewer);
       try {
-        const sessionManager = sdk.SessionManager.inMemory(input.cwd);
-        const { session } = await sdk.createAgentSession({
-          cwd: input.cwd,
-          model: selectedModel,
-          ...piSessionEffortOptions(effort),
-          scopedModels: candidateModels.map((model) => ({
-            model,
-            ...piSessionEffortOptions(
-              resolvePiEffort(model, input.reviewer.effort, input.reviewer.effortSource),
-            ),
-          })),
-          tools: [...piSdkReviewTools],
-          customTools: [reviewOutputTool],
-          resourceLoader: createExtensionFreeResourceLoader(sdk),
-          sessionManager,
-          settingsManager,
-          modelRuntime,
-        });
-
-        const removeAbortListener = bindAbortSignal(input.signal, () => session.abort());
-        let unsubscribeDebug: (() => void) | undefined;
-        try {
-          throwIfAborted(input.signal, "Pi reviewer aborted before prompting");
-          // Subscribe only when a debug sink exists; a session without
-          // subscribe yields zero debug output rather than an error.
-          if (activity !== undefined && typeof session.subscribe === "function") {
-            unsubscribeDebug = session.subscribe((event) => activity.event(event));
-            debugCaptureActive = true;
-          }
-          await session.prompt(input.prompt);
-        } finally {
-          // Both paths — success and throw — drop the debug subscription and
-          // flush; debug teardown never fails the review.
-          try {
-            unsubscribeDebug?.();
-          } catch {
-            // Debug never fails the review.
-          }
-          activity?.end();
-          removeAbortListener();
-          session.dispose();
-        }
-      } catch (error) {
-        if (error instanceof DiffwardenError) {
-          throw error;
-        }
-
-        const detail = error instanceof Error ? error.message : String(error);
-        throw reviewerFailed(`Pi reviewer failed: ${detail}`);
+        return await runPiReview(input, sdk, context);
+      } finally {
+        await disposePiModelRuntime(context.modelRuntime);
       }
-
-      if (capturedReviewError !== undefined) {
-        throw reviewerFailed(capturedReviewError);
-      }
-
-      if (capturedReview === undefined) {
-        throw reviewerFailed("Pi reviewer did not call the review_output tool");
-      }
-
-      const metadata: ReviewAdapterOutput["metadata"] = sdkOutputMetadata("pi", {
-        // Keyed on the live subscription, not the opt-in alone: unlike the
-        // other SDK adapters, a Pi session without subscribe captures nothing,
-        // so event-summary mode is only reported when events could flow.
-        ...(debugCaptureActive ? { debugOutputMode: "event-summary" } : {}),
-        availableModelCount: availableModels.length,
-        model: formatPiModel(selectedModel),
-        ...piModelResolutionMetadata(input.reviewer, selectedModel),
-        ...piProviderMetadata(input.reviewer),
-        ...piAuthMetadata(authOptions),
-        ...piEffortMetadata(effort),
-        ...piImplicitModelSelectionMetadata(input.reviewer, candidateModels),
-        ...piSettingsMetadata(settingsManager),
-      });
-
-      const output = buildStructuredReviewAdapterOutput(capturedReview, {
-        metadata,
-      });
-      if (output === undefined) {
-        throw reviewerFailed("Pi reviewer returned invalid review_output arguments");
-      }
-
-      return output;
     },
-    async listModels(input: ListModelsInput): Promise<ModelCatalogEntry[]> {
+    async listModels(requestedInput: ListModelsInput): Promise<ModelCatalogEntry[]> {
+      const input = withCurrentPiReviewer(requestedInput);
       const sdk = await dependencies.loadSdk();
       // List with the CLI's SHARED auth.json when it exists and the reviewer did not pick a
       // source explicitly: the SDK default is isolated in-memory storage, which would list an
@@ -290,7 +180,12 @@ export function createPiAdapter(
               ...input.reviewer,
               sdkOptions: { ...input.reviewer.sdkOptions, authSource: "shared" },
             };
-      const { availableModels } = await createPiRuntimeContext(sdk, input.env, reviewer);
+      const { modelRuntime, availableModels } = await createPiRuntimeContext(
+        sdk,
+        input.env,
+        reviewer,
+      );
+      await disposePiModelRuntime(modelRuntime);
       // Scope to the reviewer's provider, and emit BARE ids in that case: the provider is
       // already carried in the reviewer's separate `provider` field, so a provider-qualified
       // value would double-qualify on the CLI path (`--model anthropic/anthropic/...`) and
@@ -310,6 +205,149 @@ export function createPiAdapter(
       return entries;
     },
   };
+}
+
+async function runPiReview(
+  input: ReviewAdapterInput,
+  sdk: PiSdk,
+  { modelRuntime, availableModels, authOptions }: PiRuntimeContext,
+): Promise<ReviewAdapterOutput> {
+  if (!availableModels.length) {
+    throw missingAuth("No authenticated Pi models are available for the Pi reviewer");
+  }
+
+  let capturedReview: unknown;
+  let capturedReviewError: string | undefined;
+  const reviewOutputTool = createReviewOutputTool(
+    (review) => {
+      capturedReview = review;
+    },
+    (message) => {
+      capturedReviewError = message;
+    },
+  );
+  const selectedModel = selectPiModel(
+    availableModels,
+    input.reviewer.model,
+    input.reviewer.provider,
+  );
+  const candidateModels = filterPiModelsByProvider(availableModels, input.reviewer.provider);
+  const effort = resolvePiEffort(selectedModel, input.reviewer.effort, input.reviewer.effortSource);
+  const settingsManager = createPiSettingsManager(sdk, input.reviewer);
+
+  // Event summaries deliberately feed the artifact's debug_output recorder
+  // (mirroring the claude/droid/copilot SDK adapters): raw AgentSession
+  // events embed thinking parts and full tool payloads the debug contract
+  // excludes. Observation only — the prompt invocation is identical either
+  // way, and the review_output capture path stays untouched.
+  const activity = activitySinkFromDebugOutput("pi-sdk", input.debugOutput);
+  let debugCaptureActive = false;
+  let usage: ReturnType<PiSession["getSessionStats"]> | undefined;
+
+  try {
+    const sessionManager = sdk.SessionManager.inMemory(input.cwd);
+    const { session } = await sdk.createAgentSession({
+      cwd: input.cwd,
+      model: selectedModel,
+      ...piSessionEffortOptions(effort),
+      scopedModels: candidateModels.map((model) => ({
+        model,
+        ...piSessionEffortOptions(
+          resolvePiEffort(model, input.reviewer.effort, input.reviewer.effortSource),
+        ),
+      })),
+      tools: [...piSdkReviewTools],
+      customTools: [reviewOutputTool],
+      resourceLoader: createExtensionFreeResourceLoader(sdk),
+      sessionManager,
+      settingsManager,
+      modelRuntime,
+    });
+
+    const removeAbortListener = bindAbortSignal(input.signal, () => session.abort());
+    let unsubscribeDebug: (() => void) | undefined;
+    try {
+      throwIfAborted(input.signal, "Pi reviewer aborted before prompting");
+      // Subscribe only when a debug sink exists; a session without
+      // subscribe yields zero debug output rather than an error.
+      if (activity !== undefined && typeof session.subscribe === "function") {
+        unsubscribeDebug = session.subscribe((event) => activity.event(event));
+        debugCaptureActive = true;
+      }
+      await session.prompt(input.prompt);
+      const { tokens, cost } = session.getSessionStats();
+      usage = { tokens, cost };
+    } finally {
+      // Both paths — success and throw — drop the debug subscription and
+      // flush; debug teardown never fails the review.
+      try {
+        unsubscribeDebug?.();
+      } catch {
+        // Debug never fails the review.
+      }
+      activity?.end();
+      removeAbortListener();
+      session.dispose();
+    }
+  } catch (error) {
+    if (error instanceof DiffwardenError) {
+      throw error;
+    }
+
+    const detail = error instanceof Error ? error.message : String(error);
+    throw reviewerFailed(`Pi reviewer failed: ${detail}`);
+  }
+
+  if (capturedReviewError !== undefined) {
+    throw reviewerFailed(capturedReviewError);
+  }
+
+  if (capturedReview === undefined) {
+    throw reviewerFailed("Pi reviewer did not call the review_output tool");
+  }
+
+  const metadata: ReviewAdapterOutput["metadata"] = sdkOutputMetadata("pi", {
+    // Keyed on the live subscription, not the opt-in alone: unlike the
+    // other SDK adapters, a Pi session without subscribe captures nothing,
+    // so event-summary mode is only reported when events could flow.
+    ...(debugCaptureActive ? { debugOutputMode: "event-summary" } : {}),
+    availableModelCount: availableModels.length,
+    model: formatPiModel(selectedModel),
+    ...piModelResolutionMetadata(input.reviewer, selectedModel),
+    ...piProviderMetadata(input.reviewer),
+    ...piAuthMetadata(authOptions),
+    ...piEffortMetadata(effort),
+    ...piImplicitModelSelectionMetadata(input.reviewer, candidateModels),
+    ...piSettingsMetadata(settingsManager),
+  });
+
+  const output = buildStructuredReviewAdapterOutput(capturedReview, {
+    metadata,
+    usage,
+  });
+  if (output === undefined) {
+    throw reviewerFailed("Pi reviewer returned invalid review_output arguments");
+  }
+
+  return output;
+}
+
+function withCurrentPiReviewer<T extends { reviewer: ReviewAdapterInput["reviewer"] }>(
+  input: T,
+): T {
+  return { ...input, reviewer: withCurrentPiProvider(input.reviewer) };
+}
+
+/**
+ * Wait for a credential refresh in progress. Providers can invalidate the old OAuth token as soon as
+ * they issue a new one, so exiting before Pi saves it would sign the user out.
+ */
+async function disposePiModelRuntime(modelRuntime: PiModelRuntime): Promise<void> {
+  try {
+    await modelRuntime.dispose();
+  } catch {
+    // A failed credential write must not replace the review result or its error.
+  }
 }
 
 /**
@@ -411,6 +449,7 @@ type PiModelRuntime = {
   registerProvider(providerName: string, config: PiProviderConfig): void;
   getProviders: ModelRuntime["getProviders"];
   registerNativeProvider: ModelRuntime["registerNativeProvider"];
+  dispose: ModelRuntime["dispose"];
 };
 
 type PiProviderConfig = {
@@ -422,7 +461,7 @@ type PiModel = {
   provider?: unknown;
   id?: unknown;
   reasoning?: unknown;
-  thinkingLevelMap?: Partial<Record<PiThinkingLevel, string | null>>;
+  thinkingLevelMap?: { [Level in PiThinkingLevel]?: string | null | undefined };
 };
 
 type PiCreateAgentSessionOptions = {
@@ -446,6 +485,7 @@ type PiSession = {
   prompt(text: string): Promise<void>;
   abort(): Promise<void>;
   dispose(): void;
+  getSessionStats(): Pick<SessionStats, "tokens" | "cost">;
   /**
    * Live event feed running alongside `prompt`. Optional: older Pi SDKs may
    * not expose it, and its absence means zero debug output — a well-defined
@@ -473,7 +513,6 @@ type PiToolDefinition = {
 
 async function loadPiSdk(): Promise<PiSdk> {
   try {
-    // 0.85.0's entrypoint imports an unpublished pi-server dependency; stay on 0.84.4.
     const sdk = await import("@earendil-works/pi-coding-agent");
     return {
       ModelRuntime: sdk.ModelRuntime,
@@ -490,15 +529,18 @@ async function loadPiSdk(): Promise<PiSdk> {
   }
 }
 
+type PiRuntimeContext = {
+  modelRuntime: PiModelRuntime;
+  availableModels: PiModel[];
+  authOptions: NormalizedPiAuthOptions;
+};
+
 async function createPiRuntimeContext(
   sdk: PiSdk,
   env: NodeJS.ProcessEnv | undefined,
   reviewer: ReviewAdapterInput["reviewer"] | ReviewAdapterPreflightInput["reviewer"],
-): Promise<{
-  modelRuntime: PiModelRuntime;
-  availableModels: PiModel[];
-  authOptions: NormalizedPiAuthOptions;
-}> {
+): Promise<PiRuntimeContext> {
+  let createdRuntime: PiModelRuntime | undefined;
   try {
     const authOptions = normalizePiAuthOptions(reviewer);
     const providerOptions = normalizePiProviderOptions(reviewer);
@@ -520,6 +562,7 @@ async function createPiRuntimeContext(
           : { authPath }
         : { credentials: createPiMemoryCredentials() }),
     });
+    createdRuntime = modelRuntime;
     const providerApiKey = await materializeConfiguredProviderAuth(
       modelRuntime,
       reviewer,
@@ -543,6 +586,7 @@ async function createPiRuntimeContext(
           ).flat();
     return { modelRuntime, availableModels, authOptions };
   } catch (error) {
+    if (createdRuntime !== undefined) await disposePiModelRuntime(createdRuntime);
     if (error instanceof DiffwardenError) throw error;
     const detail = error instanceof Error ? error.message : String(error);
     throw reviewerFailed(`Pi reviewer setup failed: ${detail}`);
@@ -1087,22 +1131,19 @@ function resolvePiEffort(
   requestedEffort: string | undefined,
   source: ReviewReviewerValueSource | undefined,
 ): {
-  requested?: PiThinkingLevel | "max";
+  requested?: PiThinkingLevel;
   effective?: PiThinkingLevel;
   supported?: PiThinkingLevel[];
   source?: Extract<ReviewReviewerValueSource, "config" | "env" | "requested">;
 } {
-  // Pi has no max thinking level; clamp with xhigh but report the public
-  // requested value so the down-mapping stays visible in metadata.
-  const piEffort = requestedEffort === "max" ? "xhigh" : requestedEffort;
-  if (!isPiThinkingLevel(piEffort)) {
+  if (!isPiThinkingLevel(requestedEffort)) {
     return {};
   }
 
   const supported = supportedPiThinkingLevels(model);
   return {
-    requested: requestedEffort === "max" ? "max" : piEffort,
-    effective: clampPiThinkingLevel(supported, piEffort),
+    requested: requestedEffort,
+    effective: clampPiThinkingLevel(supported, requestedEffort),
     supported,
     ...(source === "config" || source === "env" || source === "requested" ? { source } : {}),
   };
@@ -1115,7 +1156,7 @@ function piSessionEffortOptions(effort: {
 }
 
 function piEffortMetadata(effort: {
-  requested?: PiThinkingLevel | "max";
+  requested?: PiThinkingLevel;
   effective?: PiThinkingLevel;
   supported?: PiThinkingLevel[];
   source?: Extract<ReviewReviewerValueSource, "config" | "env" | "requested">;
@@ -1149,7 +1190,7 @@ function supportedPiThinkingLevels(model: PiModel): PiThinkingLevel[] {
     if (mapped === null) {
       return false;
     }
-    if (level === "xhigh") {
+    if (level === "xhigh" || level === "max") {
       return mapped !== undefined;
     }
     return true;

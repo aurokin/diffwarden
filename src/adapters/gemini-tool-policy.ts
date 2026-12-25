@@ -3,7 +3,9 @@ export const geminiCliReviewApprovalMode = "plan";
 export const geminiCliReviewPolicyFileName = "gemini-review-policy.toml";
 export const geminiCliReviewTrustedFoldersFileName = "gemini-trusted-folders.json";
 export const geminiCliReviewDisabledExtensions = "none";
-export const geminiCliReviewMcpAllowlist = "";
+// Gemini rejects an empty allowlist entry at startup (seen on 0.54.4 and 0.74.1), so name a
+// server that cannot exist.
+export const geminiCliReviewMcpAllowlist = "diffwarden-no-mcp-servers";
 export const geminiCliTrustWorkspaceEnvVar = "GEMINI_CLI_TRUST_WORKSPACE";
 export const geminiCliTrustedFoldersPathEnvVar = "GEMINI_CLI_TRUSTED_FOLDERS_PATH";
 export const geminiCliSkipTrustFlag = "--skip-trust";
@@ -25,6 +27,7 @@ export const geminiCliReviewPolicyCliFlags = [
   "--admin-policy",
   "--allowed-mcp-server-names",
   "--extensions",
+  "--include-directories",
 ] as const;
 
 export const geminiCliReviewPolicyReason =
@@ -64,5 +67,6 @@ export function geminiCliReviewPolicyMetadata(): Record<string, unknown> {
     geminiWorkspaceTrust: "isolated-session-skip-trust",
     geminiTrustEnv: "inherited-trust-workspace-unset",
     geminiTrustedFolders: "empty-temp-file",
+    geminiWorkspace: "empty-temp-directory",
   };
 }

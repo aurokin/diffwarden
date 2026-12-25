@@ -9,7 +9,10 @@ import {
   reviewerCapabilities,
   reviewerSdkValues,
 } from "../src/adapters/capabilities.js";
-import { claudeCliReviewPolicyCliFlags } from "../src/adapters/claude-tool-policy.js";
+import {
+  claudeCliReviewPolicyCliFlags,
+  claudeMinimumVersion,
+} from "../src/adapters/claude-tool-policy.js";
 import { createCliAdapter } from "../src/adapters/cli.js";
 import { copilotCliReviewPolicyCliFlags } from "../src/adapters/copilot-tool-policy.js";
 import {
@@ -189,8 +192,16 @@ for arg in "$@"; do
     )}
     exit 0
   fi
+  if [ "$executable" = "claude" ] && [ "$arg" = "--version" ]; then
+    printf '%s' '${claudeMinimumVersion} (Claude Code)'
+    exit 0
+  fi
   if [ "$executable" = "agy" ] && [ "$arg" = "--version" ]; then
-    printf '%s' '1.0.6'
+    printf '%s' '1.1.18'
+    exit 0
+  fi
+  if [ "$executable" = "opencode" ] && [ "$arg" = "--version" ]; then
+    printf '%s' '1.19.6'
     exit 0
   fi
   if [ "$arg" != "--help" ]; then
@@ -201,7 +212,7 @@ for arg in "$@"; do
   elif [ "$executable" = "droid" ]; then
     printf '%s' '${droidCliReviewPolicyCliFlags.join(" ")}'
   elif [ "$executable" = "copilot" ]; then
-    printf '%s' '${copilotCliReviewPolicyCliFlags.join(" ")}'
+    printf '%s' '${[...copilotCliReviewPolicyCliFlags, "--sync-session"].join(" ")}'
   elif [ "$executable" = "gemini" ]; then
     printf '%s' '${geminiCliReviewPolicyCliFlags.join(" ")}'
   elif [ "$executable" = "grok" ]; then

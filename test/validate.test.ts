@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -41,6 +41,36 @@ describe("validateReviewResult", () => {
 
     expect(nextValidation.valid_locations).toBe(true);
     expect(nextValidation.invalid_locations).toEqual([]);
+  });
+
+  it("accepts dot-relative finding paths", () => {
+    const nextValidation = validateReviewResult({
+      result: reviewResult("./src/../src/client.ts"),
+      target,
+      validation,
+    });
+
+    expect(nextValidation.valid_locations).toBe(true);
+  });
+
+  it("accepts absolute finding paths through a symlink to the repo root", () => {
+    const base = realpathSync(mkdtempSync(path.join(tmpdir(), "diffwarden-validate-")));
+    try {
+      const repoRoot = path.join(base, "real");
+      mkdirSync(path.join(repoRoot, "src"), { recursive: true });
+      writeFileSync(path.join(repoRoot, "src", "client.ts"), "one\n");
+      symlinkSync(repoRoot, path.join(base, "link"));
+
+      const nextValidation = validateReviewResult({
+        result: reviewResult(path.join(base, "link", "src", "client.ts")),
+        target: { ...target, repo_root: repoRoot },
+        validation,
+      });
+
+      expect(nextValidation.valid_locations).toBe(true);
+    } finally {
+      rmSync(base, { force: true, recursive: true });
+    }
   });
 
   it("reports finding paths outside changed files", () => {

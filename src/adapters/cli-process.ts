@@ -13,6 +13,7 @@ const defaultWindowsPathExt = ".COM;.EXE;.BAT;.CMD";
 const execFileAsync = promisify(execFile);
 
 type ExecCliFileOptions = {
+  cwd?: string;
   env?: NodeJS.ProcessEnv;
   maxBuffer?: number;
   signal?: AbortSignal;
@@ -34,8 +35,11 @@ export async function runCli(
     deleteEnvKey(env, key);
   }
   // runCli and policy probes share resolveExecutable, which expands PATHEXT for Windows shims.
-  const executable =
+  const resolvedExecutable =
     invocation.resolvedExecutable ?? (await resolveExecutable(invocation.executable, env));
+  // A relative path was checked against this process's directory, not the child's.
+  const executable =
+    invocation.cwd === undefined ? resolvedExecutable : path.resolve(resolvedExecutable);
 
   return await new Promise((resolve, reject) => {
     let child: ChildProcessWithoutNullStreams;
@@ -57,16 +61,24 @@ export async function runCli(
     let abortError: Error | undefined;
     let abortKillTimer: NodeJS.Timeout | undefined;
 
-    const removeAbortListener = bindAbortSignal(input.signal, () => {
-      abortError = reviewerFailed(`${invocation.executable} reviewer aborted`);
+    const stopChild = (error: Error): void => {
+      if (abortError !== undefined) {
+        return;
+      }
+      abortError = error;
       killChildProcess(child, "SIGTERM");
       abortKillTimer = setTimeout(() => killChildProcess(child, "SIGKILL"), abortKillGraceMs);
-    });
+    };
+    const removeAbortListener = bindAbortSignal(input.signal, () =>
+      stopChild(reviewerFailed(`${invocation.executable} reviewer aborted`)),
+    );
+    const inspectStdout = createStdoutLineInspector(invocation.inspectStdoutLine, stopChild);
 
     const debugChunks = createDebugChunkForwarder(input.debugOutput);
 
     child.stdout.on("data", (chunk: Buffer) => {
       stdout.push(chunk);
+      inspectStdout?.(chunk);
       debugChunks?.write("stdout", chunk);
     });
     child.stderr.on("data", (chunk: Buffer) => {
@@ -92,6 +104,9 @@ export async function runCli(
     });
     child.on("close", (code, signal) => {
       removeAbortListener();
+      if (invocation.terminateProcessGroupOnExit === true) {
+        killChildProcess(child, "SIGKILL");
+      }
       if (abortKillTimer !== undefined) {
         clearTimeout(abortKillTimer);
       }
@@ -105,8 +120,16 @@ export async function runCli(
         stdout: Buffer.concat(stdout).toString("utf8"),
         stderr: Buffer.concat(stderr).toString("utf8"),
       };
+      if (code !== 0 && invocation.parsesNonzeroExit === true) {
+        resolveOnce({ ...result, exitCode: code });
+        return;
+      }
       if (code !== 0) {
-        const detail = result.stderr.trim() || result.stdout.trim() || `signal ${signal ?? "none"}`;
+        const stderrDetail =
+          invocation.stderrNotice === undefined
+            ? result.stderr
+            : result.stderr.replace(invocation.stderrNotice, "");
+        const detail = stderrDetail.trim() || result.stdout.trim() || `signal ${signal ?? "none"}`;
         rejectOnce(classifyCliExit(invocation.executable, code, detail));
         return;
       }
@@ -139,6 +162,35 @@ export async function runCli(
       reject(error);
     }
   });
+}
+
+/** Splits stdout into lines for an invocation's inspector, until it asks for a stop. */
+function createStdoutLineInspector(
+  inspect: CliInvocation["inspectStdoutLine"],
+  stop: (error: Error) => void,
+): ((chunk: Buffer) => void) | undefined {
+  if (inspect === undefined) {
+    return undefined;
+  }
+
+  const decoder = new StringDecoder("utf8");
+  let partial = "";
+  let stopped = false;
+  return (chunk) => {
+    if (stopped) {
+      return;
+    }
+    const lines = (partial + decoder.write(chunk)).split("\n");
+    partial = lines.pop() ?? "";
+    for (const line of lines) {
+      const error = inspect(line);
+      if (error !== undefined) {
+        stopped = true;
+        stop(error);
+        return;
+      }
+    }
+  };
 }
 
 /**
@@ -192,6 +244,12 @@ function killChildProcess(child: ChildProcessWithoutNullStreams, signal: NodeJS.
   child.kill(signal);
 }
 
+/** Anchor a relative path to this process's directory; a bare name still goes through PATH. */
+export function absoluteUnlessBare(executable: string): string {
+  return path.basename(executable) === executable ? executable : path.resolve(executable);
+}
+
+/** Always absolute, because some CLIs start in a directory other than the current one. */
 export async function resolveExecutable(
   executable: string,
   env: NodeJS.ProcessEnv | undefined,
@@ -200,7 +258,7 @@ export async function resolveExecutable(
     for (const candidate of executableSearchNames(executable, env)) {
       try {
         await assertExecutable(candidate);
-        return candidate;
+        return path.resolve(candidate);
       } catch {
         // Keep searching PATHEXT candidates on Windows.
       }
@@ -208,9 +266,7 @@ export async function resolveExecutable(
     throw missingRequirement(`CLI executable not found: ${executable}`);
   }
 
-  for (const directory of ((env === undefined ? process.env.PATH : env.PATH) ?? "").split(
-    path.delimiter,
-  )) {
+  for (const directory of (searchPath(env) ?? "").split(path.delimiter)) {
     if (!directory) {
       continue;
     }
@@ -218,7 +274,7 @@ export async function resolveExecutable(
       const candidate = path.join(directory, executableName);
       try {
         await assertExecutable(candidate);
-        return candidate;
+        return path.resolve(candidate);
       } catch {
         // Keep searching PATH.
       }
@@ -226,6 +282,18 @@ export async function resolveExecutable(
   }
 
   throw missingRequirement(`CLI executable not found: ${executable}`);
+}
+
+/** Windows spells it "Path", and a copied environment loses the case-insensitive lookup. */
+export function searchPath(
+  env: NodeJS.ProcessEnv | undefined,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  if (env === undefined || env.PATH !== undefined || platform !== "win32") {
+    return (env ?? process.env).PATH;
+  }
+  const key = Object.keys(env).find((name) => name.toUpperCase() === "PATH");
+  return key === undefined ? undefined : env[key];
 }
 
 function deleteEnvKey(env: NodeJS.ProcessEnv, key: string): void {
@@ -244,9 +312,10 @@ export async function execCliFile(
   options: ExecCliFileOptions = {},
 ): Promise<{ stdout: string; stderr: string }> {
   const { closeStdin, ...execOptions } = options;
-  const pending = execFileAsync(executable, args, {
+  const file = options.cwd === undefined ? executable : absoluteUnlessBare(executable);
+  const pending = execFileAsync(file, args, {
     ...execOptions,
-    shell: shouldUseWindowsCommandShell(executable),
+    shell: shouldUseWindowsCommandShell(file),
   });
   if (closeStdin) {
     pending.child.stdin?.end();
@@ -325,7 +394,7 @@ function classifyCliStartError(executable: string, error: unknown): Error {
   );
 }
 
-function classifyCliExit(executable: string, code: number | null, detail: string): Error {
+export function classifyCliExit(executable: string, code: number | null, detail: string): Error {
   if (/max_turns exceeded/i.test(detail)) {
     return reviewerFailed(`${executable} exited with code ${code}: ${detail}`);
   }

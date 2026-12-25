@@ -1,4 +1,4 @@
-import type { ModelSelection, RunError } from "@cursor/sdk";
+import type { ModelListItem, ModelSelection, RunError, RunResult } from "@cursor/sdk";
 import { describe, expect, it } from "vitest";
 import {
   cursorReviewAutoReview,
@@ -303,7 +303,168 @@ describe("cursorAdapter", () => {
     expect(calls.wait).toBe(0);
   });
 
-  it("reports requested effort as ignored when Cursor SDK has no effort control", async () => {
+  describe("reasoning effort", () => {
+    const opus: MockCursorModel = {
+      id: "opus-x",
+      displayName: "Opus X",
+      aliases: ["opus-latest"],
+      parameters: [
+        { id: "context", values: [{ value: "200k" }, { value: "1m" }] },
+        { id: "effort", values: [{ value: "low" }, { value: "high" }, { value: "extra-high" }] },
+      ],
+      variants: [
+        {
+          displayName: "Opus X 1M",
+          isDefault: true,
+          params: [
+            { id: "context", value: "1m" },
+            { id: "effort", value: "low" },
+          ],
+        },
+      ],
+    };
+
+    function effortAdapter(models: MockCursorModel[] = [opus]) {
+      const created: unknown[] = [];
+      const adapter = createCursorAdapter({
+        async loadSdk() {
+          return mockCursorSdk({
+            models,
+            async createAgent(options) {
+              created.push(options);
+              return {
+                agentId: "agent-1",
+                async send() {
+                  return {
+                    id: "run-1",
+                    async cancel() {},
+                    async wait() {
+                      return { status: "finished", result: "", durationMs: 1 };
+                    },
+                  };
+                },
+                async [Symbol.asyncDispose]() {},
+              };
+            },
+          });
+        },
+      });
+      return { adapter, created };
+    }
+
+    function effortReviewer(effort: string, model = "opus-x") {
+      return { id: "cursor", sdk: "cursor" as const, model, effort, readonly: true };
+    }
+
+    const env = { CURSOR_API_KEY: "key" };
+
+    it.each([
+      ["high", "high"],
+      ["xhigh", "extra-high"],
+    ])("sends %s through the model's effort parameter", async (effort, value) => {
+      const { adapter, created } = effortAdapter();
+      const reviewer = effortReviewer(effort, "opus-latest");
+      const params = [
+        // Kept from the default variant: omitted parameters use their first allowed value.
+        { id: "context", value: "1m" },
+        { id: "effort", value },
+      ];
+
+      const preflight = await adapter.preflight?.({
+        cwd: process.cwd(),
+        reviewer,
+        readonly: true,
+        env,
+      });
+      const output = await adapter.run(input({ reviewer, env }));
+
+      expect(created).toEqual([expect.objectContaining({ model: { id: "opus-latest", params } })]);
+      for (const metadata of [preflight?.metadata, output.metadata]) {
+        expect(metadata).toMatchObject({
+          requestedEffort: effort,
+          resolvedEffort: effort,
+          effortResolutionSource: "requested",
+          cursorModelParams: params,
+        });
+      }
+    });
+
+    it("reports where a configured effort came from", async () => {
+      const { adapter } = effortAdapter();
+      const output = await adapter.run(
+        input({ reviewer: { ...effortReviewer("high"), effortSource: "config" }, env }),
+      );
+      expect(output.metadata).toMatchObject({ effortResolutionSource: "config" });
+    });
+
+    it("rejects levels the model does not offer before starting an agent", async () => {
+      const { adapter, created } = effortAdapter();
+      const reviewer = effortReviewer("max");
+      const unsupported = {
+        code: "invalid_effort",
+        message:
+          'Cursor model opus-x does not support effort "max". Supported levels: low, high, xhigh.',
+      };
+
+      await expect(
+        adapter.preflight?.({ cwd: process.cwd(), reviewer, readonly: true, env }),
+      ).rejects.toMatchObject(unsupported);
+      await expect(adapter.run(input({ reviewer, env }))).rejects.toMatchObject(unsupported);
+      expect(created).toEqual([]);
+    });
+
+    it("does not treat a thinking toggle as an effort level", async () => {
+      const { adapter, created } = effortAdapter([
+        {
+          id: "toggle",
+          parameters: [{ id: "thinking", values: [{ value: "false" }, { value: "true" }] }],
+        },
+      ]);
+
+      const output = await adapter.run(input({ reviewer: effortReviewer("high", "toggle"), env }));
+
+      expect(created).toEqual([expect.objectContaining({ model: { id: "toggle" } })]);
+      expect(output.metadata).toMatchObject({ effortResolutionSource: "unsupported" });
+    });
+
+    it("lists the effort levels each model offers", async () => {
+      const { adapter } = effortAdapter([opus, { id: "composer-2.5" }]);
+
+      const models = await adapter.listModels?.({
+        reviewer: { id: "cursor", sdk: "cursor", readonly: true },
+        env,
+      });
+
+      expect(models).toEqual([
+        {
+          value: "opus-x",
+          displayName: "Opus X",
+          supportedEffortLevels: ["low", "high", "xhigh"],
+        },
+        { value: "composer-2.5" },
+      ]);
+    });
+  });
+
+  it("returns the token usage Cursor reports", async () => {
+    const usage = {
+      inputTokens: 100,
+      outputTokens: 20,
+      cacheReadTokens: 5,
+      cacheWriteTokens: 0,
+      totalTokens: 125,
+    };
+    const env = { CURSOR_API_KEY: "key" };
+
+    await expect(
+      adapterWithResult({ status: "finished", result: "ok", usage }).run(input({ env })),
+    ).resolves.toMatchObject({ usage });
+    await expect(
+      adapterWithResult({ status: "finished", result: "ok" }).run(input({ env })),
+    ).resolves.not.toHaveProperty("usage");
+  });
+
+  it("reports requested effort as ignored when the Cursor model has no effort control", async () => {
     const adapter = createCursorAdapter({
       async loadSdk() {
         return mockCursorSdk({
@@ -780,6 +941,7 @@ type MockCursorRun = {
     status: string;
     result: string;
     model?: ModelSelection;
+    usage?: NonNullable<RunResult["usage"]>;
     durationMs?: number;
     error?: RunError;
   }>;
@@ -795,8 +957,10 @@ type MockCursorAgent = {
   [Symbol.asyncDispose](): Promise<void>;
 };
 
+type MockCursorModel = Pick<ModelListItem, "id"> & Partial<ModelListItem>;
+
 function mockCursorSdk(options: {
-  models?: Array<{ id: string; aliases?: string[]; displayName?: string; description?: string }>;
+  models?: MockCursorModel[];
   listModels?: () => Promise<Array<{ id: string; aliases?: string[] }>>;
   createAgent?: (options: unknown) => Promise<MockCursorAgent>;
   createStore?: (rootDir: string) => void;

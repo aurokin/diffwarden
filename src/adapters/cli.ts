@@ -4,8 +4,17 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { invalidCli, missingRequirement, reviewerFailed } from "../core/errors.js";
 import { antigravityTranscriptDebugCapture } from "./antigravity-transcript.js";
-import { assertAntigravityExecutableSupportsReviewPolicy } from "./antigravity.js";
-import { claudeCliReviewPolicyCliFlags } from "./claude-tool-policy.js";
+import { assertNoAntigravityWorkspaceConfig } from "./antigravity-workspace.js";
+import {
+  antigravityCliEffort,
+  antigravityUsesLogin,
+  assertAntigravityExecutableSupportsEffort,
+  assertAntigravityExecutableSupportsReviewPolicy,
+  assertAntigravitySignedIn,
+} from "./antigravity.js";
+import { unsupportedCliEffortMessage } from "./capabilities.js";
+import { claudeCliStdin } from "./claude-cli.js";
+import { claudeCliReviewPolicyCliFlags, claudeReviewEnv } from "./claude-tool-policy.js";
 import {
   assertClaudeExecutableSupportsReviewPolicy,
   claudeCliOptionalFlagSupport,
@@ -22,17 +31,36 @@ import {
   providerQualifiedModel,
 } from "./cli-helpers.js";
 import { resolveExecutable, runCli, trimForMetadata } from "./cli-process.js";
-import { cliSpecs } from "./cli-specs.js";
+import {
+  antigravitySourceGeminiDir,
+  cliSpecs,
+  opencodeReadableRoots,
+  readAntigravityBaseSettings,
+} from "./cli-specs.js";
 import { createCliStreamChunkParser } from "./cli-stream.js";
 import type { CliEngine, CliInvocation, CliRunResult } from "./cli-types.js";
+import { applyCodexExecFlags, codexExecFlagSupport } from "./codex-exec-flags.js";
 import { codexCliWebSearchPolicy, codexWebSearchMetadata } from "./codex-options.js";
 import {
+  copilotCliEffortFlag,
   copilotCliReviewPolicyCliFlags,
   copilotCliReviewPolicyFlagsForArgs,
   copilotReviewPolicyMetadata,
+  copilotUnsafeEnvKeys,
 } from "./copilot-tool-policy.js";
-import { assertCopilotExecutableSupportsReviewPolicy } from "./copilot.js";
+import {
+  assertCopilotExecutableSupportsReviewPolicy,
+  copilotAdapter,
+  copilotCliRemoteOptOutArg,
+  copilotModelAdvertisesMaxEffort,
+} from "./copilot.js";
 import { cursorCliSupportsStreamJsonOutput } from "./cursor-policy.js";
+import {
+  assertDroidIgnoresRepoConfig,
+  assertDroidNeutralDirectory,
+  droidFolderTrustFlag,
+  droidGuardedEnv,
+} from "./droid-repo-config.js";
 import {
   type DroidCliReviewPolicyOptions,
   type DroidCliReviewPolicySupport,
@@ -50,6 +78,8 @@ import { grokCliReviewPolicyCliFlags } from "./grok-tool-policy.js";
 import {
   assertGrokExecutableSupportsReviewPolicy,
   grokCliSupportsStreamingJsonOutput,
+  grokEffortFallback,
+  grokSandboxStartError,
 } from "./grok.js";
 import {
   type ResolutionSource,
@@ -57,6 +87,21 @@ import {
   mergeResolutionMetadataRecords,
   modelResolutionMetadata,
 } from "./metadata.js";
+import { neutralWorkspaceEnv, neutralWorkspaceEnvKeys } from "./neutral-workspace.js";
+import {
+  type OpencodeMajor,
+  applyOpencodeV2Invocation,
+  assertOpencodeReviewSupported,
+  detectOpencodeMajor,
+  opencodeProjectConfigOffEnv,
+} from "./opencode-policy.js";
+import {
+  type PiCliSupport,
+  assertPiCliIgnoresRepoConfig,
+  inspectPiCli,
+  piCliNoApproveFlag,
+} from "./pi-cli-policy.js";
+import { currentPiModel } from "./pi-provider.js";
 import type {
   ReviewAdapter,
   ReviewAdapterInput,
@@ -65,6 +110,7 @@ import type {
   ReviewAdapterPreflightResult,
   ReviewReviewerConfig,
 } from "./types.js";
+import { pathIsInsideReviewWorkspace } from "./workspace-paths.js";
 
 type CliRunContext = {
   kind: "cli";
@@ -75,7 +121,7 @@ type CliRunContext = {
 
 type CliPolicyCheckEngine = Extract<
   CliEngine,
-  "antigravity" | "claude" | "copilot" | "droid" | "gemini" | "grok"
+  "antigravity" | "claude" | "copilot" | "droid" | "gemini" | "grok" | "pi"
 >;
 type CliExecutableIdentity = {
   realpath: string;
@@ -91,21 +137,22 @@ type PreparedPolicyCheckState = {
   envFingerprint: string;
   policyFingerprint?: string;
   droidPolicySupport?: DroidCliReviewPolicySupport;
+  piSupport?: PiCliSupport;
   claudeOptionalFlags?: string[];
+  copilotRemoteOptOutArg?: string;
 };
 
 const preparedPolicyChecks = new WeakMap<object, PreparedPolicyCheckState>();
+const copilotCatalogTimeoutMs = 20_000;
 const copilotCliNodeBootstrapEnvKeys = ["NODE_OPTIONS", "NODE_PATH"];
 const copilotCliPolicyEnvIgnoredKeys = [
+  ...copilotUnsafeEnvKeys,
   "APPDATA",
-  "COPILOT_ALLOW_ALL",
   "COPILOT_AUTO_UPDATE",
   "COPILOT_CACHE_HOME",
-  "COPILOT_CUSTOM_INSTRUCTIONS_DIRS",
   "COPILOT_HOME",
   "COPILOT_OTEL_ENABLED",
   "GH_CONFIG_DIR",
-  "GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS",
   "HOME",
   "HOMEDRIVE",
   "HOMEPATH",
@@ -122,7 +169,18 @@ const copilotCliPolicyEnvIgnoredKeys = [
   "XDG_STATE_HOME",
 ];
 
-export function createCliAdapter(engine: CliEngine): ReviewAdapter {
+type CliAdapterDependencies = {
+  listCopilotModels: NonNullable<ReviewAdapter["listModels"]>;
+};
+
+const defaultCliAdapterDependencies: CliAdapterDependencies = {
+  listCopilotModels: async (input) => (await copilotAdapter.listModels?.(input)) ?? [],
+};
+
+export function createCliAdapter(
+  engine: CliEngine,
+  dependencies: CliAdapterDependencies = defaultCliAdapterDependencies,
+): ReviewAdapter {
   const spec = cliSpecs[engine];
   const capability = cliCapability(engine);
   return {
@@ -164,6 +222,9 @@ export function createCliAdapter(engine: CliEngine): ReviewAdapter {
           );
           await prepareClaudeCliInvocation(invocation, input, preparedPolicyCheck);
         }
+        if (engine === "codex") {
+          await prepareCodexCliInvocation(invocation, input);
+        }
         if (engine === "cursor") {
           await prepareCursorCliInvocation(invocation, input);
         }
@@ -183,7 +244,8 @@ export function createCliAdapter(engine: CliEngine): ReviewAdapter {
             invocation,
             input,
           );
-          await prepareCopilotCliInvocation(invocation, input, preparedPolicyCheck !== undefined);
+          await prepareCopilotCliInvocation(invocation, input, preparedPolicyCheck);
+          await applyCopilotCliMaxEffort(dependencies, invocation, input);
         }
         if (engine === "droid") {
           const preparedPolicyCheck = await hasPreparedPolicyCheck(
@@ -194,6 +256,15 @@ export function createCliAdapter(engine: CliEngine): ReviewAdapter {
           );
           await prepareDroidCliInvocation(invocation, input, preparedPolicyCheck);
         }
+        if (engine === "pi") {
+          const preparedPolicyCheck = await hasPreparedPolicyCheck(
+            engine,
+            preparedRunContext,
+            invocation,
+            input,
+          );
+          await preparePiCliInvocation(invocation, input, preparedPolicyCheck);
+        }
         if (engine === "grok") {
           const preparedPolicyCheck = await hasPreparedPolicyCheck(
             engine,
@@ -203,18 +274,11 @@ export function createCliAdapter(engine: CliEngine): ReviewAdapter {
           );
           await prepareGrokCliInvocation(invocation, input, preparedPolicyCheck !== undefined);
         }
+        if (engine === "opencode") {
+          await prepareOpencodeCliInvocation(invocation, input);
+        }
         if (engine === "antigravity") {
-          const preparedPolicyCheck = await hasPreparedPolicyCheck(
-            engine,
-            preparedRunContext,
-            invocation,
-            input,
-          );
-          await prepareAntigravityCliInvocation(
-            invocation,
-            input,
-            preparedPolicyCheck !== undefined,
-          );
+          await prepareAntigravityCliInvocation(invocation, input);
         }
         // Stream-mode runs parse raw JSONL chunks into compact summaries for
         // the debug callback; the flush drains any trailing partial line even
@@ -230,7 +294,11 @@ export function createCliAdapter(engine: CliEngine): ReviewAdapter {
         const transcriptTail = antigravityTranscriptDebugCapture(invocation, input);
         let result: CliRunResult;
         try {
-          result = await runCli(invocation, streamCapture?.input ?? input);
+          result = await runCliWithEffortFallback(
+            engine,
+            invocation,
+            streamCapture?.input ?? input,
+          );
         } finally {
           streamCapture?.flush();
           // stop() never throws; the final drain catches transcript lines the
@@ -287,7 +355,9 @@ async function prepareCliAdapter(
   let policyCheckEnvFingerprint: string | undefined;
   let policyCheckFingerprint: string | undefined;
   let droidPolicySupport: DroidCliReviewPolicySupport | undefined;
+  let piSupport: PiCliSupport | undefined;
 
+  let copilotRemoteOptOutArg: string | undefined;
   let claudeOptionalFlags: string[] | undefined;
   if (engine === "claude") {
     const policyEnv = input.env ?? process.env;
@@ -321,14 +391,15 @@ async function prepareCliAdapter(
     const requiredFlags = copilotCliReviewPolicyFlagsForArgs([
       ...copilotCliReviewPolicyCliFlags,
       ...(input.reviewer.model !== undefined ? ["--model"] : []),
-      ...(input.reviewer.effort !== undefined ? ["--effort"] : []),
+      ...(input.reviewer.effort !== undefined ? [copilotCliEffortFlag] : []),
     ]);
     await assertCopilotCliExecutableOutsideWorkspace(resolvedExecutable, input);
-    policyCheckEnvFingerprint = await assertCopilotExecutableSupportsReviewPolicyWithIsolatedHome(
-      resolvedExecutable,
-      input,
-      requiredFlags,
-    );
+    ({ envFingerprint: policyCheckEnvFingerprint, remoteOptOutArg: copilotRemoteOptOutArg } =
+      await assertCopilotExecutableSupportsReviewPolicyWithIsolatedHome(
+        resolvedExecutable,
+        input,
+        requiredFlags,
+      ));
     verifiedPolicyChecks.push(engine);
     policyChecks.push({
       name: "copilot-policy",
@@ -338,13 +409,18 @@ async function prepareCliAdapter(
     Object.assign(metadata, copilotReviewPolicyMetadata());
   }
   if (engine === "droid") {
-    const policyEnv = input.env ?? process.env;
+    const policyEnv = droidGuardedEnv(input.env ?? process.env);
     const droidPolicyOptions = droidCliReviewPolicyOptions(input.reviewer, input.cwd);
     droidPolicySupport = await assertDroidExecutableSupportsReviewPolicy(
       resolvedExecutable,
       policyEnv,
       droidPolicyOptions,
     );
+    await assertDroidIgnoresRepoConfig({
+      cwd: input.cwd,
+      env: policyEnv,
+      folderTrustSupported: droidPolicySupport.folderTrust,
+    });
     policyCheckEnvFingerprint = cliPolicyEnvFingerprint(policyEnv);
     policyCheckFingerprint = droidCliReviewPolicyOptionsFingerprint(droidPolicyOptions);
     verifiedPolicyChecks.push(engine);
@@ -353,7 +429,24 @@ async function prepareCliAdapter(
       status: "passed",
       detail: "Droid executable supports Diffwarden review policy flags and tool allowlist.",
     });
-    Object.assign(metadata, droidCliReviewPolicyMetadata());
+    Object.assign(
+      metadata,
+      droidCliReviewPolicyMetadata(),
+      droidLoweredEffortMetadata(input.reviewer, droidPolicySupport),
+    );
+  }
+  if (engine === "pi") {
+    const policyEnv = input.env ?? process.env;
+    piSupport = await inspectPiCli(resolvedExecutable, policyEnv, input.reviewer, input.signal);
+    await assertPiCliIgnoresRepoConfig(input.cwd, piSupport);
+    policyCheckEnvFingerprint = cliPolicyEnvFingerprint(policyEnv);
+    verifiedPolicyChecks.push(engine);
+    policyChecks.push({
+      name: "pi-policy",
+      status: "passed",
+      detail: "Pi will not load configuration from the reviewed repository.",
+    });
+    Object.assign(metadata, piLoweredEffortMetadata(input.reviewer, piSupport));
   }
   if (engine === "grok") {
     const policyEnv = input.env ?? process.env;
@@ -362,7 +455,7 @@ async function prepareCliAdapter(
       policyEnv,
       grokCliReviewPolicyCliFlags,
     );
-    policyCheckEnvFingerprint = cliPolicyEnvFingerprint(policyEnv);
+    policyCheckEnvFingerprint = cliPolicyEnvFingerprint(policyEnv, cliPolicyEnvIgnoredKeys(engine));
     verifiedPolicyChecks.push(engine);
     policyChecks.push({
       name: "grok-policy",
@@ -370,9 +463,24 @@ async function prepareCliAdapter(
       detail: "Grok executable supports Diffwarden review policy flags.",
     });
   }
+  if (engine === "opencode") {
+    const major = await opencodeMajorFromEmptyDirectory(resolvedExecutable, input);
+    assertOpencodeReviewSupported(major, input);
+    policyChecks.push({
+      name: "opencode-policy",
+      status: "passed",
+      detail: `Diffwarden has a review policy for OpenCode ${major}.`,
+    });
+  }
   if (engine === "antigravity") {
     const policyEnv = input.env ?? process.env;
+    await assertNoAntigravityWorkspaceConfig([input.repoRoot ?? input.cwd]);
     await assertAntigravityExecutableSupportsReviewPolicy(resolvedExecutable, policyEnv);
+    await assertAntigravityExecutableSupportsEffort(
+      resolvedExecutable,
+      policyEnv,
+      input.reviewer.effort,
+    );
     policyCheckEnvFingerprint = cliPolicyEnvFingerprint(policyEnv);
     verifiedPolicyChecks.push(engine);
     policyChecks.push({
@@ -397,7 +505,9 @@ async function prepareCliAdapter(
         ? { policyFingerprint: policyCheckFingerprint }
         : {}),
       ...(droidPolicySupport !== undefined ? { droidPolicySupport } : {}),
+      ...(piSupport !== undefined ? { piSupport } : {}),
       ...(claudeOptionalFlags !== undefined ? { claudeOptionalFlags } : {}),
+      ...(copilotRemoteOptOutArg !== undefined ? { copilotRemoteOptOutArg } : {}),
       ...(executableIdentity !== undefined
         ? { executableIdentity: { ...executableIdentity } }
         : {}),
@@ -438,13 +548,53 @@ async function prepareCliAdapter(
           detail:
             input.reviewer.effort === undefined
               ? "No effort override was requested."
-              : `Passing effort override to CLI: ${input.reviewer.effort}.`,
+              : `Passing effort override to CLI: ${metadata.effort ?? input.reviewer.effort}.`,
         },
       ],
       metadata,
     },
     runContext,
   };
+}
+
+async function runCliWithEffortFallback(
+  engine: CliEngine,
+  invocation: CliInvocation,
+  input: ReviewAdapterInput,
+): Promise<CliRunResult> {
+  try {
+    return await runCli(invocation, input);
+  } catch (error) {
+    const sandboxError =
+      engine === "grok" && error instanceof Error
+        ? grokSandboxStartError(error.message)
+        : undefined;
+    if (sandboxError !== undefined) {
+      throw sandboxError;
+    }
+    const fallback =
+      engine === "grok" && error instanceof Error
+        ? grokEffortFallback(input.reviewer.effort, error.message)
+        : undefined;
+    const flagIndex = invocation.args.indexOf("--reasoning-effort");
+    if (fallback === undefined || flagIndex === -1) {
+      throw error;
+    }
+    invocation.args.splice(
+      flagIndex,
+      2,
+      ...(fallback.effort === undefined ? [] : ["--reasoning-effort", fallback.effort]),
+    );
+    invocation.metadata = {
+      ...invocation.metadata,
+      ...effortResolutionMetadata({
+        requested: input.reviewer.effort,
+        resolved: fallback.effort ?? "default",
+        source: "provider-init",
+      }),
+    };
+    return await runCli(invocation, input);
+  }
 }
 
 function cliRunContext(value: unknown): CliRunContext | undefined {
@@ -517,7 +667,8 @@ function isCliPolicyCheckEngine(engine: CliEngine): engine is CliPolicyCheckEngi
     engine === "copilot" ||
     engine === "droid" ||
     engine === "gemini" ||
-    engine === "grok"
+    engine === "grok" ||
+    engine === "pi"
   );
 }
 
@@ -566,10 +717,16 @@ function cliPolicyCheckRunEnvFingerprint(
 
 function cliPolicyEnvIgnoredKeys(engine: CliPolicyCheckEngine): string[] {
   if (engine === "gemini") {
-    return [geminiCliTrustedFoldersPathEnvVar];
+    return [geminiCliTrustedFoldersPathEnvVar, ...neutralWorkspaceEnvKeys];
+  }
+  if (engine === "grok") {
+    return [...neutralWorkspaceEnvKeys];
   }
   if (engine === "copilot") {
     return copilotCliPolicyEnvIgnoredKeys;
+  }
+  if (engine === "claude") {
+    return Object.keys(claudeReviewEnv);
   }
   return [];
 }
@@ -618,8 +775,9 @@ async function assertGeminiExecutableSupportsReviewPolicyWithIsolatedTrust(
       resolvedExecutable,
       env,
       geminiCliReviewPolicyCliFlags,
+      tempDir,
     );
-    return cliPolicyEnvFingerprint(env, [geminiCliTrustedFoldersPathEnvVar]);
+    return cliPolicyEnvFingerprint(env, cliPolicyEnvIgnoredKeys("gemini"));
   } finally {
     await rm(tempDir, { force: true, recursive: true });
   }
@@ -629,14 +787,21 @@ async function assertCopilotExecutableSupportsReviewPolicyWithIsolatedHome(
   resolvedExecutable: string,
   input: ReviewAdapterPreflightInput,
   requiredFlags: readonly string[],
-): Promise<string> {
+): Promise<{ envFingerprint: string; remoteOptOutArg: string }> {
   const tempDir = await createCliTempDir(input, "diffwarden-copilot-preflight-", {
     requireOutsideWorkspace: true,
   });
   try {
     const env = await copilotCliPolicyProbeEnv(input, tempDir);
-    await assertCopilotExecutableSupportsReviewPolicy(resolvedExecutable, env, requiredFlags);
-    return cliPolicyEnvFingerprint(env, cliPolicyEnvIgnoredKeys("copilot"));
+    const help = await assertCopilotExecutableSupportsReviewPolicy(
+      resolvedExecutable,
+      env,
+      requiredFlags,
+    );
+    return {
+      envFingerprint: cliPolicyEnvFingerprint(env, cliPolicyEnvIgnoredKeys("copilot")),
+      remoteOptOutArg: copilotCliRemoteOptOutArg(help),
+    };
   } finally {
     await rm(tempDir, { force: true, recursive: true });
   }
@@ -685,14 +850,7 @@ async function copilotCliPolicyProbeEnv(
       TMP: toolOutputTempDir,
       TEMP: toolOutputTempDir,
     },
-    [
-      "COPILOT_ALLOW_ALL",
-      "COPILOT_CUSTOM_INSTRUCTIONS_DIRS",
-      "GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS",
-      "HOMEDRIVE",
-      "HOMEPATH",
-      ...copilotCliNodeBootstrapEnvKeys,
-    ],
+    [...copilotUnsafeEnvKeys, "HOMEDRIVE", "HOMEPATH", ...copilotCliNodeBootstrapEnvKeys],
   );
 }
 
@@ -715,7 +873,9 @@ async function createCliTempDir(
 }
 
 function cliTempRootRequiresExternalWorkspace(engine: CliEngine): boolean {
-  return engine === "copilot" || engine === "antigravity";
+  return ["antigravity", "codex", "copilot", "cursor", "gemini", "grok", "opencode"].includes(
+    engine,
+  );
 }
 
 function cliTempRoot(env: NodeJS.ProcessEnv | undefined, cwd: string): string {
@@ -733,49 +893,24 @@ function cliTempReviewRoots(input: ReviewAdapterInput | ReviewAdapterPreflightIn
   return [repoRoot, input.cwd].filter((root): root is string => Boolean(root));
 }
 
-async function pathIsInsideReviewWorkspace(
-  reviewRoots: readonly string[],
-  candidatePath: string,
-): Promise<boolean> {
-  const candidate = await realpathOrResolve(candidatePath);
-  for (const reviewRoot of new Set(reviewRoots.filter(Boolean))) {
-    if (isPathInside(await realpathOrResolve(reviewRoot), candidate)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-async function realpathOrResolve(inputPath: string): Promise<string> {
-  try {
-    return await realpath(inputPath);
-  } catch (error) {
-    if (isNodeErrorWithCode(error, "ENOENT")) {
-      const resolved = path.resolve(inputPath);
-      const parent = path.dirname(resolved);
-      if (parent === resolved) {
-        return resolved;
-      }
-      return path.join(await realpathOrResolve(parent), path.basename(resolved));
-    }
-    throw error;
-  }
-}
-
-function isPathInside(parentPath: string, candidatePath: string): boolean {
-  const relative = path.relative(parentPath, candidatePath);
-  return (
-    relative === "" ||
-    (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
-  );
-}
-
 function isNodeErrorWithCode(error: unknown, code: string): boolean {
   return (
     typeof error === "object" &&
     error !== null &&
     "code" in error &&
     (error as { code?: unknown }).code === code
+  );
+}
+
+async function prepareCodexCliInvocation(
+  invocation: CliInvocation,
+  input: ReviewAdapterInput,
+): Promise<void> {
+  const env = cliInvocationEnv(invocation, input);
+  invocation.resolvedExecutable ??= await resolveExecutable(invocation.executable, env);
+  invocation.args = applyCodexExecFlags(
+    invocation.args,
+    await codexExecFlagSupport(invocation.resolvedExecutable, env),
   );
 }
 
@@ -816,7 +951,7 @@ function applyClaudeCliOptionalFlags(
       invocation.args.push("--system-prompt", input.systemPrompt);
       metadata.systemPromptMode = "system-prompt";
     } else {
-      invocation.stdin = `${input.systemPrompt}\n\n${input.prompt}`;
+      invocation.stdin = claudeCliStdin(`${input.systemPrompt}\n\n${input.prompt}`);
       metadata.systemPromptMode = "concatenated";
     }
   }
@@ -859,22 +994,15 @@ function applyClaudeCliOptionalFlags(
     metadata.maxBudgetUsd = String(input.reviewer.maxBudgetUsd);
   }
 
-  // Buffering the full stream transcript in result.stdout is fine: runCli's
-  // spawn path has no capture cap that could abort, and JSONL-transcript
-  // engines (opencode, pi, copilot) already buffer whole event streams today.
+  if (input.reviewer.maxTurns !== undefined) {
+    // `--help` omits this flag, so there is nothing to probe. That is safe:
+    // Claude Code rejects a flag it does not know before any model request.
+    invocation.args.push("--max-turns", String(input.reviewer.maxTurns));
+    metadata.maxTurns = String(input.reviewer.maxTurns);
+  }
+
   if (input.debugOutput?.streaming === true) {
-    if (supportedFlags.has("stream-json")) {
-      const formatIndex = invocation.args.indexOf("--output-format");
-      if (formatIndex !== -1) {
-        invocation.args[formatIndex + 1] = "stream-json";
-        // stream-json with --print requires --verbose.
-        invocation.args.push("--verbose");
-        invocation.streamFormat = "claude-stream-json";
-        metadata.debugStreamMode = "stream-json";
-      }
-    } else {
-      metadata.debugStreamModeDropped = "cli-unsupported";
-    }
+    metadata.debugStreamMode = "stream-json";
   }
 
   invocation.metadata = { ...invocation.metadata, ...metadata };
@@ -925,6 +1053,7 @@ async function prepareGeminiCliInvocation(
     invocation.resolvedExecutable,
     env,
     geminiCliReviewPolicyCliFlags,
+    invocation.cwd,
   );
 }
 
@@ -943,27 +1072,79 @@ async function prepareDroidCliInvocation(
       env,
       droidCliReviewPolicyOptions(input.reviewer, input.cwd, droidStreamingRequested(input)),
     ));
+  await assertDroidIgnoresRepoConfig({
+    cwd: input.cwd,
+    env,
+    folderTrustSupported: support.folderTrust,
+  });
+  if (invocation.cwd !== undefined) {
+    await assertDroidNeutralDirectory(invocation.cwd, env);
+  }
   applyDroidCliPolicySupport(invocation, input, support);
 }
 
 async function prepareCopilotCliInvocation(
   invocation: CliInvocation,
   input: ReviewAdapterInput,
-  policyAlreadyChecked = false,
+  preparedPolicyCheck: PreparedPolicyCheckState | undefined,
 ): Promise<void> {
   const env = cliInvocationEnv(invocation, input);
   invocation.resolvedExecutable =
     invocation.resolvedExecutable ?? (await resolveExecutable(invocation.executable, env));
   await assertCopilotCliExecutableOutsideWorkspace(invocation.resolvedExecutable, input);
   const requiredFlags = copilotCliReviewPolicyFlagsForArgs(invocation.args);
-  if (policyAlreadyChecked && requiredFlags.length === copilotCliReviewPolicyCliFlags.length) {
+  let remoteOptOutArg = preparedPolicyCheck?.copilotRemoteOptOutArg;
+  if (
+    remoteOptOutArg === undefined ||
+    requiredFlags.length !== copilotCliReviewPolicyCliFlags.length
+  ) {
+    remoteOptOutArg = copilotCliRemoteOptOutArg(
+      await assertCopilotExecutableSupportsReviewPolicy(
+        invocation.resolvedExecutable,
+        env,
+        requiredFlags,
+      ),
+    );
+  }
+  invocation.args.splice(invocation.args.indexOf("--no-auto-update"), 0, remoteOptOutArg);
+}
+
+/**
+ * buildInvocation maps "max" to "xhigh" because not every Copilot model accepts native max.
+ * Restore max when the catalog says the model does; a failed lookup keeps the safe downgrade.
+ */
+async function applyCopilotCliMaxEffort(
+  dependencies: CliAdapterDependencies,
+  invocation: CliInvocation,
+  input: ReviewAdapterInput,
+): Promise<void> {
+  const { reviewer } = input;
+  const model = providerQualifiedModel(reviewer);
+  const effortIndex = invocation.args.indexOf(copilotCliEffortFlag);
+  if (reviewer.effort !== "max" || model === undefined || effortIndex === -1) {
     return;
   }
-  await assertCopilotExecutableSupportsReviewPolicy(
-    invocation.resolvedExecutable,
-    env,
-    requiredFlags,
-  );
+  const timeout = AbortSignal.timeout(copilotCatalogTimeoutMs);
+  const models = await dependencies
+    .listCopilotModels({
+      reviewer,
+      cwd: input.cwd,
+      ...(input.env !== undefined ? { env: input.env } : {}),
+      signal: input.signal === undefined ? timeout : AbortSignal.any([input.signal, timeout]),
+    })
+    .catch(() => []);
+  if (!copilotModelAdvertisesMaxEffort(models, model)) {
+    return;
+  }
+  invocation.args[effortIndex + 1] = "max";
+  invocation.metadata = {
+    ...invocation.metadata,
+    ...effortResolutionMetadata({
+      requested: "max",
+      resolved: "max",
+      source: reviewer.effortSource ?? "requested",
+    }),
+  };
 }
 
 function applyDroidCliPolicySupport(
@@ -971,6 +1152,22 @@ function applyDroidCliPolicySupport(
   input: ReviewAdapterInput,
   support: DroidCliReviewPolicySupport,
 ): void {
+  const toolsIndex = invocation.args.indexOf("--enabled-tools");
+  if (toolsIndex !== -1) {
+    invocation.args.splice(toolsIndex, 2, ...support.toolArgs);
+  }
+  if (support.folderTrust) {
+    invocation.args.push(droidFolderTrustFlag);
+  }
+  const effortIndex = invocation.args.indexOf("--spec-reasoning-effort");
+  if (effortIndex !== -1 && support.effort !== undefined) {
+    invocation.args[effortIndex + 1] = support.effort;
+    invocation.metadata = {
+      ...invocation.metadata,
+      ...droidLoweredEffortMetadata(input.reviewer, support),
+    };
+  }
+
   if (droidStreamingRequested(input)) {
     if (support.streamJson === true) {
       const formatIndex = invocation.args.indexOf("--output-format");
@@ -993,6 +1190,65 @@ function applyDroidCliPolicySupport(
     invocation.args.splice(index, 2);
   }
   invocation.droidLogGroupId = undefined;
+}
+
+/** Report the effort actually passed when the model does not offer the requested one. */
+function droidLoweredEffortMetadata(
+  reviewer: ReviewReviewerConfig,
+  support: DroidCliReviewPolicySupport,
+): Record<string, string> {
+  if (
+    reviewer.effort === undefined ||
+    support.effort === undefined ||
+    support.effort === droidCliEffort(reviewer.effort)
+  ) {
+    return {};
+  }
+  return effortResolutionMetadata({
+    requested: reviewer.effort,
+    resolved: support.effort,
+    // From Droid's own model list; must outrank the "requested" value it replaces.
+    source: "provider-init",
+  });
+}
+
+async function preparePiCliInvocation(
+  invocation: CliInvocation,
+  input: ReviewAdapterInput,
+  preparedPolicyCheck: PreparedPolicyCheckState | undefined,
+): Promise<void> {
+  const env = cliInvocationEnv(invocation, input);
+  invocation.resolvedExecutable =
+    invocation.resolvedExecutable ?? (await resolveExecutable(invocation.executable, env));
+  const support =
+    preparedPolicyCheck?.piSupport ??
+    (await inspectPiCli(invocation.resolvedExecutable, env, input.reviewer, input.signal));
+  await assertPiCliIgnoresRepoConfig(input.cwd, support);
+  if (support.noApprove) {
+    invocation.args.push(piCliNoApproveFlag);
+  }
+  const effortIndex = invocation.args.indexOf("--thinking");
+  if (invocation.args[effortIndex + 1] === "max" && !support.maxEffort) {
+    invocation.args[effortIndex + 1] = "xhigh";
+    invocation.metadata = {
+      ...invocation.metadata,
+      ...piLoweredEffortMetadata(input.reviewer, support),
+    };
+  }
+  const modelIndex = invocation.args.indexOf("--model");
+  const model = modelIndex === -1 ? undefined : invocation.args[modelIndex + 1];
+  if (model !== undefined && support.azureRenamed) {
+    invocation.args[modelIndex + 1] = currentPiModel(model);
+  }
+}
+
+function piLoweredEffortMetadata(
+  reviewer: ReviewReviewerConfig,
+  support: PiCliSupport,
+): Record<string, string> {
+  return reviewer.effort === "max" && !support.maxEffort
+    ? effortResolutionMetadata({ requested: "max", resolved: "xhigh", source: "provider-init" })
+    : {};
 }
 
 function droidStreamingRequested(input: ReviewAdapterInput): boolean {
@@ -1064,18 +1320,66 @@ async function prepareGrokCliInvocation(
   }
 }
 
-async function prepareAntigravityCliInvocation(
+async function opencodeMajorFromEmptyDirectory(
+  resolvedExecutable: string,
+  input: ReviewAdapterPreflightInput,
+): Promise<OpencodeMajor> {
+  const tempDir = await createCliTempDir(input, "diffwarden-opencode-preflight-", {
+    requireOutsideWorkspace: true,
+  });
+  try {
+    return await detectOpencodeMajor(resolvedExecutable, {
+      cwd: tempDir,
+      env: { ...neutralWorkspaceEnv(input.env, tempDir), ...opencodeProjectConfigOffEnv },
+    });
+  } finally {
+    await rm(tempDir, { force: true, recursive: true });
+  }
+}
+
+async function prepareOpencodeCliInvocation(
   invocation: CliInvocation,
   input: ReviewAdapterInput,
-  policyAlreadyChecked = false,
 ): Promise<void> {
   const env = cliInvocationEnv(invocation, input);
   invocation.resolvedExecutable =
     invocation.resolvedExecutable ?? (await resolveExecutable(invocation.executable, env));
-  if (policyAlreadyChecked) {
-    return;
+  const major = await detectOpencodeMajor(invocation.resolvedExecutable, {
+    cwd: invocation.cwd ?? input.cwd,
+    env,
+    signal: input.signal,
+  });
+  assertOpencodeReviewSupported(major, input);
+  if (major === 2) {
+    applyOpencodeV2Invocation(invocation, input, await opencodeReadableRoots(input));
   }
-  await assertAntigravityExecutableSupportsReviewPolicy(invocation.resolvedExecutable, env);
+}
+
+async function prepareAntigravityCliInvocation(
+  invocation: CliInvocation,
+  input: ReviewAdapterInput,
+): Promise<void> {
+  const env = cliInvocationEnv(invocation, input);
+  invocation.resolvedExecutable =
+    invocation.resolvedExecutable ?? (await resolveExecutable(invocation.executable, env));
+  const version = await assertAntigravityExecutableSupportsReviewPolicy(
+    invocation.resolvedExecutable,
+    env,
+  );
+  await assertAntigravityExecutableSupportsEffort(
+    invocation.resolvedExecutable,
+    env,
+    input.reviewer.effort,
+  );
+  const cwd = invocation.cwd ?? input.cwd;
+  const settings = await readAntigravityBaseSettings(antigravitySourceGeminiDir(input.env));
+  await assertAntigravitySignedIn(invocation.resolvedExecutable, version, {
+    env,
+    cwd,
+    usesLogin: antigravityUsesLogin(settings, env),
+  });
+  // Last, so that as little time as possible passes between this check and agy's own scan.
+  await assertNoAntigravityWorkspaceConfig([input.target.repo_root, cwd]);
 }
 
 async function assertCopilotCliExecutableOutsideWorkspace(
@@ -1184,7 +1488,7 @@ function validateSupportedCliOverrides(engine: CliEngine, reviewer: ReviewReview
     throw invalidCli(`${engine} CLI transport does not support per-run model overrides`);
   }
   if (!capability.supportsEffort && reviewer.effort !== undefined) {
-    throw invalidCli(`${engine} CLI transport does not support per-run effort overrides`);
+    throw invalidCli(unsupportedCliEffortMessage(engine, capability));
   }
 }
 
@@ -1192,8 +1496,10 @@ function cliSelectionMetadata(
   engine: CliEngine,
   reviewer: ReviewReviewerConfig,
 ): Record<string, string> {
-  const model = providerQualifiedModel(reviewer);
+  const model = engine === "codex" ? reviewer.model : providerQualifiedModel(reviewer);
   const effort = cliEffortResolution(engine, reviewer);
+  const claudeKeepsThinking =
+    engine === "claude" && reviewer.effort === "off" && effort?.resolved !== "off";
 
   return {
     ...(reviewer.model !== undefined ? { model: reviewer.model } : {}),
@@ -1205,6 +1511,9 @@ function cliSelectionMetadata(
         })
       : {}),
     ...(reviewer.effort !== undefined ? { effort: reviewer.effort } : {}),
+    ...(claudeKeepsThinking
+      ? { effort: effort?.resolved ?? "low", thinkingOff: "model-unsupported" }
+      : {}),
     ...(effort !== undefined
       ? effortResolutionMetadata({
           requested: reviewer.effort,
@@ -1225,13 +1534,13 @@ function cliEffortResolution(
     return undefined;
   }
 
-  if (effort === "off" && cliOmitsOffEffort(engine)) {
+  const resolved = cliResolvedEffort(engine, effort, reviewer.model);
+  if (resolved === "off" && cliOmitsOffEffort(engine)) {
     return {
       source: "adapter-selection",
     };
   }
 
-  const resolved = cliResolvedEffort(engine, effort);
   return {
     resolved,
     source: resolved === effort ? (reviewer.effortSource ?? "requested") : "adapter-selection",
@@ -1239,12 +1548,12 @@ function cliEffortResolution(
 }
 
 function cliOmitsOffEffort(engine: CliEngine): boolean {
-  return ["claude", "codex", "droid", "grok", "opencode"].includes(engine);
+  return ["codex", "droid", "opencode"].includes(engine);
 }
 
-function cliResolvedEffort(engine: CliEngine, effort: string): string {
+function cliResolvedEffort(engine: CliEngine, effort: string, model?: string): string {
   if (engine === "claude") {
-    return effort === "off" ? "off" : claudeCliEffort(effort);
+    return claudeCliEffort(effort, model);
   }
   if (engine === "droid") {
     return effort === "off" ? "off" : droidCliEffort(effort);
@@ -1253,7 +1562,10 @@ function cliResolvedEffort(engine: CliEngine, effort: string): string {
     return copilotCliEffort(effort);
   }
   if (engine === "grok") {
-    return effort === "off" ? "off" : grokCliEffort(effort);
+    return grokCliEffort(effort);
+  }
+  if (engine === "antigravity") {
+    return antigravityCliEffort(effort);
   }
   return effort;
 }

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { RunStructuredOutput } from "../adapters/types.js";
-import { extractJsonObjectCandidates } from "./parse.js";
+import { extractJsonObjects } from "./parse.js";
 import { type ReviewResult, reviewResultJsonSchema, reviewResultSchema } from "./schema.js";
 
 /**
@@ -117,16 +117,5 @@ function* repairResponseCandidates(output: RunStructuredOutput): Generator<unkno
   } catch {
     // Fall through to embedded-object extraction.
   }
-  const candidates = extractJsonObjectCandidates(text);
-  for (let index = candidates.length - 1; index >= 0; index -= 1) {
-    const candidate = candidates[index];
-    if (candidate === undefined) {
-      continue;
-    }
-    try {
-      yield JSON.parse(candidate);
-    } catch {
-      // Skip unparseable fragments.
-    }
-  }
+  yield* extractJsonObjects(text, Object.keys(repairResponseSchema.shape)).reverse();
 }

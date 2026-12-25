@@ -80,10 +80,10 @@ describe("reviewerCapabilities", () => {
       }),
     ).toEqual([]);
 
-    // The Claude CLI has no --max-turns flag.
+    // The Claude CLI accepts --max-turns, though its --help omits the flag.
     expect(
       reviewerLimitCapabilityErrors({ sdk: "claude", transport: "cli", maxTurns: 40 }),
-    ).toEqual(["claude cli transport does not support maxTurns"]);
+    ).toEqual([]);
 
     for (const sdk of expectedReviewerSdks) {
       if (sdk === "claude") {
@@ -216,6 +216,7 @@ describe("reviewerCapabilities", () => {
     });
     expect(getTransportCapability("cursor", "cli")).toMatchObject({
       defaultExecutable: "cursor-agent",
+      effortAlternative: expect.stringContaining("cursor-agent models"),
       supportsEffort: false,
       captureMode: "text",
       readonlyCapability: "prompt-only",
@@ -260,7 +261,7 @@ describe("reviewerCapabilities", () => {
       explicitAuthTransports: ["sdk"],
     });
     expect(getReviewerAuthSignal("claude")).toEqual({
-      envVars: ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
+      envVars: ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
       loginDelegated: true,
     });
     expect(getReviewerAuthSignal("droid")).toEqual({
@@ -273,13 +274,11 @@ describe("reviewerCapabilities", () => {
       credentialFile: { baseEnvVar: "CODEX_HOME", homeSubdir: ".codex", file: "auth.json" },
     });
     expect(getReviewerAuthSignal("antigravity")).toEqual({
-      credentialFile: { homeSubdir: ".gemini", file: "oauth_creds.json" },
+      credentialFile: { homeSubdir: ".gemini/antigravity-cli", file: "antigravity-oauth-token" },
       loginDelegated: true,
     });
-    expect(getReviewerAuthSignal("gemini")).toEqual({
-      credentialFile: { homeSubdir: ".gemini", file: "oauth_creds.json" },
-      loginDelegated: true,
-    });
+    // Gemini's oauth_creds.json may hold a login Google no longer serves.
+    expect(getReviewerAuthSignal("gemini")).toEqual({ loginDelegated: true });
 
     expect(getReviewerAuthSignal("opencode")).toEqual({
       credentialFile: { homeSubdir: ".local/share/opencode", file: "auth.json" },

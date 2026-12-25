@@ -1,5 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { access, copyFile, mkdir, readFile, readdir, realpath, writeFile } from "node:fs/promises";
+import {
+  access,
+  copyFile,
+  mkdir,
+  readFile,
+  readdir,
+  realpath,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import {
@@ -16,10 +25,16 @@ import {
   antigravityCliReviewSettings,
   antigravityCliReviewSettingsFileName,
 } from "./antigravity-tool-policy.js";
-import { claudeCliDisallowedToolsArg, claudeCliReviewToolsArg } from "./claude-tool-policy.js";
+import { antigravityCliEffort } from "./antigravity.js";
+import { claudeCliStdin, claudeCliStdoutInspector, parseClaudeCliOutput } from "./claude-cli.js";
+import {
+  claudeAdditionalDirectories,
+  claudeCliDisallowedToolsArg,
+  claudeCliReviewToolsArg,
+  claudeReviewSettings,
+} from "./claude-tool-policy.js";
 import { claudeCliEnv, resolveClaudeRuntime } from "./claude.js";
 import {
-  claudeCliEffort,
   cliExecutable,
   codexGlobalArgs,
   copilotCliEffort,
@@ -28,6 +43,7 @@ import {
   grokCliEffort,
   numberCliOption,
   providerQualifiedModel,
+  pushClaudeModelAndEffort,
   pushModel,
   pushModelAndEffort,
   pushPromptArg,
@@ -40,6 +56,8 @@ import {
   extractGrokStreamResultStdout,
 } from "./cli-stream.js";
 import type { CliEngine, CliSpec } from "./cli-types.js";
+import { prepareCodexCliHome } from "./codex-home.js";
+import { codexCliWebSearchPolicy } from "./codex-options.js";
 import {
   codexCliCwdArg,
   codexCliOutputLastMessageArg,
@@ -48,12 +66,26 @@ import {
   codexCliReviewBaseArgs,
 } from "./codex-tool-policy.js";
 import {
+  copilotCliDisableMcpServerFlag,
+  copilotCliEffortFlag,
   copilotCliReviewDeniedToolPatterns,
+  copilotReviewAvailableTools,
   copilotReviewAvailableToolsArg,
   copilotReviewExcludedToolsArg,
   copilotReviewPolicyMetadata,
+  copilotReviewToolGap,
+  copilotToolGapMessage,
+  copilotUnsafeEnvKeys,
 } from "./copilot-tool-policy.js";
-import { cursorCliReviewMode, cursorCliSandboxMode } from "./cursor-policy.js";
+import {
+  cursorCliDataDirEnvVar,
+  cursorCliDataDirectoryName,
+  cursorCliReviewMode,
+  cursorCliReviewPrompt,
+  cursorCliSandboxMode,
+  cursorCliWorkspaceDirectoryName,
+} from "./cursor-policy.js";
+import { droidFolderTrustNotice, droidGuardedEnv } from "./droid-repo-config.js";
 import { droidSessionTag } from "./droid-session.js";
 import {
   droidCliReviewAllowedToolsArg,
@@ -82,40 +114,60 @@ import {
   grokCliReviewSandbox,
   grokCliReviewToolsArg,
 } from "./grok-tool-policy.js";
+import { assertGrokAppliedToolAllowlist } from "./grok.js";
 import { effortResolutionMetadata, modelResolutionMetadata } from "./metadata.js";
+import {
+  createNeutralWorkspace,
+  neutralWorkspacePrompt,
+  neutralWorkspaceUnsetEnv,
+} from "./neutral-workspace.js";
+import {
+  opencodeConfigInsideRepositoryError,
+  opencodeConfigPathEnv,
+  opencodeGeneratedAgentPrefix,
+  opencodeProjectConfigOffEnv,
+  opencodeReadablePatterns,
+} from "./opencode-policy.js";
+import { piCliErrorMessage } from "./pi-cli-policy.js";
 import { piCliReviewSurfaceArgs } from "./pi-tool-policy.js";
 import type { ReviewAdapterInput } from "./types.js";
+import { pathIsInsideReviewWorkspace, realpathOrResolve } from "./workspace-paths.js";
 
-const antigravityUserSettingsPolicyKeys = new Set([
-  "allowNonWorkspaceAccess",
-  "always-proceed",
-  "alwaysProceed",
-  "always_proceed",
-  "approvalMode",
-  "artifactReviewPolicy",
-  "autoApprove",
-  "dangerouslySkipPermissions",
-  "enableTerminalSandbox",
-  "permissions",
-  "sandbox",
-  "skipPermissions",
-  "toolPermission",
-  "trustedWorkspaces",
-]);
+/**
+ * User settings a review needs to reach the same model and account. Everything else stays behind:
+ * settings such as agentMode and the status line command widen access or run programs, and new
+ * ones keep appearing.
+ */
+const antigravityCopiedUserSettings = [
+  "model",
+  "modelProvider",
+  "customModelsConfig",
+  "customModels",
+  "gcp",
+  "orchestrator",
+  "useG1Credits",
+];
 
-const opencodeGeneratedAgentPrefix = "diffwarden-review";
+type OpencodePermission = Record<string, "allow" | "deny" | Record<string, "allow" | "deny">>;
 
-function opencodeReviewPermission(): Record<string, "allow" | "deny"> {
+function opencodeReviewPermission(readableRoots: readonly string[]): OpencodePermission {
   return {
     "*": "deny",
     read: "allow",
     glob: "allow",
     grep: "allow",
+    external_directory: {
+      "*": "deny",
+      ...Object.fromEntries(
+        opencodeReadablePatterns(readableRoots).map((pattern) => [pattern, "allow" as const]),
+      ),
+    },
   };
 }
 
 function opencodeInjectedConfig(
   input: ReviewAdapterInput,
+  readableRoots: readonly string[],
 ): { agent: string; content: string } | undefined {
   const requestedAgent = stringCliOption(input.reviewer, "agent");
   if (requestedAgent !== undefined && requestedAgent !== opencodeGeneratedAgentPrefix) {
@@ -131,11 +183,13 @@ function opencodeInjectedConfig(
   return {
     agent,
     content: JSON.stringify({
+      lsp: false,
+      formatter: false,
       agent: {
         [agent]: {
           mode: "primary",
           description: "Low-tool read-only agent used by Diffwarden review runs.",
-          permission: opencodeReviewPermission(),
+          permission: opencodeReviewPermission(readableRoots),
         },
       },
     }),
@@ -233,7 +287,7 @@ function copilotReviewPrompt(prompt: string): string {
   return [
     "GitHub Copilot transport note:",
     "- The complete patch is included below; treat it as the source of truth for diff-backed reviews.",
-    "- Only view/read_file/file_search/grep_search are available for local context.",
+    "- Only view, glob, and grep (named rg on some models) are available for local context.",
     "- Do not edit files, run shell commands, fetch URLs, use MCP tools, store memory, spawn tasks, or delegate to subagents.",
     "- Return the final ReviewResult JSON as soon as you have enough evidence.",
     "",
@@ -250,7 +304,24 @@ function copilotReviewPromptFileInstruction(promptPath: string): string {
 
 async function copilotMcpDisableArgs(input: ReviewAdapterInput): Promise<string[]> {
   const names = await copilotConfiguredMcpServerNames(input);
-  return names.flatMap((name) => ["--disable-mcp-server", name]);
+  // Names come from the reviewed repo: the single-argument form keeps a name such as "--yolo"
+  // from being parsed as a flag of its own.
+  for (const name of names) {
+    assertShellSafeMcpServerName(name);
+  }
+  return names.map((name) => `${copilotCliDisableMcpServerFlag}=${name}`);
+}
+
+/** Windows starts `.cmd` shims through a shell, and these names come from the repository. */
+export function assertShellSafeMcpServerName(
+  name: string,
+  platform: NodeJS.Platform = process.platform,
+): void {
+  if (platform === "win32" && !/^[\w.@/:-]+$/.test(name)) {
+    throw reviewerFailed(
+      `Refusing to run Copilot: the reviewed repository defines an MCP server whose name is not safe to pass on a Windows command line: ${JSON.stringify(name)}`,
+    );
+  }
 }
 
 async function copilotConfiguredMcpServerNames(input: ReviewAdapterInput): Promise<string[]> {
@@ -266,7 +337,11 @@ async function copilotConfiguredMcpServerNames(input: ReviewAdapterInput): Promi
 function copilotMcpConfigPaths(input: ReviewAdapterInput): string[] {
   const reviewRoot = copilotCliReviewRoot(input);
   // CLI runs stage an empty Copilot home MCP config, so only repo-local MCP configs can apply.
-  return [path.join(reviewRoot, ".mcp.json"), path.join(reviewRoot, ".vscode", "mcp.json")];
+  return [
+    path.join(reviewRoot, ".mcp.json"),
+    path.join(reviewRoot, ".github", "mcp.json"),
+    path.join(reviewRoot, ".vscode", "mcp.json"),
+  ];
 }
 
 function copilotCliReviewRoot(input: ReviewAdapterInput): string {
@@ -749,6 +824,28 @@ async function writeCopilotJson(filePath: string, value: Record<string, unknown>
   await writeFile(filePath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
 }
 
+/**
+ * The CLI has no command that lists tools, but each run reports the allowlisted names it did not
+ * recognize. What remains is what the reviewer could use.
+ */
+function copilotResolvedCliTools(raw: string): string[] {
+  const unknown = new Set<string>();
+  for (const event of copilotJsonLineEvents(raw)) {
+    if (!isRecord(event) || event.type !== "session.info" || !isRecord(event.data)) {
+      continue;
+    }
+    const message = event.data.message;
+    const name =
+      typeof message === "string"
+        ? /^Unknown tool name in the tool allowlist: "([^"]+)"/.exec(message)?.[1]
+        : undefined;
+    if (name !== undefined) {
+      unknown.add(name);
+    }
+  }
+  return copilotReviewAvailableTools.filter((tool) => !unknown.has(tool));
+}
+
 function copilotStructuredReview(raw: string): unknown | undefined {
   for (const event of copilotJsonLineEvents(raw)) {
     if (!isRootCopilotCliEvent(event)) {
@@ -916,7 +1013,23 @@ function copilotReviewText(raw: string): string {
     return eventText;
   }
 
-  return collectJsonLinesText(raw);
+  const rootLines = raw.split(/\r?\n/).filter((line) => isRootCopilotCliEvent(parseJson(line)));
+  return collectJsonLinesText(rootLines.join("\n"));
+}
+
+/**
+ * Stdout as review text when the CLI printed no assistant text. An event log is refused: its tool
+ * results and sub-agent messages can contain repository text shaped like a review.
+ */
+function stdoutReviewText(engine: string, stdout: string): string {
+  const isEvent = (line: string): boolean => {
+    const event = parseJson(line);
+    return isRecord(event) && typeof event.type === "string";
+  };
+  if (stdout.split(/\r?\n/).some(isEvent)) {
+    throw reviewerFailed(`${engine} reviewer failed: no assistant text in its output`);
+  }
+  return stdout.trim();
 }
 
 export const cliSpecs: Record<CliEngine, CliSpec> = {
@@ -926,9 +1039,17 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
       const outputPath = path.join(tempDir, "codex-review.json");
       await writeFile(schemaPath, `${JSON.stringify(reviewResultStrictJsonSchema)}\n`, "utf8");
 
+      const home = await prepareCodexCliHome({
+        env: input.env ?? process.env,
+        tempDir,
+        modelProvider: input.reviewer.provider,
+        inheritWebSearch: codexCliWebSearchPolicy(input.reviewer) === "inherit",
+      });
       const args = [
+        ...home.globalArgs,
         ...codexGlobalArgs(input.reviewer),
         ...codexCliReviewBaseArgs,
+        ...home.execArgs,
         codexCliOutputSchemaArg,
         schemaPath,
         codexCliOutputLastMessageArg,
@@ -941,6 +1062,7 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
       return {
         executable: cliExecutable(input.reviewer, defaultCliExecutable("codex")),
         args,
+        env: { CODEX_HOME: home.codexHome },
         stdin: input.prompt,
         outputPath,
         // codex exec --json always emits JSONL on stdout; the dialect only
@@ -966,7 +1088,7 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
       }
 
       return {
-        text: collectJsonLinesText(result.stdout) || result.stdout.trim(),
+        text: collectJsonLinesText(result.stdout) || stdoutReviewText("Codex", result.stdout),
         metadata: {
           captureMode: "text",
           readonlyCapability: "enforced",
@@ -998,54 +1120,62 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
         mcpConfigPath,
         "--disable-slash-commands",
         "--no-chrome",
+        "--settings",
+        JSON.stringify(claudeReviewSettings),
+        ...claudeAdditionalDirectories(input.cwd, input.target.repo_root).flatMap((directory) => [
+          "--add-dir",
+          directory,
+        ]),
+        // The message stream carries the tool list, model switches, and typed
+        // failures; stream-json input needs it, and output needs --verbose.
+        "--input-format",
+        "stream-json",
         "--output-format",
-        "json",
+        "stream-json",
+        "--verbose",
         "--json-schema",
         JSON.stringify(reviewResultJsonSchema),
       ];
-      pushModelAndEffort(args, input.reviewer, claudeCliEffort);
+      pushClaudeModelAndEffort(args, input.reviewer);
       const executable = cliExecutable(input.reviewer, defaultCliExecutable("claude"));
       const runtime = await resolveClaudeRuntime(input, executable, "cli");
-      const env = claudeCliEnv(runtime);
 
       return {
         executable,
         args,
-        ...(env !== undefined ? { env } : {}),
+        env: claudeCliEnv(runtime),
         ...(runtime.authMode === "claude-code"
           ? { unsetEnv: ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"] }
           : {}),
-        stdin: input.prompt,
+        stdin: claudeCliStdin(input.prompt),
+        streamFormat: "claude-stream-json",
+        inspectStdoutLine: claudeCliStdoutInspector(),
+        parsesNonzeroExit: true,
         claudeAuthMode: runtime.authMode,
         captureMode: "native-structured",
       };
     },
     async parseOutput(result, invocation) {
-      // Stream mode: the terminal result event has the same envelope as the
-      // whole stdout of --output-format json; a transcript without one falls
-      // back to the raw stdout and the normal parse/repair pipeline.
-      const stdout =
-        invocation.streamFormat === "claude-stream-json"
-          ? (extractClaudeStreamResultStdout(result.stdout) ?? result.stdout)
-          : result.stdout;
-      return normalizeJsonLikeAdapterOutput(stdout, {
-        captureMode: "native-structured",
-        readonlyCapability: "tool-restricted",
-        // Deliberately the full transcript, not the extracted result line:
-        // cliRuntimeResolutionMetadata parses JSONL per line, and in stream
-        // mode init events carry runtime info the result event lacks.
-        ...cliRuntimeResolutionMetadata(result.stdout),
-      });
+      return parseClaudeCliOutput(result, invocation);
     },
   },
   cursor: {
-    async buildInvocation(input) {
+    async buildInvocation(input, tempDir) {
+      // See cursorCliDataDirEnvVar: the reviewed repo must never be the trusted workspace.
+      const workspaceDir = path.join(tempDir, cursorCliWorkspaceDirectoryName);
+      const dataDir = path.join(tempDir, cursorCliDataDirectoryName);
+      // Patch paths are relative to the root, and cursor-agent does not start in input.cwd.
+      const repoRoot = path.resolve(input.target.repo_root);
+      await mkdir(workspaceDir, { recursive: true });
+      await mkdir(dataDir, { recursive: true });
       const args = [
         "-p",
         "--output-format",
         "json",
         "--workspace",
-        input.cwd,
+        workspaceDir,
+        "--add-dir",
+        repoRoot,
         "--mode",
         cursorCliReviewMode,
         "--sandbox",
@@ -1053,11 +1183,15 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
         "--trust",
       ];
       pushModel(args, input.reviewer);
-      pushPromptArg(args, input.prompt, "cursor");
+      pushPromptArg(args, cursorCliReviewPrompt(input.prompt, repoRoot), "cursor");
 
       return {
         executable: cliExecutable(input.reviewer, defaultCliExecutable("cursor")),
         args,
+        cwd: workspaceDir,
+        env: { [cursorCliDataDirEnvVar]: dataDir },
+        // cursor-agent leaves one "worker-server" (plus its language server) running per workspace.
+        terminateProcessGroupOnExit: true,
         captureMode: "text",
       };
     },
@@ -1106,15 +1240,22 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
         geminiCliReviewDisabledExtensions,
       ];
       pushModel(args, input.reviewer);
+      // A trusted folder's .gemini/settings.json runs hooks and tool-discovery commands, and
+      // headless runs need a trusted folder. Trust an empty one and add the repository as an
+      // include directory, whose settings Gemini does not load.
+      const workspace = await createNeutralWorkspace(tempDir);
+      args.push("--include-directories", await geminiIncludeDirectory(input, tempDir));
 
       return {
         executable: cliExecutable(input.reviewer, defaultCliExecutable("gemini")),
         args,
+        cwd: workspace,
         env: {
           [geminiCliTrustedFoldersPathEnvVar]: trustedFoldersPath,
+          PWD: workspace,
         },
-        unsetEnv: [geminiCliTrustWorkspaceEnvVar],
-        stdin: input.prompt,
+        unsetEnv: [geminiCliTrustWorkspaceEnvVar, ...neutralWorkspaceUnsetEnv],
+        stdin: neutralWorkspacePrompt(input.target.repo_root, input.prompt),
         captureMode: "text",
       };
     },
@@ -1128,9 +1269,19 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
     },
   },
   opencode: {
-    async buildInvocation(input) {
-      const args = ["run", "--pure", "--format", "json", "--dir", input.cwd];
-      const injectedConfig = opencodeInjectedConfig(input);
+    // Builds the OpenCode 1 command; cli.ts rewrites it once the executable turns out to be 2.
+    async buildInvocation(input, tempDir) {
+      const reviewRoots = [input.target.repo_root, input.cwd];
+      const configPathEnv = opencodeConfigPathEnv(input.env, input.cwd);
+      for (const [key, configPath] of Object.entries(configPathEnv)) {
+        if (await pathIsInsideReviewWorkspace(reviewRoots, configPath)) {
+          throw opencodeConfigInsideRepositoryError(key);
+        }
+      }
+      const workspace = await createNeutralWorkspace(tempDir);
+      const readableRoots = await opencodeReadableRoots(input);
+      const args = ["run", "--pure", "--format", "json", "--dir", workspace];
+      const injectedConfig = opencodeInjectedConfig(input, readableRoots);
       const agent = injectedConfig?.agent ?? stringCliOption(input.reviewer, "agent");
       if (agent !== undefined) {
         args.push("--agent", agent);
@@ -1146,13 +1297,18 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
       return {
         executable: cliExecutable(input.reviewer, defaultCliExecutable("opencode")),
         args,
-        stdin: opencodeReviewPrompt(input.prompt),
+        cwd: workspace,
+        stdin: neutralWorkspacePrompt(input.target.repo_root, opencodeReviewPrompt(input.prompt)),
         env: {
-          OPENCODE_PERMISSION: JSON.stringify(opencodeReviewPermission()),
+          ...configPathEnv,
+          ...opencodeProjectConfigOffEnv,
+          PWD: workspace,
+          OPENCODE_PERMISSION: JSON.stringify(opencodeReviewPermission(readableRoots)),
           ...(injectedConfig !== undefined
             ? { OPENCODE_CONFIG_CONTENT: injectedConfig.content }
             : {}),
         },
+        unsetEnv: [...neutralWorkspaceUnsetEnv],
         // run --format json always emits JSONL on stdout; the dialect only
         // shapes debug summaries. parseOutput is untouched.
         streamFormat: "opencode-json",
@@ -1180,7 +1336,7 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
       }
 
       return {
-        text: text || result.stdout.trim(),
+        text: text || stdoutReviewText("OpenCode", result.stdout),
         metadata,
       };
     },
@@ -1193,7 +1349,7 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
         args.push("--model", model);
       }
       if (input.reviewer.effort !== undefined) {
-        args.push("--thinking", input.reviewer.effort === "max" ? "xhigh" : input.reviewer.effort);
+        args.push("--thinking", input.reviewer.effort);
       }
 
       return {
@@ -1207,8 +1363,14 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
       };
     },
     async parseOutput(result) {
+      const text = collectJsonLinesText(result.stdout);
+      if (!text) {
+        // The rest of stdout is the prompt and tool results, which are not a review.
+        const detail = piCliErrorMessage(result.stdout) ?? "no assistant text in Pi output";
+        throw reviewerFailed(`Pi reviewer failed: ${detail}`);
+      }
       return {
-        text: collectJsonLinesText(result.stdout) || result.stdout.trim(),
+        text,
         metadata: {
           captureMode: "text",
           readonlyCapability: "tool-restricted",
@@ -1224,7 +1386,7 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
       const args = [
         "exec",
         "--cwd",
-        input.cwd,
+        path.resolve(input.cwd),
         "--output-format",
         "json",
         "--use-spec",
@@ -1247,6 +1409,10 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
       return {
         executable: cliExecutable(input.reviewer, defaultCliExecutable("droid")),
         args,
+        // Never start Droid inside the repository; see droid-repo-config.ts.
+        cwd: tempDir,
+        env: droidGuardedEnv({}),
+        stderrNotice: droidFolderTrustNotice,
         droidLogGroupId: logGroupId,
         droidSessionDirectory: await droidCliSessionDirectory(input.cwd, input.env),
         captureMode: "text",
@@ -1311,8 +1477,10 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
         ...(await copilotMcpDisableArgs(input)),
         "--no-custom-instructions",
         "--no-ask-user",
-        "--no-remote",
+        // cli.ts inserts the remote-session opt-out that this executable documents.
         "--no-auto-update",
+        // The CLI otherwise lets search tools read the shared system temp directory.
+        "--disallow-temp-dir",
         "--add-dir",
         promptDir,
         "--add-dir",
@@ -1320,7 +1488,7 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
       );
       pushModel(args, input.reviewer);
       if (input.reviewer.effort !== undefined) {
-        args.push("--effort", copilotCliEffort(input.reviewer.effort));
+        args.push(copilotCliEffortFlag, copilotCliEffort(input.reviewer.effort));
       }
       args.push("-p", copilotReviewPromptFileInstruction(promptPath));
 
@@ -1346,15 +1514,7 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
           TMP: toolOutputTempDir,
           TEMP: toolOutputTempDir,
         },
-        unsetEnv: [
-          "COPILOT_ALLOW_ALL",
-          "COPILOT_CUSTOM_INSTRUCTIONS_DIRS",
-          "GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS",
-          "HOMEDRIVE",
-          "HOMEPATH",
-          "NODE_OPTIONS",
-          "NODE_PATH",
-        ],
+        unsetEnv: [...copilotUnsafeEnvKeys, "HOMEDRIVE", "HOMEPATH", "NODE_OPTIONS", "NODE_PATH"],
         // --output-format json always emits JSONL on stdout (byte-identical
         // with --stream on/off, live-verified 2026-07-15); the dialect only
         // shapes debug summaries. parseOutput is untouched.
@@ -1375,6 +1535,11 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
         throw reviewerFailed(`Copilot reviewer failed: ${errorMessage}`);
       }
 
+      const toolGap = copilotReviewToolGap(copilotResolvedCliTools(result.stdout));
+      if (toolGap !== undefined) {
+        throw reviewerFailed(copilotToolGapMessage("Copilot CLI session", toolGap));
+      }
+
       const structured = copilotStructuredReview(result.stdout);
       if (structured !== undefined) {
         return {
@@ -1388,18 +1553,28 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
       if (!text && recoverableErrorMessage !== undefined) {
         throw reviewerFailed(`Copilot reviewer failed: ${recoverableErrorMessage}`);
       }
-      return normalizeJsonLikeAdapterOutput(text || result.stdout.trim(), metadata);
+      return normalizeJsonLikeAdapterOutput(
+        text || stdoutReviewText("Copilot", result.stdout),
+        metadata,
+      );
     },
   },
   grok: {
     async buildInvocation(input, tempDir) {
       const promptPath = path.join(tempDir, "grok-prompt.txt");
-      await writeFile(promptPath, input.prompt, "utf8");
+      await writeFile(
+        promptPath,
+        neutralWorkspacePrompt(input.target.repo_root, input.prompt),
+        "utf8",
+      );
+      // In a folder the user has trusted before, Grok runs the repository's hooks, MCP servers,
+      // plugins, and .envrc, and it has no flag to turn them off.
+      const workspace = await createNeutralWorkspace(tempDir);
       const args = [
         "--prompt-file",
         promptPath,
         "--cwd",
-        input.cwd,
+        workspace,
         "--output-format",
         grokCliReviewOutputFormat,
         "--permission-mode",
@@ -1421,17 +1596,21 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
         args.push("--deny", rule);
       }
       pushModel(args, input.reviewer);
-      if (input.reviewer.effort !== undefined && input.reviewer.effort !== "off") {
+      if (input.reviewer.effort !== undefined) {
         args.push("--reasoning-effort", grokCliEffort(input.reviewer.effort));
       }
 
       return {
         executable: cliExecutable(input.reviewer, defaultCliExecutable("grok")),
         args,
+        cwd: workspace,
+        env: { PWD: workspace },
+        unsetEnv: [...neutralWorkspaceUnsetEnv],
         captureMode: "text",
       };
     },
     async parseOutput(result, invocation) {
+      assertGrokAppliedToolAllowlist(result.stderr);
       // Stream mode: synthesize the json-mode envelope from the transcript
       // (end event fields plus concatenated text deltas, thought omitted); a
       // transcript without an end event falls back to the raw stdout and the
@@ -1454,8 +1633,8 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
   antigravity: {
     async buildInvocation(input, tempDir) {
       const effort = input.reviewer.effort;
-      if (effort !== undefined && effort !== "low" && effort !== "medium" && effort !== "high") {
-        throw invalidCli("Antigravity CLI supports only low, medium, or high effort");
+      if (effort === "minimal") {
+        throw invalidCli("Antigravity CLI does not support minimal effort");
       }
       // agy has no prompt-file flag; a 2026-05-31 live probe confirmed
       // print mode can read this file.
@@ -1480,7 +1659,7 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
       args.push("--disable-slash-commands");
       pushModel(args, input.reviewer);
       if (effort !== undefined) {
-        args.push("--effort", effort);
+        args.push("--effort", antigravityCliEffort(effort));
       }
       const printTimeoutSeconds = numberCliOption(input.reviewer, "printTimeoutSeconds");
       if (printTimeoutSeconds !== undefined) {
@@ -1517,6 +1696,23 @@ export const cliSpecs: Record<CliEngine, CliSpec> = {
     },
   },
 };
+
+/** OpenCode compares real paths, while the prompt may name a symlinked one. */
+export async function opencodeReadableRoots(input: ReviewAdapterInput): Promise<string[]> {
+  const root = path.resolve(input.target.repo_root);
+  return [...new Set([root, await realpathOrResolve(root)])];
+}
+
+/** Gemini splits --include-directories on commas; a link keeps such a path whole. */
+async function geminiIncludeDirectory(input: ReviewAdapterInput, tempDir: string): Promise<string> {
+  const repoRoot = path.resolve(input.target.repo_root);
+  if (!repoRoot.includes(",")) {
+    return repoRoot;
+  }
+  const link = path.join(tempDir, "repository");
+  await symlink(repoRoot, link, "junction");
+  return link;
+}
 
 async function stageAntigravityReviewHome(input: {
   input: ReviewAdapterInput;
@@ -1560,6 +1756,9 @@ async function stageAntigravityReviewHome(input: {
   );
   await writeFile(path.join(configDir, antigravityCliReviewMcpConfigFileName), "{}\n", "utf8");
   await copyAntigravityAuthFiles(geminiDir, cliDir, sourceGeminiDir);
+  if (sourceGeminiDir !== undefined) {
+    await linkAntigravityKeychains(isolatedHome, path.dirname(sourceGeminiDir));
+  }
   return isolatedHome;
 }
 
@@ -1571,10 +1770,14 @@ async function copyAntigravityAuthFiles(
   if (sourceGeminiDir === undefined) {
     return;
   }
-  await copyIfPresent(
-    path.join(sourceGeminiDir, "oauth_creds.json"),
-    path.join(geminiDir, "oauth_creds.json"),
-  );
+  // agy keeps its login here where there is no system keychain. Gemini CLI's oauth_creds.json
+  // is not an agy credential.
+  for (const file of ["antigravity-oauth-token", "antigravity-oauth-token-unified"]) {
+    await copyIfPresent(
+      path.join(sourceGeminiDir, "antigravity-cli", file),
+      path.join(cliDir, file),
+    );
+  }
   await copyIfPresent(
     path.join(sourceGeminiDir, "google_accounts.json"),
     path.join(geminiDir, "google_accounts.json"),
@@ -1589,7 +1792,25 @@ async function copyAntigravityAuthFiles(
   );
 }
 
-async function readAntigravityBaseSettings(
+/**
+ * macOS finds the login keychain, where agy keeps its token, through HOME. Without this link the
+ * isolated home hides it and agy reports that it is not signed in.
+ */
+async function linkAntigravityKeychains(isolatedHome: string, sourceHome: string): Promise<void> {
+  if (process.platform !== "darwin") {
+    return;
+  }
+  const keychains = path.join(sourceHome, "Library", "Keychains");
+  try {
+    await access(keychains);
+  } catch {
+    return;
+  }
+  await mkdir(path.join(isolatedHome, "Library"), { recursive: true });
+  await symlink(keychains, path.join(isolatedHome, "Library", "Keychains"));
+}
+
+export async function readAntigravityBaseSettings(
   sourceGeminiDir: string | undefined,
 ): Promise<Record<string, unknown>> {
   if (sourceGeminiDir === undefined) {
@@ -1617,13 +1838,9 @@ async function readAntigravityBaseSettings(
 }
 
 function antigravityNonPolicySettings(settings: Record<string, unknown>): Record<string, unknown> {
-  const filtered: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(settings)) {
-    if (!antigravityUserSettingsPolicyKeys.has(key)) {
-      filtered[key] = value;
-    }
-  }
-  return filtered;
+  return Object.fromEntries(
+    Object.entries(settings).filter(([key]) => antigravityCopiedUserSettings.includes(key)),
+  );
 }
 
 export function antigravitySourceGeminiDir(
@@ -1681,43 +1898,6 @@ async function antigravityHomeIsInsideReviewWorkspace(
 ): Promise<boolean> {
   const tempRoot = await realpathOrResolve(tempDir);
   return await pathIsInsideReviewWorkspace(reviewRoots, path.join(tempRoot, "antigravity-home"));
-}
-
-async function pathIsInsideReviewWorkspace(
-  reviewRoots: string[],
-  candidatePath: string,
-): Promise<boolean> {
-  const candidate = await realpathOrResolve(candidatePath);
-  for (const reviewRoot of [...new Set(reviewRoots)]) {
-    if (isPathInside(await realpathOrResolve(reviewRoot), candidate)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-async function realpathOrResolve(inputPath: string): Promise<string> {
-  try {
-    return await realpath(inputPath);
-  } catch (error) {
-    if (isNodeErrorWithCode(error, "ENOENT")) {
-      const resolved = path.resolve(inputPath);
-      const parent = path.dirname(resolved);
-      if (parent === resolved) {
-        return resolved;
-      }
-      return path.join(await realpathOrResolve(parent), path.basename(resolved));
-    }
-    throw error;
-  }
-}
-
-function isPathInside(parent: string, child: string): boolean {
-  const relative = path.relative(parent, child);
-  return (
-    relative === "" ||
-    (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
-  );
 }
 
 async function copyIfPresent(source: string, destination: string): Promise<void> {

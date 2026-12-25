@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { AgentOptions, ModelSelection, RunError } from "@cursor/sdk";
+import type { AgentOptions, ModelListItem, ModelSelection, RunError, RunResult } from "@cursor/sdk";
 import {
   DiffwardenError,
   missingAuth,
@@ -35,6 +35,7 @@ import type {
   ReviewAdapterOutput,
   ReviewAdapterPreflightInput,
   ReviewAdapterPreflightResult,
+  ReviewReviewerConfig,
 } from "./types.js";
 
 const defaultCursorModel = "composer-2.5";
@@ -67,6 +68,7 @@ export function createCursorAdapter(
         apiKey,
         model,
       });
+      const selection = cursorModelSelection(model, modelPreflight.entry, input.reviewer.effort);
 
       return {
         checks: [
@@ -115,15 +117,7 @@ export function createCursorAdapter(
                   ? (input.reviewer.modelSource ?? "requested")
                   : "adapter-selection",
           }),
-          ...(input.reviewer.effort !== undefined
-            ? {
-                effort: "ignored",
-                ...effortResolutionMetadata({
-                  requested: input.reviewer.effort,
-                  source: "unsupported",
-                }),
-              }
-            : {}),
+          ...cursorEffortMetadata(input.reviewer, selection),
         }),
       };
     },
@@ -131,7 +125,8 @@ export function createCursorAdapter(
       const apiKey = assertCursorAuth(input.env);
       const configuredModel = input.reviewer.model ?? defaultCursorModel;
 
-      const { Agent, JsonlLocalAgentStore } = await dependencies.loadSdk();
+      const sdk = await dependencies.loadSdk();
+      const { Agent, JsonlLocalAgentStore } = sdk;
       let agent: CursorAgent | undefined;
       let run: CursorRun | undefined;
       let removeAbortListener: (() => void) | undefined;
@@ -149,11 +144,24 @@ export function createCursorAdapter(
 
       try {
         const store = new JsonlLocalAgentStore(storeDirectory) as CursorLocalStore;
+        // Effort is a per-model catalog parameter, so only an effort request needs the catalog.
+        const selection =
+          input.reviewer.effort === undefined
+            ? { model: { id: configuredModel } }
+            : cursorModelSelection(
+                configuredModel,
+                (
+                  await raceCursorAbort(
+                    preflightCursorModel({ sdk, apiKey, model: configuredModel }),
+                    input.signal,
+                    "Cursor reviewer aborted before starting",
+                  )
+                ).entry,
+                input.reviewer.effort,
+              );
         agent = await Agent.create({
           apiKey,
-          model: {
-            id: configuredModel,
-          },
+          model: selection.model,
           mode: cursorReviewMode,
           tools: [...cursorReviewTools],
           mcpServers: cursorReviewMcpServers,
@@ -216,6 +224,7 @@ export function createCursorAdapter(
 
         return {
           text: result.result ?? "",
+          ...(result.usage !== undefined ? { usage: result.usage } : {}),
           metadata: sdkOutputMetadata("cursor", {
             // Keyed on the opt-in itself: onStep capture is pure observation,
             // so there is no streaming gate to reflect.
@@ -241,15 +250,7 @@ export function createCursorAdapter(
                   : "provider-result",
             }),
             durationMs: result.durationMs,
-            ...(input.reviewer.effort !== undefined
-              ? {
-                  effort: "ignored",
-                  ...effortResolutionMetadata({
-                    requested: input.reviewer.effort,
-                    source: "unsupported",
-                  }),
-                }
-              : {}),
+            ...cursorEffortMetadata(input.reviewer, selection),
           }),
         };
       } catch (error) {
@@ -312,11 +313,104 @@ export function createCursorAdapter(
   };
 }
 
-// No supportedEffortLevels and no default marking: cursor has no effort surface (effort
-// variants live in the model id itself) and neither listing surface exposes a default.
+type CursorSelection = {
+  model: ModelSelection;
+  /** Diffwarden level sent through the model's effort parameter. */
+  effort?: string;
+};
+
+/**
+ * Cursor models publish reasoning effort as an ordinary parameter. Ids vary by model and the SDK
+ * docs only say to discover them, so match the known spellings and nothing looser: a boolean
+ * "thinking" toggle is not an effort level.
+ */
+function cursorEffortParameter(model: CursorModel): CursorModelParameter | undefined {
+  return model.parameters?.find((parameter) =>
+    ["effort", "reasoning", "reasoningeffort"].includes(normalizeCursorToken(parameter.id)),
+  );
+}
+
+function normalizeCursorToken(value: string): string {
+  return value.toLowerCase().replace(/[\s_-]/g, "");
+}
+
+function cursorEffortLevel(value: string): string {
+  const normalized = normalizeCursorToken(value);
+  if (normalized === "none") {
+    return "off";
+  }
+  return normalized === "extrahigh" ? "xhigh" : normalized;
+}
+
+function cursorEffortLevels(parameter: CursorModelParameter): string[] {
+  return [...new Set(parameter.values.map(({ value }) => cursorEffortLevel(value)))];
+}
+
+function cursorModelSelection(
+  configuredModel: string,
+  entry: CursorModel,
+  effort: string | undefined,
+): CursorSelection {
+  const parameter = effort === undefined ? undefined : cursorEffortParameter(entry);
+  if (effort === undefined || parameter === undefined) {
+    return { model: { id: configuredModel } };
+  }
+  const value = parameter.values.find((candidate) => cursorEffortLevel(candidate.value) === effort);
+  if (value === undefined) {
+    throw new DiffwardenError(
+      "invalid_effort",
+      `Cursor model ${entry.id} does not support effort "${effort}". Supported levels: ${cursorEffortLevels(parameter).join(", ")}.`,
+      2,
+    );
+  }
+  // Omitted parameters fall back to their first allowed value rather than the model's default, so
+  // start from the default variant and replace only effort.
+  const defaults = entry.variants?.find(
+    (variant) => variant.isDefault === true && variant.isMaxMode !== true,
+  );
+  return {
+    model: {
+      id: configuredModel,
+      params: [
+        ...(defaults?.params ?? []).filter((param) => param.id !== parameter.id),
+        { id: parameter.id, value: value.value },
+      ],
+    },
+    effort,
+  };
+}
+
+function cursorEffortMetadata(
+  reviewer: ReviewReviewerConfig,
+  selection: CursorSelection,
+): Record<string, unknown> {
+  const requested = reviewer.effort;
+  if (requested === undefined) {
+    return {};
+  }
+  if (selection.effort === undefined) {
+    return {
+      effort: "ignored",
+      ...effortResolutionMetadata({ requested, source: "unsupported" }),
+    };
+  }
+  return {
+    effort: selection.effort,
+    cursorModelParams: selection.model.params,
+    ...effortResolutionMetadata({
+      requested,
+      resolved: selection.effort,
+      source: reviewer.effortSource ?? "requested",
+    }),
+  };
+}
+
+// No default marking: neither listing surface exposes a default.
 function cursorCatalogEntry(model: CursorModel): ModelCatalogEntry {
+  const parameter = cursorEffortParameter(model);
   return {
     value: model.id,
+    ...(parameter !== undefined ? { supportedEffortLevels: cursorEffortLevels(parameter) } : {}),
     ...(model.displayName !== undefined ? { displayName: model.displayName } : {}),
     ...(model.description !== undefined ? { description: model.description } : {}),
   };
@@ -405,7 +499,9 @@ type CursorSdk = {
 
 type CursorLocalStore = NonNullable<NonNullable<AgentOptions["local"]>["store"]>;
 
-type CursorModel = {
+type CursorModelParameter = NonNullable<ModelListItem["parameters"]>[number];
+
+type CursorModel = Pick<ModelListItem, "parameters" | "variants"> & {
   id: string;
   aliases?: string[];
   displayName?: string;
@@ -434,6 +530,7 @@ type CursorRun = {
     result?: string;
     model?: ModelSelection;
     durationMs?: number;
+    usage?: RunResult["usage"];
     error?: RunError;
   }>;
   cancel?(): Promise<void> | void;
@@ -452,7 +549,7 @@ async function preflightCursorModel(options: {
   sdk: CursorSdk;
   apiKey: string;
   model: string;
-}): Promise<{ canonicalModelId: string; alias?: string }> {
+}): Promise<{ canonicalModelId: string; alias?: string; entry: CursorModel }> {
   try {
     const models = await options.sdk.Cursor.models.list({ apiKey: options.apiKey });
     const match = models.find(
@@ -469,6 +566,7 @@ async function preflightCursorModel(options: {
 
     return {
       canonicalModelId: match.id,
+      entry: match,
       ...(match.id === options.model ? {} : { alias: options.model }),
     };
   } catch (error) {

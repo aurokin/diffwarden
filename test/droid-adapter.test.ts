@@ -1,8 +1,11 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import type { DroidResultMessage } from "@factory/droid-sdk";
 import { DroidClient } from "@factory/droid-sdk/node";
 import { describe, expect, it, vi } from "vitest";
 import {
-  createDroidAdapter,
+  createDroidAdapter as createDroidAdapterWith,
   droidAdapter,
   droidModelCatalogEntries,
 } from "../src/adapters/droid.js";
@@ -15,6 +18,15 @@ import {
   expectFixtureReadOnly,
   expectLiveAdapterOutput,
 } from "./live/helpers.js";
+
+type DroidDependencies = NonNullable<Parameters<typeof createDroidAdapterWith>[0]>;
+
+/** Never probe an installed Droid from unit tests. */
+function createDroidAdapter(
+  dependencies: Omit<DroidDependencies, "supportsFolderTrust"> & Partial<DroidDependencies>,
+) {
+  return createDroidAdapterWith({ supportsFolderTrust: async () => true, ...dependencies });
+}
 
 describe("droidAdapter", () => {
   it("closes the session without prompting when the runtime exposes an unexpected tool", async () => {
@@ -41,6 +53,93 @@ describe("droidAdapter", () => {
     expect(
       calls.some((call) => typeof call === "object" && call !== null && "streamPrompt" in call),
     ).toBe(false);
+  });
+
+  it("tolerates only the harness tool Droid documents as always available", async () => {
+    for (const [extra, accepted] of [
+      ["ToolSearch", true],
+      ["Script", false],
+      ["WaitForScript", false],
+      ["AskUser", false],
+    ] as const) {
+      const calls: unknown[] = [];
+      const sdk = mockDroidSdk(calls);
+      const createSession = sdk.createSession;
+      sdk.createSession = async (options) => {
+        const session = await createSession(options);
+        const tools = await session.listTools();
+        const first = tools[0];
+        if (first === undefined) throw new Error("missing tool fixture");
+        session.listTools = async () => [...tools, { ...first, id: extra, allowed: true }];
+        return session;
+      };
+      const run = createDroidAdapter({
+        loadSdk: async () => sdk,
+        checkExecutable: async (executable) => executable,
+      }).run(createInput(createReviewer()));
+      if (accepted) await expect(run, extra).resolves.toHaveProperty("structured");
+      else await expect(run, extra).rejects.toMatchObject({ code: "missing_requirement" });
+    }
+  });
+
+  it("starts Droid outside the repository with folder trust required", async () => {
+    const calls: unknown[] = [];
+    const adapter = createDroidAdapter({
+      loadSdk: async () => mockDroidSdk(calls),
+      checkExecutable: async (executable) => executable,
+    });
+    const input = createInput(createReviewer());
+    await adapter.run({ ...input, env: { ...input.env, FACTORY_TRUST_FOLDER: "1" } });
+    expect(calls).toContainEqual({
+      transportOptions: {
+        droidExecPath: "droid",
+        cwd: expect.stringContaining("diffwarden-droid-"),
+        env: expect.objectContaining({
+          FACTORY_API_KEY: "factory-key",
+          FACTORY_REQUIRE_FOLDER_TRUST: "1",
+          FACTORY_TRUST_FOLDER: "0",
+        }),
+      },
+    });
+    expect(calls).toContainEqual({
+      createSessionOptions: expect.objectContaining({ cwd: "/repo", transport: expect.anything() }),
+    });
+  });
+
+  it("gives Droid an absolute session directory", async () => {
+    const calls: unknown[] = [];
+    const adapter = createDroidAdapter({
+      loadSdk: async () => mockDroidSdk(calls),
+      checkExecutable: async (executable) => executable,
+    });
+    await adapter.run({ ...createInput(createReviewer()), cwd: "test" });
+    expect(calls).toContainEqual({
+      createSessionOptions: expect.objectContaining({ cwd: path.resolve("test") }),
+    });
+  });
+
+  it("refuses repositories whose configuration Droid would execute", async () => {
+    const repo = mkdtempSync(path.join(tmpdir(), "diffwarden-droid-test-"));
+    try {
+      mkdirSync(path.join(repo, ".factory"));
+      writeFileSync(path.join(repo, ".factory", "mcp.json"), "{}");
+      const calls: unknown[] = [];
+      const adapter = createDroidAdapter({
+        loadSdk: async () => mockDroidSdk(calls),
+        checkExecutable: async (executable) => executable,
+        supportsFolderTrust: async () => false,
+      });
+      const input = { ...createInput(createReviewer()), cwd: repo };
+      const refusal = {
+        code: "missing_requirement",
+        message: expect.stringContaining(path.join(".factory", "mcp.json")),
+      };
+      await expect(adapter.preflight?.(input)).rejects.toMatchObject(refusal);
+      await expect(adapter.run(input)).rejects.toMatchObject(refusal);
+      expect(calls).toEqual([]);
+    } finally {
+      rmSync(repo, { force: true, recursive: true });
+    }
   });
 
   it("disables runtime tools outside the review allowlist before prompting", async () => {
@@ -300,14 +399,12 @@ describe("droidAdapter", () => {
     expect(calls).toContainEqual({
       createSessionOptions: expect.objectContaining({
         cwd: "/repo",
-        execPath: "droid",
         specModeModelId: "claude-test",
         specModeReasoningEffort: "xhigh",
         interactionMode: "spec",
         autonomyLevel: "off",
         autoRejectPermissionRequests: true,
         disableBuiltinSkills: true,
-        apiKey: "factory-key",
         tags: [
           {
             name: "diffwarden",
@@ -789,7 +886,7 @@ describe("droid model catalog", () => {
     ]);
   });
 
-  it("drops off and max on the cli transport where delivery cannot express them", () => {
+  it("drops off on the cli transport where delivery cannot express it", () => {
     expect(droidModelCatalogEntries([auto, opus46, sonnet5, gpt56], "cli")).toEqual([
       // The cli delivers off by omitting the flag — which runs the model DEFAULT — and the
       // router advertises nothing else deliverable, so it stays un-narrowed over cli.
@@ -797,13 +894,12 @@ describe("droid model catalog", () => {
       {
         value: "claude-opus-4-6",
         displayName: "Opus 4.6",
-        // droidCliEffort collapses max → xhigh, which opus-4-6 does not advertise.
-        supportedEffortLevels: ["minimal", "low", "medium", "high"],
+        supportedEffortLevels: ["minimal", "low", "medium", "high", "max"],
       },
       {
         value: "claude-sonnet-5",
         displayName: "Sonnet 5",
-        supportedEffortLevels: ["minimal", "low", "medium", "high", "xhigh"],
+        supportedEffortLevels: ["minimal", "low", "medium", "high", "xhigh", "max"],
       },
       {
         value: "gpt-5.6",
@@ -842,7 +938,10 @@ describe("droid model catalog", () => {
       },
     ]);
     expect(calls).toContainEqual({
-      transportOptions: expect.objectContaining({ cwd: "/repo", droidExecPath: "droid" }),
+      transportOptions: expect.objectContaining({
+        cwd: expect.stringContaining("diffwarden-droid-"),
+        droidExecPath: "droid",
+      }),
     });
     expect(calls).toContainEqual({ closeTransport: true });
   });

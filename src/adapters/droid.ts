@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import path from "node:path";
 import { promisify } from "node:util";
 import type {
   CreateSessionOptions,
@@ -16,11 +17,18 @@ import {
   reviewerFailed,
 } from "../core/errors.js";
 import { reviewResultJsonSchema } from "../core/schema.js";
-import { resolveExecutable } from "./cli-process.js";
+import { absoluteUnlessBare, resolveExecutable } from "./cli-process.js";
+import {
+  assertDroidIgnoresRepoConfig,
+  droidGuardedEnv,
+  withDroidNeutralDirectory,
+} from "./droid-repo-config.js";
 import { droidSessionTag } from "./droid-session.js";
 import {
+  droidSdkExemptHarnessTools,
   droidSdkReviewAllowedToolList,
   droidSdkReviewPolicyMetadata,
+  droidSupportsFolderTrust,
 } from "./droid-tool-policy.js";
 import {
   effortResolutionMetadata,
@@ -54,16 +62,19 @@ type DroidAdapterDependencies = {
     env: NodeJS.ProcessEnv | undefined,
     signal: AbortSignal | undefined,
   ) => Promise<string>;
+  supportsFolderTrust: typeof droidSupportsFolderTrust;
 };
 
 type DroidRunContext = {
   kind: "droid";
   resolvedExecutable: string;
+  folderTrustSupported: boolean;
 };
 
 const defaultDroidAdapterDependencies: DroidAdapterDependencies = {
   loadSdk: loadDroidSdk,
   checkExecutable: checkDroidExecutable,
+  supportsFolderTrust: droidSupportsFolderTrust,
 };
 
 export function createDroidAdapter(
@@ -79,33 +90,54 @@ export function createDroidAdapter(
     },
     async run(input: ReviewAdapterInput): Promise<ReviewAdapterOutput> {
       const sdk = await dependencies.loadSdk();
-      const executable =
-        droidRunContext(input.runContext)?.resolvedExecutable ?? droidExecutable(input.reviewer);
+      const runContext = droidRunContext(input.runContext);
+      const executable = runContext?.resolvedExecutable ?? droidExecutable(input.reviewer);
       const effort = droidEffort(input.reviewer.effort);
       const machineId = droidMachineId(input.reviewer);
       let resolvedSettings: ResolvedDroidSettings | undefined;
 
       try {
-        const session = await sdk.createSession({
+        const env = droidSdkEnv(input.env);
+        await assertDroidIgnoresRepoConfig({
           cwd: input.cwd,
+          env,
+          folderTrustSupported:
+            runContext?.folderTrustSupported ??
+            (await dependencies.supportsFolderTrust(executable, {
+              cwd: input.cwd,
+              env,
+              signal: input.signal,
+            })),
+        });
+        const sessionOptions = {
+          // Absolute, because Droid starts in another directory.
+          cwd: path.resolve(input.cwd),
           ...(machineId !== undefined ? { machineId } : {}),
-          execPath: executable,
           interactionMode: sdk.DroidInteractionMode.Spec,
           autonomyLevel: sdk.AutonomyLevel.Off,
           autoRejectPermissionRequests: true,
           disableBuiltinSkills: true,
-          apiKey: requireDroidApiKey(input.env),
           tags: [droidSessionTag(input, "sdk")],
-          ...(input.env !== undefined ? { env: stringEnv(droidProcessEnv(input.env)) } : {}),
           ...(input.signal !== undefined ? { abortSignal: input.signal } : {}),
           ...(input.reviewer.model !== undefined ? { specModeModelId: input.reviewer.model } : {}),
           ...(effort !== undefined ? { specModeReasoningEffort: effort } : {}),
-        } satisfies CreateSessionOptions);
+        } satisfies CreateSessionOptions;
+        // Droid moves to the session's cwd during initialization, so the neutral
+        // directory only has to outlive createSession.
+        const session = await withDroidNeutralDirectory(
+          { cwd: input.cwd, env },
+          async (neutralCwd) => {
+            const transport = droidTransport(sdk, input.env, executable, neutralCwd);
+            await transport.connect();
+            return await sdk.createSession({ ...sessionOptions, transport });
+          },
+        );
         try {
           const tools = await session.listTools();
           const allowed = new Set(droidSdkReviewAllowedToolList());
           // SDK 0.9.1 only exposes a denylist. Derive it from the runtime inventory,
-          // then require the exact read-only tool set before sending any prompt.
+          // then require the read-only tool set before sending any prompt. Only the
+          // harness tools Droid documents as always available may remain besides it.
           const disabledToolIds = tools
             .filter((tool) => !allowed.has(tool.id))
             .map((tool) => tool.id);
@@ -113,8 +145,9 @@ export function createDroidAdapter(
           const actual = (await session.listTools())
             .filter((tool) => tool.allowed)
             .map((tool) => tool.id);
+          const tolerated = new Set([...allowed, ...droidSdkExemptHarnessTools]);
           if (
-            actual.some((id) => !allowed.has(id)) ||
+            actual.some((id) => !tolerated.has(id)) ||
             [...allowed].some((id) => !actual.includes(id))
           ) {
             throw missingRequirement("Droid SDK runtime did not enforce the review tool allowlist");
@@ -258,8 +291,7 @@ function droidEffectiveTransport(reviewer: ReviewReviewerConfig): "sdk" | "cli" 
  * - include "off" only on the sdk transport, when the model advertises native `off` OR `none`
  *   (exactly droidDisableEffort's rule); the cli transport delivers off by OMITTING the
  *   effort flag, which runs the model default — not disabled — so cli emits no "off";
- * - keep native `max` on sdk (droidEffort delivers it verbatim), drop it on cli
- *   (`droidCliEffort` collapses max → xhigh, undeliverable for max-but-not-xhigh models);
+ * - keep native `max` (both transports deliver it verbatim to models that list it);
  * - models whose deliverable set comes out empty (e.g. the none-only "auto" router on cli)
  *   stay un-narrowed rather than collapsing the effort menu to nothing.
  *
@@ -281,11 +313,7 @@ export function droidModelCatalogEntries(
       ? item.supportedReasoningEfforts.filter((level): level is string => typeof level === "string")
       : [];
     const efforts = native.filter(
-      (level) =>
-        level !== "none" &&
-        level !== "off" &&
-        level !== "minimal" &&
-        (effectiveTransport === "sdk" || level !== "max"),
+      (level) => level !== "none" && level !== "off" && level !== "minimal",
     );
     const offEligible =
       effectiveTransport === "sdk" && (native.includes("off") || native.includes("none"));
@@ -323,6 +351,13 @@ async function prepareDroidAdapter(
     droidProcessEnv(input.env),
     input.signal,
   );
+  const env = droidSdkEnv(input.env);
+  const folderTrustSupported = await dependencies.supportsFolderTrust(resolvedExecutable, {
+    cwd: input.cwd,
+    env,
+    signal: input.signal,
+  });
+  await assertDroidIgnoresRepoConfig({ cwd: input.cwd, env, folderTrustSupported });
   const effort = droidEffort(input.reviewer.effort);
   const machineId = droidMachineId(input.reviewer);
 
@@ -392,6 +427,7 @@ async function prepareDroidAdapter(
     runContext: {
       kind: "droid",
       resolvedExecutable,
+      folderTrustSupported,
     },
   };
 }
@@ -403,7 +439,9 @@ function droidRunContext(value: unknown): DroidRunContext | undefined {
     !("kind" in value) ||
     value.kind !== "droid" ||
     !("resolvedExecutable" in value) ||
-    typeof value.resolvedExecutable !== "string"
+    typeof value.resolvedExecutable !== "string" ||
+    !("folderTrustSupported" in value) ||
+    typeof value.folderTrustSupported !== "boolean"
   ) {
     return undefined;
   }
@@ -432,9 +470,14 @@ async function checkDroidExecutable(
 
   const resolvedExecutable = await resolveExecutable(executable, env);
   try {
-    await execFileAsync(resolvedExecutable, ["--version"], { env, signal });
+    // Even --version runs repository code on some versions when started inside it.
+    await withDroidNeutralDirectory(
+      { cwd: process.cwd(), env: env ?? process.env },
+      async (cwd) => await execFileAsync(resolvedExecutable, ["--version"], { cwd, env, signal }),
+    );
     return resolvedExecutable;
   } catch (error) {
+    if (error instanceof DiffwardenError) throw error;
     if (isNodeErrorWithCode(error, "ENOENT")) {
       throw missingRequirement(`Droid executable not found: ${resolvedExecutable}`);
     }
@@ -445,12 +488,12 @@ async function checkDroidExecutable(
 function droidExecutable(reviewer: ReviewReviewerConfig): string {
   const sdkExecutable = reviewer.sdkOptions?.executable;
   if (typeof sdkExecutable === "string" && sdkExecutable.trim()) {
-    return sdkExecutable;
+    return absoluteUnlessBare(sdkExecutable);
   }
 
   const cliExecutable = reviewer.cliOptions?.executable;
   if (typeof cliExecutable === "string" && cliExecutable.trim()) {
-    return cliExecutable;
+    return absoluteUnlessBare(cliExecutable);
   }
 
   return defaultDroidExecutable;
@@ -495,21 +538,55 @@ function requireDroidApiKey(env: NodeJS.ProcessEnv | undefined): string {
   return key;
 }
 
+/**
+ * Start Droid in `cwd` while the session itself works in the repository. The SDK
+ * uses one cwd for both, so build its process transport here instead.
+ */
+function droidTransport(
+  sdk: DroidSdk,
+  env: NodeJS.ProcessEnv | undefined,
+  executable: string,
+  cwd: string,
+): InstanceType<DroidSdk["ProcessTransport"]> {
+  return new sdk.ProcessTransport({
+    droidExecPath: executable,
+    cwd,
+    env: {
+      ...stringEnv(droidGuardedEnv(droidProcessEnv(env))),
+      FACTORY_API_KEY: requireDroidApiKey(env),
+      FACTORY_UPSTREAM_CLIENT_TYPE: "sdk",
+    },
+  });
+}
+
+/**
+ * What Droid actually sees: the SDK merges process.env underneath the given env.
+ * For the trust checks and probes only; never hand the ambient env to the SDK.
+ */
+function droidSdkEnv(env: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv {
+  return droidGuardedEnv({ ...process.env, ...env });
+}
+
 /** Own the client so cancellation rejects pending requests and clears their timers. */
 async function listDroidModels(
   sdk: DroidSdk,
   input: Pick<ListModelsInput, "cwd" | "env" | "signal">,
   executable: string,
 ): Promise<ModelInfo[]> {
+  return await withDroidNeutralDirectory(
+    { cwd: input.cwd ?? process.cwd(), env: droidSdkEnv(input.env) },
+    async (neutralCwd) => await listDroidModelsFrom(sdk, input, executable, neutralCwd),
+  );
+}
+
+async function listDroidModelsFrom(
+  sdk: DroidSdk,
+  input: Pick<ListModelsInput, "env" | "signal">,
+  executable: string,
+  neutralCwd: string,
+): Promise<ModelInfo[]> {
   input.signal?.throwIfAborted();
-  const transport = new sdk.ProcessTransport({
-    droidExecPath: executable,
-    cwd: input.cwd ?? process.cwd(),
-    env: {
-      ...stringEnv(droidProcessEnv(input.env)),
-      FACTORY_API_KEY: requireDroidApiKey(input.env),
-    },
-  });
+  const transport = droidTransport(sdk, input.env, executable, neutralCwd);
   const client = new sdk.DroidClient({ transport });
   const abort = () => {
     void client.close().catch(() => undefined);

@@ -6,7 +6,7 @@ target resolution, prompt assembly, parsing, validation, aggregation, and render
 Diffwarden supports only the latest released version of each coding-agent CLI/SDK. Adapter
 behavior (flags, effort vocabularies, listing surfaces) tracks the current engine release;
 older binaries are not compatibility targets, and anything they reject surfaces as the
-engine's own error. Pi is temporarily pinned to the last usable release as explained below.
+engine's own error.
 
 For the source-of-truth capability table, see [`features.md`](./features.md). This page
 explains adapter behavior and operational notes.
@@ -18,14 +18,19 @@ These are repository SDK versions, independent of installed CLIs and review-prom
 | Reviewer | Previous SDK | Updated SDK |
 | --- | --- | --- |
 | Claude | 0.3.167 | 0.3.261 |
-| Cursor | 1.0.18 | 1.0.31 |
-| Pi | 0.75.3 | 0.84.4, exact pin |
+| Cursor | 1.0.18 | 1.0.31 (1.7.0 since Diffwarden 0.6.1) |
+| Pi | 0.75.3 | 0.84.4 (1.11 since Diffwarden 0.6.1) |
 | Droid | 0.3.0 | 0.9.1 |
 | Copilot | 1.0.0 | 1.0.13 |
-| Codex | No SDK dependency | App-server protocol checked against CLI 0.153.4 |
+| Codex | No SDK dependency | App-server protocol checked against CLI 0.153.4; 0.177.3 and 0.180.0 since 0.6.1 |
 
 Codex's original review source was May 28 commit `462deb0426bf`. The review-process
 refresh and source revisions are recorded in [ADR 0003](adr/0003-codex-review-process.md).
+
+On December 24 the Claude SDK moved from 0.3.261 to 0.3.357 and became an exact pin. The SDK
+ships almost daily, carries a matching Claude Code executable, and has changed behavior inside
+the 0.3 line (error results now throw, settings are delivered differently). A caret range would
+let an npm install of Diffwarden pick up a version this adapter was never checked against.
 
 ## Adapter Families
 
@@ -170,11 +175,11 @@ Current SDK coverage:
 
 | Adapter | Model resolution | Effort resolution |
 | --- | --- | --- |
-| Cursor SDK | Preflight resolves aliases through `Cursor.models.list`; run output prefers the SDK result model. | Requested effort is reported as unsupported because the SDK path does not expose an effort control. |
-| Claude SDK | Reports the model Diffwarden passes to the SDK, using `sonnet` when no override is configured. | Maps public effort values to Claude native effort or disabled thinking. |
+| Cursor SDK | Preflight resolves aliases through `Cursor.models.list`; run output prefers the SDK result model. | Sends effort through the model's own effort parameter from `Cursor.models.list` and rejects levels that parameter does not list. Models without one report the request as unsupported. |
+| Claude SDK | Reports the model that answered (`provider-result`), or the model Diffwarden passes to the SDK before the run, using `sonnet` when no override is configured. | Maps public effort values to Claude native effort. `off` disables thinking where the model allows it and otherwise runs as `low`. |
 | Pi SDK | Reports the selected authenticated provider/model from Pi's model registry. | Reports the requested and clamped Pi thinking level. |
 | Droid SDK | Reads the effective spec-mode model from `session.settings`. | Reads the effective spec-mode reasoning effort from `session.settings`. |
-| Copilot SDK | Reports the requested model and promotes provider-result model metadata from `assistant.usage` / `assistant.message` events when available. | Maps `minimal` to `low`, omits SDK reasoning effort for `off`, and promotes provider-result effort metadata when available. |
+| Copilot SDK | Reports the requested model and promotes provider-result model metadata from `assistant.usage` / `assistant.message` events when available. | Maps `minimal` to `low`, sends `max` when the model advertises it and `xhigh` otherwise, omits SDK reasoning effort for `off`, and promotes provider-result effort metadata when available. |
 
 CLI transports always report deterministic values that Diffwarden passes on the command line:
 `requestedModel` / `requestedEffort` preserve configured or per-run overrides, and
@@ -196,7 +201,8 @@ returning `ModelCatalogEntry` rows (value, optional display name/description, op
 per-model `supportedEffortLevels`, optional `default` mark). A transport declares
 `supportsModelCatalog` only when a listing surface exists for it; the setup flow fetches once
 per engine + effective transport (+ provider) per session behind a 10-second timeout, and any
-failure degrades to free text with a one-line notice — review runs never touch a catalog fetch.
+failure degrades to free text with a one-line notice. Two review paths also read a catalog, to
+map the requested effort onto the model: Cursor SDK runs with an effort, and Copilot at `max`.
 
 Per-engine listing surfaces:
 
@@ -210,7 +216,9 @@ Per-engine listing surfaces:
 | copilot | Staged isolated SDK runtime (same staging as reviews, scoped to the setup cwd) → `client.listModels()` | sdk + cli (same backend catalog) |
 | droid | SDK `DroidClient.listModels()` over an owned client and process transport; requires `FACTORY_API_KEY` | sdk + cli |
 
-gemini, grok, and antigravity have no listing surface and stay free-text.
+Diffwarden does not list models for gemini, grok, or antigravity, so their model field stays
+free-text. Their CLIs can print a catalog (`gemini models`, `grok models`, `agy models`), but no
+adapter reads it yet.
 
 Catalog invariants:
 
@@ -221,7 +229,7 @@ Catalog invariants:
   values (`none`/`off`) are surfaced as diffwarden `off` only where the transport can
   actually deliver disabling for that model; `minimal` appears whenever `low` is deliverable
   (delivery maps minimal → low); native `max` survives only where it is passed verbatim
-  (codex, droid sdk) and is dropped where delivery collapses max → xhigh. Models with no
+  (codex, copilot, droid, pi) and is dropped where delivery collapses max → xhigh. Models with no
   effort signal stay un-narrowed rather than collapsing the effort menu.
 - Provider-scoped reviewers (pi, opencode) list bare model ids; the provider rides in the
   reviewer's `provider` field, so values never double-qualify.
@@ -248,14 +256,46 @@ The Codex CLI path runs `codex exec` instead of `codex review` so Diffwarden can
 shared schema-constrained prompt and parse the final message through the normal
 `ReviewResult` schema. The CLI invocation uses `--json`, `--sandbox read-only`, `--ephemeral`,
 `--output-schema`, `--output-last-message`, and `--cd <repo>`. Diffwarden sets
-`web_search = "disabled"` by default and passes effort through `model_reasoning_effort` when
-configured.
+`web_search = "disabled"` by default. Web search and effort go through `--web-search` and
+`--effort` when the installed CLI lists them in `codex exec --help` (0.180 and later), and
+through the older `-c web_search=` and `-c model_reasoning_effort=` otherwise.
 
-Latest Codex CLI builds expose `--ignore-rules`, which could prevent user or project
-execpolicy `.rules` files from affecting review execution policy. Diffwarden does not pass it
-by default yet because older otherwise-compatible Codex CLI installs may reject the flag.
-Diffwarden also does not pass `--ignore-user-config` by default because Codex users commonly
-depend on `config.toml` for model/provider/auth configuration.
+`provider` on a Codex reviewer selects a Codex `model_provider`, either built in or defined
+under `[model_providers]` in your Codex config. `model` is passed unchanged.
+
+### Isolated Codex home
+
+When your Codex config marks a repository trusted, Codex launches the MCP servers in that
+repository's `.codex/config.toml` outside the sandbox and loads its hooks. The CLI
+transport and the default app-server mode therefore run Codex with a temporary `CODEX_HOME`
+that has no trust entries. The repository's `AGENTS.md` still reaches the reviewer; its
+`.codex` config, MCP servers, hooks, and rules do not.
+
+The temporary home links `auth.json` and `.env` from your Codex home, so refreshed tokens are
+saved to your real login (under its own `auth.lock`), and carries over only these `config.toml` settings:
+
+- Model selection: `model`, `review_model`, `model_provider`, `model_reasoning_effort`,
+  `model_catalog_json`, and `service_tier`.
+- Provider and login: `[model_providers]`, `openai_base_url`, `chatgpt_base_url`,
+  `forced_login_method`, and `forced_chatgpt_workspace_id`.
+- `AGENTS.md` discovery: `project_doc_max_bytes`, `project_doc_fallback_filenames`, and
+  `project_root_markers`.
+- Restrictions and platform: `[shell_environment_policy]`, `[analytics]`, and `[windows]`.
+
+MCP servers, plugins, hooks, rules, skills, and other settings from your Codex home do not
+apply to these reviews. The CLI transport also links the `AGENTS.md` in your Codex home; the isolated
+app-server does not.
+
+Reviews in every Codex mode turn off subagents, goals, sleep, user questions, hooks, and skill
+MCP installs. They also turn off Codex's shell snapshot, which would run your shell startup files
+in the repository, outside the sandbox. Isolated reviews also turn off plugins, apps, computer
+use, browser use, and image generation.
+
+A Codex login stored in the OS keyring (`cli_auth_credentials_store = "keyring"`) is tied to
+the path of your Codex home. For those logins the CLI transport keeps your real `CODEX_HOME`
+and passes `--ignore-user-config` and `--ignore-rules` instead, which removes trust entries
+the same way. A custom provider with `requires_openai_auth = true` cannot be combined with a
+keyring login. The app-server transport always needs `auth.json`.
 
 The CLI path is `enforced` by Codex's read-only sandbox and headless approval policy. It is
 not small-tool allowlisted: Codex may still use its normal shell/repository inspection path,
@@ -268,18 +308,17 @@ diffwarden review --target uncommitted --reviewer codex-app-server
 ```
 
 The Codex app-server path is configured through a named reviewer with
-`transport: "app-server"`. By default it uses the shared Codex home, connects to
-`$CODEX_HOME/app-server-control/app-server-control.sock` when an app-server is already
-running, and launches `codex app-server --listen unix://` only when no socket is available.
-The review itself starts an ephemeral read-only thread, sets Codex `web_search` to `"disabled"` by
-default, and requests JSON-schema turn output.
+`transport: "app-server"`. By default each review starts its own `codex app-server` over stdio
+with an [isolated Codex home](#isolated-codex-home). The review starts an ephemeral read-only
+thread, sets Codex `web_search` to `"disabled"` by default, and requests JSON-schema turn
+output. Before 0.6.1 the default was `auto`, which shares your Codex home.
 
 The structured path adapts Codex 0.153.4's detached review-agent inspection process
 and repository-rule attribution. The stable review contract is delivered through
 `developerInstructions`; target, focus, provenance, and patch remain user input.
 Codex's model-specific base instructions are preserved. This is a fresh structured
-turn, not native detached `review/start`, whose API does not accept an output schema
-and whose worker uses server-level configuration. See the
+turn, not native `review/start`, whose API does not accept an output schema. Upstream has
+since removed detached delivery. See the
 [integration decision](adr/0003-codex-review-process.md).
 
 Async questions and commentary do not replace a completed review answer. An aborted
@@ -287,28 +326,30 @@ review requests interruption of its own thread before disconnecting from a share
 server. Turn failures retain available monitoring explanations without automatic resume.
 
 Diffwarden's structured app-server mode sends `approvalPolicy: "never"`, `sandbox:
-"read-only"`, `ephemeral: true`, `persistExtendedHistory: false`, no client dynamic tools, and
-a turn-scoped read-only sandbox policy with network access disabled. `stdio-isolated` launches
-`codex app-server --listen stdio://` with plugins, apps, computer use, browser use, in-app
-browser, image generation, and multi-agent features disabled.
+"read-only"`, `ephemeral: true`, no client dynamic tools, and a turn-scoped read-only sandbox
+policy with network access disabled.
 
-The shared Codex home resolves from `appServerOptions.codexHome`, then
-`DIFFWARDEN_CODEX_HOME`, then `DIFFWARDEN_CODEX_AUTH_HOME`, then `$CODEX_HOME`, then
-`$HOME/.codex`. Shared mode intentionally inherits that Codex home's auth, config, plugins,
-apps, and daemon state. For a reusable middle ground, set `appServerOptions.codexHome` to a
-dedicated stable home such as `~/.codex-diffwarden`.
-
-`appServerOptions.codexHome` applies to shared socket modes. In `stdio-isolated` mode,
-Diffwarden creates a temporary `CODEX_HOME` for the app-server process and sources auth and
-model-provider config from `DIFFWARDEN_CODEX_AUTH_HOME`, then `$CODEX_HOME`, then
-`$HOME/.codex`.
+The Codex home resolves from `appServerOptions.codexHome`, then `DIFFWARDEN_CODEX_HOME`, then
+`DIFFWARDEN_CODEX_AUTH_HOME`, then `$CODEX_HOME`, then `$HOME/.codex`. In `stdio-isolated` mode
+`DIFFWARDEN_CODEX_AUTH_HOME` comes first, and the resolved home is only the source of auth and
+the settings listed above.
 
 `appServerOptions.mode` controls lifecycle:
 
+- `stdio-isolated`: use a temporary `CODEX_HOME` and stdio app-server process for each review.
+  This is the default.
 - `auto`: attach to an existing socket and launch only if none exists.
 - `attach`: attach only and fail if the socket is unavailable.
 - `launch`: reuse an existing socket or launch the shared server.
-- `stdio-isolated`: use a temporary `CODEX_HOME` and stdio app-server process for each review.
+
+`auto`, `attach`, and `launch` share your Codex home, including its config, plugins, apps, and
+daemon state. If that home trusts the reviewed repository, the repository's
+`.codex/config.toml` also applies to the review. Diffwarden reads the server's config layers
+and disables each MCP server the repository adds, turns hooks off, and stops the review if the
+server does not report its layers. Other repository settings, such as extra instructions or
+shell environment variables, still apply. Use these modes only for repositories you trust, or
+set `appServerOptions.codexHome` to a dedicated home such as `~/.codex-diffwarden` that trusts
+none.
 
 `appServerOptions.webSearch` controls Codex's thread-level web-search override:
 
@@ -364,9 +405,22 @@ zsh -lic 'pnpm dev -- review --target uncommitted --reviewer cursor'
 The adapter uses `@cursor/sdk` local mode with `mode: "plan"`, `sandboxOptions: { enabled: true }`,
 `autoReview: true`, empty `settingSources`, no MCP servers, and an ephemeral JSONL local store.
 The JSONL store keeps Diffwarden reviews out of Cursor's default persistent local SDK store.
-Cursor SDK 1.0.31 exposes tool allowlisting. Diffwarden allows only `read`, `grep`,
+With no setting sources, the repository's `.cursor` and `.claude` hooks, MCP servers, and rules
+are not loaded. The SDK exposes tool allowlisting. Diffwarden allows only `read`, `grep`,
 `glob`, and `ls`, excluding shell, writes, MCP, and delegation, and reports
 `tool-restricted` read-only capability. Terminal SDK errors retain their message and code.
+
+Effort is a per-model catalog parameter. Diffwarden starts from the model's default variant,
+replaces only effort, and fails before starting an agent when the model does not list the level.
+
+The CLI transport must pass `--trust` to run headless, and a trusted workspace runs the
+repository's own hooks (`.cursor/hooks.json`, `.claude/settings.json`) and its local
+`typescript-language-server`. Diffwarden therefore starts `cursor-agent` in an empty temporary
+workspace, adds the repository with `--add-dir`, and points `CURSOR_DATA_DIR` at a temporary
+directory so that trust is not remembered. The temporary directory must be outside the
+repository. The CLI has no separate effort option: set `model` to an id from
+`cursor-agent models`, or to a complete variant such as
+`claude-opus-4-8[context=1m,effort=high,fast=false]`. A partial variant is rejected by the CLI.
 
 If Cursor reports that local SDK sandboxing is unsupported on the host, Diffwarden classifies the
 reviewer as an environment failure and does not retry unsandboxed. Fix or remove the local Cursor
@@ -403,8 +457,22 @@ session persistence, and native JSON Schema output. Current Claude docs distingu
 `tools` constrains the built-in tool surface, while `allowedTools` only pre-approves tools.
 Diffwarden sets both to `Read`, `Grep`, and `Glob`, uses `permissionMode: "dontAsk"` so
 unapproved tools are denied, and also sends deny rules for write, shell, web, skill, agent,
-and workflow tools. `LS` is intentionally omitted because the current Claude tools reference
-does not list it; `Glob` is the listing primitive for this restricted review surface.
+workflow, and every other known built-in tool. `LS` is intentionally omitted because the current
+Claude tools reference does not list it; `Glob` is the listing primitive for this restricted
+review surface.
+
+Both Claude transports also apply these protections:
+
+- **Tool check.** The first message of a run lists the tools the session really has. If it names
+  anything beyond `Read`, `Grep`, `Glob`, and the harmless `StructuredOutput` and
+  `EndConversation`, the run is stopped and the reviewer fails. Unknown tools count as unsafe.
+- **Reads stay in the repository.** `permissions.blockReadsOutsideWorkingDirectories` limits the
+  file tools to the working directory plus the repository root, so a review started in a
+  subdirectory still sees the whole repository. A symlink that leads out of it is refused.
+- **`@path` stays text.** Claude Code normally replaces `@path` in a prompt with the file's
+  contents, before any tool permission applies. A diff can contain such text, so prompts are sent
+  verbatim: `verbatimPrompts` on the SDK, and a `client_composed` stream-json message on the CLI.
+- **No auto memory.** `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` keeps the user's project memory out.
 
 In the default `auto` auth mode, Diffwarden
 checks `claude auth status --json` with Anthropic API credentials removed from the child
@@ -439,7 +507,8 @@ Force a specific Claude SDK auth path with reviewer `sdkOptions.authMode`:
 Valid values are `auto`, `claude-code`, and `api-key`.
 
 When local Claude Code auth is selected, Diffwarden first checks that the selected `claude`
-executable supports the review policy flags used by the SDK/CLI paths. In `auto` mode, an
+executable is version 2.1.257 or newer and supports the review policy flags used by the SDK/CLI
+paths. Older versions silently ignore the read limit. In `auto` mode, an
 outdated local executable falls back to `ANTHROPIC_API_KEY` when one is available; forced
 `claude-code` mode fails preflight with a missing-requirement error instead of running with a
 weaker policy.
@@ -457,11 +526,12 @@ for any token value without validating it, so token auth is only proven on the f
 `CLAUDE_CODE_OAUTH_TOKEN`.
 
 Diffwarden sets no Claude run limits by default; only a configured reviewer timeout caps the
-run. Reviewer config can opt into `maxTurns` (SDK transport only — the Claude CLI has no
-`--max-turns` flag) and `maxBudgetUsd`. An exhausted budget surfaces as a budget-specific
-reviewer failure instead of a partial review, and a Claude CLI executable without
-`--max-budget-usd` fails the run rather than silently dropping a spend cap. Claude-native
-limits can still stop or shape a run, including model context limits, structured-output
+run. Reviewer config can opt into `maxTurns` and `maxBudgetUsd` on both transports. Reaching
+either one surfaces as a failure that names the limit instead of a partial review. The CLI's
+`--max-turns` flag works but is missing from `claude --help`, so it is passed without a probe; a
+Claude CLI that did not know it would exit before making a model request. A Claude CLI
+executable without `--max-budget-usd` fails the run rather than silently dropping a spend cap.
+Claude-native limits can still stop or shape a run, including model context limits, structured-output
 retry behavior, provider output limits, and built-in tool result limits such as Glob result
 caps.
 
@@ -475,6 +545,21 @@ fallback against the model catalog and run metadata records `fallbackModel`,
 against `--help`: an explicit fallback on an older executable is dropped with
 `fallbackModelDropped: "cli-unsupported"` metadata, while a diffwarden-default fallback is
 silently skipped.
+
+Claude Code can also change models during a run. `resolvedModel` always names the model that gave
+the last answer. When it differs from the first one, metadata records `modelSwitchedFrom`,
+`modelSwitchedTo`, and `modelSwitchReason`: `safety-refusal` when a safety classifier declined the
+request (with `modelSwitchCategory` when known), or `fallback` otherwise.
+
+SDK preflight accepts a model by its catalog name or by the full id that name resolves to. A
+`claude-*` id the catalog does not list is passed through with a preflight warning, because the
+catalog omits ids the API still serves. Any other unknown name fails preflight.
+
+Newer models (Opus and Sonnet 5.5 and later, Haiku 5.5, and Fable) always think: Claude Code
+accepts a request to disable thinking and ignores it. For those models effort `off` runs as `low`,
+with `resolvedEffort: "low"` and `thinkingOff: "model-unsupported"` in metadata, and setup menus
+do not offer `off`. The SDK transport reads this from the model catalog; the CLI transport judges
+by model id and treats aliases such as `opus` as models that always think.
 
 Both Claude transports declare the `supportsSystemPrompt` capability: the stable diffwarden
 review contract (rubric, read-only tools section, output-shape instructions) is delivered as
@@ -539,8 +624,14 @@ credential-free. Note that shared mode writes to `auth.json` on disk: it creates
 and its parent directory if absent, and rewrites the file when refreshing an expired OAuth
 token, so it is the one path where a review run mutates state outside the repository.
 
-Pi is pinned to SDK 0.84.4. Published 0.85.0 imports an undeclared
-`@earendil-works/pi-server` dependency and fails during module loading in a clean install.
+Diffwarden uses Pi SDK 1.11 and accepts only its patch releases, because Pi makes breaking
+changes in minor releases. After each use it waits for Pi to finish saving credentials, so an
+OAuth token refreshed during a review is not lost. SDK reviews report the session's `tokens` and
+`cost` as `usage`. The cost is in US dollars and can be Pi's estimate from its model catalog.
+
+Pi 1.0.3 renamed the `azure-openai-responses` provider to `azure`. Reviewers configured with the old
+name keep working on both transports. Pi does not rename the entry in its own `auth.json`: rename
+the key there, or run `/login` again. The `AZURE_OPENAI_*` variables did not change.
 
 The Pi path reports a tool-restricted read-only capability. It passes only `read`, `grep`,
 `find`, `ls`, and `review_output` as active tools, uses an extension-free resource loader,
@@ -567,6 +658,13 @@ agents files, system prompt, or appended system prompts. CLI runs use `--no-sess
 `--no-extensions`, `--no-skills`, `--no-prompt-templates`, `--no-themes`, and
 `--no-context-files`.
 
+Those switches do not cover `.pi/settings.json`, which can name a command that Pi executes, or
+`.pi/SYSTEM.md` and `.pi/APPEND_SYSTEM.md`, which change the system prompt. Pi loads them from a
+folder you have trusted. CLI runs therefore also pass `--no-approve`, which ignores saved trust for
+that run. Pi versions before 0.79.0 have no such flag and always load these files, so Diffwarden
+refuses to review a repository that contains one of them with those versions. SDK runs never read
+them.
+
 Diffwarden passes `SettingsManager.inMemory()` to Pi SDK review sessions. This prevents
 global or project Pi `settings.json` files from changing review runtime behavior. Review
 sessions use explicit Pi defaults for `transport: "auto"`, `steeringMode: "one-at-a-time"`,
@@ -576,7 +674,7 @@ settings files; unsupported keys are rejected rather than ignored. Preflight and
 metadata report those runtime fields plus the Pi-native settings that can affect runtime
 duration: agent retry enabled/max retries/base delay, provider
 request timeout/retry/max retry delay, compaction enabled/reserve/keep-recent tokens, and
-HTTP idle timeout. SDK 0.84.4 exposes `getHttpIdleTimeoutMs()` with a default of 300000 ms. These are
+HTTP idle timeout, 300000 ms by default. These are
 Pi-native/provider-native controls, not Diffwarden tool-call or step caps. A configured reviewer
 timeout, when set, is the Diffwarden-owned run-level circuit breaker.
 
@@ -609,8 +707,8 @@ pnpm vitest run --config vitest.unit.config.ts test/pi-comparison.test.ts
 The fixture keeps the expected transport differences explicit. The SDK path uses `read`,
 `grep`, `find`, `ls`, and terminating `review_output` tool-call capture; output metadata
 reports `captureMode: "tool-call"`. The CLI path runs `pi --print --mode json`, disables
-sessions, extensions, skills, prompt templates, themes, and context files, restricts tools to
-`read,grep,find,ls`, and parses JSONL/text output; output metadata reports
+sessions, extensions, skills, prompt templates, themes, context files, and project files under
+`.pi`, restricts tools to `read,grep,find,ls`, and parses JSONL/text output; output metadata reports
 `captureMode: "text"`.
 
 Optional live comparison runs are separate from the default loop and must keep the spend guard.
@@ -633,12 +731,34 @@ diffwarden review --target uncommitted --reviewer droid-cli
 
 Prefer Droid's CLI transport for routine reviews. It follows the current `droid exec`
 surface, uses `--use-spec`, leaves `--auto` unset so Droid Exec stays in its documented
-default read-only autonomy mode, and passes an explicit `--enabled-tools` allowlist:
+default read-only autonomy mode, and passes an explicit tool allowlist:
 `read-cli`, `glob-search-cli`, `grep_tool_cli`, `ls-cli`, and Droid's spec-control
-`exit-spec-mode` tool. Diffwarden preflights the installed CLI for those review-policy flags
+`exit-spec-mode` tool. The allowlist flag is `--only-tools`, or `--enabled-tools` on Droid
+versions before 0.212.0. Versions that accept `--tool-execution-mode` also get `direct-only`, so
+no script tool can call other tools. Diffwarden preflights the installed CLI for those flags
 and runs `droid exec --list-tools --output-format json` with the same allowlist before running a
-review, so Droid CLI tool ID changes fail closed. Droid CLI invocations also receive a
-Diffwarden-scoped `--log-group-id` for Factory log filtering.
+review, so Droid CLI tool ID changes fail closed. The same call validates the model, so aliases
+such as `claude-opus-*` work when the installed Droid accepts them. Droid CLI invocations also
+receive a Diffwarden-scoped `--log-group-id` for Factory log filtering.
+
+### Repository configuration
+
+Droid starts the hooks, MCP servers, and plugins in a repository's `.factory` directory, and in
+those of its parent directories up to the git root. `droid exec --list-tools` starts the MCP
+servers too. Both Droid transports therefore:
+
+- start every Droid process in an empty temporary directory and name the repository separately;
+- require Droid's folder trust (`--require-folder-trust`), which makes Droid skip the repository's
+  hooks, MCP servers, plugins, skills, custom droids, and `AGENTS.md`;
+- refuse the review when Droid would not skip them and the repository has `.factory/hooks.json`,
+  `mcp.json`, `settings.json`, `settings.local.json`, `droids`, or `plugins`.
+
+The refusal applies to Droid versions without `--require-folder-trust` (1.28.0 and earlier do not
+have it, 1.34.0 does), and to repositories you have trusted: a `trustedFolders` entry for the
+repository or a parent in `~/.factory/settings.json`, `FACTORY_COMPUTER_ID`,
+`REMOTE_MACHINE_ID`, or `FACTORY_MACHINE_TYPE=ephemeral`. The error names the file and the reason.
+Upgrade Droid, remove the trust entry, or use another reviewer. Your own `~/.factory`
+configuration still applies.
 
 The Droid CLI JSON result includes a `session_id` but not model or effort fields. When the
 local session settings file is available under `~/.factory/sessions`, Diffwarden reads that
@@ -664,9 +784,10 @@ session history and may be grouped differently from CLI-created Droid Computer s
 `FACTORY_API_KEY` for SDK reviews. Local Droid CLI login remains available through CLI
 transport. The SDK no longer falls back to local CLI authentication. Diffwarden applies the
 tool policy through session settings: it inventories tools, disables every tool outside the
-review allowlist, and verifies the exact effective set with `listTools()` before sending the
-prompt. It disables built-in skills and rejects permission requests. JSON-RPC sessions ignore
-the CLI `--enabled-tools` argument, so the SDK adapter does not rely on that flag.
+review allowlist, and verifies the effective set with `listTools()` before sending the
+prompt. The only extra tool it tolerates is `ToolSearch`, which Droid documents as exempt from
+tool controls. It disables built-in skills and rejects permission requests. JSON-RPC sessions ignore
+the CLI tool allowlist arguments, so the SDK adapter does not rely on that flag.
 
 Set `sdkOptions.machineId` on a Droid reviewer to target a specific Droid Computer. For live
 SDK smoke tests, set `DIFFWARDEN_LIVE_DROID_MACHINE_ID` to the ID from
@@ -679,8 +800,8 @@ do not expose an ephemeral/no-history review mode. Diffwarden cannot currently s
 Droid session history without isolating Factory's home/config directory, which is not the
 default review path.
 
-Diffwarden does not currently use Droid CLI `stream-json` or raw JSON-RPC. The CLI path stays on
-single-shot JSON because it is the smallest stable contract for routine reviews and preserves the
+Diffwarden uses Droid CLI `stream-json` only for live debug output, and never raw JSON-RPC. Every
+other CLI run stays on single-shot JSON because it is the smallest stable contract for routine reviews and preserves the
 existing parse/validation path. Any future reviewer debug capture or streaming should be designed
 as an explicit opt-in cross-adapter feature, not as Droid-only review metadata.
 
@@ -711,10 +832,13 @@ and an empty `mcp-config.json`, because the SDK only serializes explicit `mcpSer
 not expose the CLI's `--disable-mcp-server` switch. Infinite sessions are disabled so review
 runs do not create persistent workspace checkpoints/history. The session exposes only
 Copilot's read/search tools:
-`builtin:view`, `builtin:read_file`, `builtin:file_search`, and `builtin:grep_search`.
-In Copilot naming, `file_search` is the glob-style file finder and `grep_search` is text search.
-Diffwarden also scrubs the Copilot repo-hook override environment variable before starting the
-SDK runtime.
+`builtin:view`, `builtin:glob`, and content search, which Copilot names `builtin:rg` for GPT
+models and `builtin:grep` for others. Copilot silently ignores unknown tool names, so preflight
+starts the runtime offline without credentials, reads back the resolved tools, and fails when
+viewing, content search, or file search is missing. Each run checks its own session again before
+sending the prompt. Diffwarden also scrubs the Copilot environment variables that load
+repository hooks, extensions, MCP servers, skills, or instructions before starting the SDK
+runtime.
 The SDK permission handler
 approves `read` permission requests and rejects shell, write, URL, MCP, memory, custom-tool,
 hook, extension, and other permission kinds.
@@ -728,7 +852,8 @@ By default the SDK path reads Copilot auth from `sdkOptions.baseDirectory`, then
 and points the runtime at that staged home. Diffwarden rejects SDK reviews when the source
 Copilot home resolves inside the reviewed workspace, because Copilot's read/search tools are
 intentionally allowed to inspect repository files. Explicit `sdkOptions.executable` runtime
-overrides and GitHub CLI auth directories derived from `GH_CONFIG_DIR`, `XDG_CONFIG_HOME`,
+overrides must speak the SDK's protocol (3 for `@github/copilot-sdk` 1.0.x; CLI 1.0.129 speaks 4
+and is rejected with instructions). They and GitHub CLI auth directories derived from `GH_CONFIG_DIR`, `XDG_CONFIG_HOME`,
 `HOME`, `USERPROFILE`, or Windows AppData must also resolve outside the reviewed workspace.
 Set `sdkOptions.executable` to force the SDK runtime to spawn a Copilot-named runtime binary
 or readable `.js` runtime entry. Diffwarden launches `.js` entries through Node. Otherwise,
@@ -741,9 +866,10 @@ repository itself.
 Copilot CLI transport uses `-p/--prompt` for non-interactive mode, writes the large assembled
 review prompt to a run-scoped prompt file, requests JSONL output, and uses the same read/search
 tool list. The CLI currently requires `--allow-all-tools` in non-interactive mode. Diffwarden
-pairs it with `--available-tools view,read_file,file_search,grep_search`, explicit
+pairs it with `--available-tools view,grep,rg,glob`, explicit
 write/shell/URL denials, disabled built-in and repo-configured MCP servers, disabled custom
-instructions, disabled ask-user, disabled remote control, explicit `--add-dir` roots for the
+instructions, disabled ask-user, disabled remote sessions (`--sync-session=off` or, on older
+CLIs, `--no-remote`), `--disallow-temp-dir`, explicit `--add-dir` roots for the
 prompt directory and a run-scoped tool-output temp directory, `COPILOT_ALLOW_ALL` scrubbing,
 Node loader env scrubbing, and repo-hook override env scrubbing. Each CLI run receives a
 temporary `HOME`/`COPILOT_HOME`, isolated `GH_CONFIG_DIR`, and Windows `APPDATA`/`LOCALAPPDATA`
@@ -807,8 +933,8 @@ review runs, Diffwarden writes a temporary Policy Engine admin policy that allow
 `read_file`, `list_directory`, `glob`, and Gemini's grep tool names (`grep_search` plus legacy
 alias `search_file_content`), denies every MCP tool at a higher priority than the built-in allow
 rule, denies every other built-in tool across all approval modes, passes the same file through
-`--policy` and `--admin-policy`, passes
-`--allowed-mcp-server-names ""`, and passes `--extensions none`. The duplicated policy path
+`--policy` and `--admin-policy`, passes an MCP allowlist that names no real server (Gemini crashes
+on an empty one), and passes `--extensions none`. The duplicated policy path
 preserves Diffwarden's user-tier policy when Gemini ignores supplemental admin policies because a
 standard system admin policy directory already exists; a centrally configured admin policy can
 still override lower-tier user policies if it explicitly conflicts with Diffwarden's review
@@ -818,7 +944,10 @@ Diffwarden also unsets any inherited `GEMINI_CLI_TRUST_WORKSPACE`, points
 `--skip-trust`. Gemini currently loads workspace settings before `--skip-trust` sets session
 trust, so the isolated trust database prevents a review from inheriting repository workspace
 settings or hooks from the user's persistent trusted-folders state while still allowing headless
-prompt mode to start. Gemini CLI policy preflight uses the same inherited-trust scrub and
+prompt mode to start. Folder trust can also be switched off in user settings, so the run starts in
+an [empty directory](#empty-working-directory) and adds the repository with
+`--include-directories`, whose settings Gemini does not load. Gemini CLI policy preflight uses the
+same inherited-trust scrub and
 temporary trusted-folders isolation for its `--help` capability probe. Gemini may downgrade
 approval mode for untrusted startup phases, which is why Diffwarden's generated policy applies
 across all approval modes instead of only Plan Mode.
@@ -837,14 +966,35 @@ policy for the spawned process. Diffwarden does not inject an OpenCode step cap;
 configured reviewer timeout limits the run. Set `cliOptions.agent` to use an existing
 primary OpenCode agent.
 
+OpenCode 1 loads a repository's plugins and MCP servers even with `--pure` and
+`OPENCODE_DISABLE_PROJECT_CONFIG` (checked on 1.19.6), so reviews and model listing run from an
+[empty directory](#empty-working-directory). Agents defined in the repository are therefore not
+available to `cliOptions.agent`. Diffwarden refuses to run when `OPENCODE_CONFIG` or
+`OPENCODE_CONFIG_DIR` points inside the repository.
+
+OpenCode 2 (`@opencode/cli`, checked on 2.6.7) has no `--pure`, ignores `OPENCODE_PERMISSION`, and
+allows every tool by default. Diffwarden detects it with `--version` and runs it with `--standalone`
+and a generated agent that denies everything except `read`, `glob`, and `grep` in the repository.
+Three settings cannot be combined with that and are refused: `cliOptions.agent`, an inherited
+`OPENCODE_CONFIG_CONTENT`, and `effort` without a `model`, because OpenCode 2 sets effort as
+`model#variant`. Other major versions are refused.
+
 Grok CLI writes the prompt to a temp file and runs headless with JSON output,
 `--permission-mode dontAsk`, `--tools read_file,grep,list_dir`, `--disallowed-tools` for
 web/search-replace/write/shell/subagent surfaces, explicit allow rules for `Read` and `Grep`,
 explicit deny rules for `Bash`, `Edit`, `Write`, `WebFetch`, and `MCPTool`,
-`--sandbox read-only`, `--no-subagents`, `--no-memory`, and `--disable-web-search`. The `read-only`
+`--sandbox read-only`, `--no-subagents`, `--no-memory`, and `--disable-web-search`. Grok adds
+`search_tool` and `use_tool`, which reach MCP tools, to any allowlist, so both are denied by name.
+Grok offers its full toolset when `--tools` holds a name it does not know; versions from 1.0.55 on
+warn about it, and Diffwarden then discards the result. In a folder the user has trusted, Grok runs
+the repository's hooks, MCP servers, plugins, and `.envrc`, so it runs from an
+[empty directory](#empty-working-directory). The `read-only`
 sandbox permits Grok's own `~/.grok` and temp writes but blocks repository writes for review
 runs; the low-tool allowlist keeps the model on file read, directory listing, and grep search
-tools. Diffwarden preflights the selected executable for these policy flags and does not pass
+tools. Grok 1.0.13 through 1.0.75 cannot start that sandbox when `/var/run/docker.sock` is a
+symlink, as Docker Desktop makes it on macOS; `grok update` fixes it (checked with 1.0.116).
+Diffwarden preflights the selected executable for these policy flags, except `--no-memory`,
+which many versions accept but leave out of their help text, and does not pass
 `--max-turns`; only a configured reviewer timeout limits the run.
 
 SDK-backed families, including Droid and Copilot, can use `transport: "cli"` from config.
@@ -860,11 +1010,12 @@ prompt telling `agy` to read that file, keeping the diff out of process argv whi
 print-mode behavior. Review runs use `--sandbox` and a temporary `HOME`/`USERPROFILE` with an
 isolated `~/.gemini/antigravity-cli/settings.json`; Windows `HOMEDRIVE` and `HOMEPATH` are
 removed from the child environment so they cannot point back to the real profile. If the source
-Antigravity profile has valid non-policy settings, Diffwarden copies them as the base after
-filtering policy/control keys and then overwrites the review policy: `toolPermission` is `strict`,
+Antigravity profile has valid settings, Diffwarden copies only the ones that select the model and
+account (`model`, `modelProvider`, `customModelsConfig`, `customModels`, `gcp`, `orchestrator`, and
+`useG1Credits`) and then writes the review policy: `toolPermission` is `strict`,
 terminal sandboxing is enabled, the artifact review policy asks for review, MCP config is empty,
 and permissions deny `write_file(*)`, `command(*)`, `unsandboxed(*)`, `read_url(*)`,
-`execute_url(*)`, and `mcp(*)`.
+`execute_url(*)`, `download_url(*)`, and `mcp(*)`.
 The temporary profile allows `read_file(*)`, disables non-workspace access, and trusts only the
 reviewed repository plus a dedicated temp prompt directory for that run. `agy` runs from that
 prompt directory, while the isolated home used for copied Antigravity auth identity files is a
@@ -877,9 +1028,26 @@ native roots for `--add-dir` and `trustedWorkspaces` so Windows drive-specific p
 distinct. Review runs do not inherit
 permissive user settings such as `always-proceed`; explicitly sanitized home
 environment variables, including an explicit child environment with no home path, are respected
-and do not fall back to host credentials. Preflight requires `agy --version` to report `1.0.6`
-or newer, because that release fixed sandbox propagation for headless print mode after the
-permission system was introduced in `1.0.5`.
+and do not fall back to host credentials. Preflight requires `agy --version` to report `1.1.18`
+or newer: 1.1.9 added `--disable-slash-commands`, and 1.1.18 stopped the prompt flag from swallowing
+the flags after it.
+
+`agy --print` runs hooks from the repository as shell commands without a trust prompt, and its
+sandbox and permission settings do not cover them
+([google-antigravity/antigravity-cli#1400](https://github.com/google-antigravity/antigravity-cli/issues/1400)).
+It has no option to turn them off, and starting in another directory does not help because it also
+reads them from every added directory. Diffwarden therefore refuses to run Antigravity when the
+reviewed repository, or a parent directory `agy` searches, holds config it could execute: hooks, MCP
+servers, plugins, custom agents, or Python workflows in `.agents`, `_agents`, `.agent`, or `_agent`,
+or a `.gemini/config.json`. Rules, skills, and Markdown workflows are allowed. Use another reviewer
+for such a repository. The check runs just before `agy` starts, so config added after that moment
+is not caught.
+
+Antigravity keeps its login in the system keychain, or in
+`~/.gemini/antigravity-cli/antigravity-oauth-token` where there is none. Diffwarden copies the token
+file into the isolated home and, on macOS, links the user's `Library/Keychains` directory there so
+`agy` can find its login. From 1.5.28 on it asks `agy login --status` before the review and reports
+a missing login as an auth error. Discovery reports a keychain login as unverified.
 
 Claude CLI transport uses the same `sdkOptions.authMode` values as the Claude SDK adapter.
 In `auto` mode, Diffwarden checks the selected Claude executable for logged-in Claude Code
@@ -889,24 +1057,30 @@ auth with Anthropic API credentials removed, then removes those credentials from
 `--permission-mode dontAsk`, and `--disallowedTools` for write, shell, web, skill, agent, and
 workflow surfaces. It also passes `--no-session-persistence`, an empty `--setting-sources`,
 `--strict-mcp-config` with an empty MCP config file, `--disable-slash-commands`, and
-`--no-chrome`. Claude CLI preflight verifies that the selected executable supports these policy
-flags. Diffwarden does not pass `--max-turns`; only a configured reviewer timeout limits the run.
+`--no-chrome`, plus the read limit through `--settings` and `--add-dir`. Claude CLI preflight
+verifies that the selected executable supports these policy
+flags. Prompts and results always use stream-json, because verbatim prompts require it.
+`--max-turns` is passed only when `maxTurns` is configured.
 
-Capability metadata is conservative. Cursor SDK/CLI and OpenCode CLI currently report
+Capability metadata is conservative. Cursor CLI and OpenCode CLI currently report
 prompt-only read-only behavior when hard enforcement is not proven. Antigravity CLI reports
-tool-restricted behavior because Diffwarden supplies an isolated strict permissions profile, but
-the guarantees still depend on Antigravity's settings and permission engine.
+tool-restricted behavior because Diffwarden supplies an isolated strict permissions profile and
+refuses repositories whose config `agy` would execute outside its permission engine, but the
+guarantees still depend on Antigravity's settings and permission engine.
 
 CLI model and effort metadata is conservative. Diffwarden records requested and resolved fields
 for values it explicitly passes, including provider-qualified model strings such as
 `openrouter/anthropic/claude-sonnet`. Effort mappings follow the invocation arguments: Claude
 maps `minimal` to `low` and passes `low` through `max` verbatim on the CLI transport (the SDK
-transport resolves `xhigh`/`max` against the model catalog at preflight); Droid and Grok map
-`minimal` to `low`; engines without a distinct `max` level (Droid, Grok, Copilot, Pi) treat
-`max` as `xhigh`, while Codex passes `max` through verbatim — a distinct native level above
-`xhigh` in current codex-cli; models that do not advertise it reject the value with Codex's
-own error rather than being silently downgraded. Codex, Pi, OpenCode, Gemini, and Cursor
-otherwise record exact requested values where those overrides are supported.
+transport resolves `xhigh`/`max` against the model catalog at preflight); Droid maps
+`minimal` to `low`; Copilot, Droid, and Pi send `max` only for models that support it and lower it
+otherwise, while Codex passes `max` through verbatim — a distinct native level above `xhigh` in
+current codex-cli; models that do not advertise it reject the value with Codex's
+own error rather than being silently downgraded. Grok receives every level as its own tier, with
+`off` as `none`. When the model does not offer the level, Grok exits before contacting it and lists
+the ones it accepts; Diffwarden then retries `minimal` with the lowest, `max` with the highest, and
+`off` with the model's default, and records what was used. Other levels keep Grok's error. Codex,
+Pi, OpenCode, Gemini, and Cursor otherwise record exact requested values where those overrides are supported.
 If stdout contains stable JSON or JSONL runtime fields such as `model`, `modelId`,
 `reasoningEffort`, or `model_reasoning_effort`, those provider-observed values replace the
 deterministic resolved values. Droid CLI stdout does not currently include these fields, so
@@ -914,17 +1088,27 @@ Diffwarden uses the returned `session_id` to read Droid's local session settings
 available, including a fallback session-id lookup under `~/.factory/sessions` when the project
 path encoding differs. Droid session settings are fallback resolution evidence when Diffwarden
 did not already select a model or effort. When no explicit runtime model field is present,
-Claude CLI also reports the runtime model as the single `modelUsage` key in its final JSON
-result; Diffwarden strips display-only formatting such as a trailing context-window suffix before
-reporting it. Pi CLI reports the runtime model in assistant message records. Claude and Pi CLI
+Claude CLI reports the model named by its assistant messages; Diffwarden strips display-only
+formatting such as a trailing context-window suffix before reporting it. Pi CLI reports the runtime model in assistant message records. Claude and Pi CLI
 values are runtime-result evidence, not startup configuration proof.
 Diffwarden does not infer effort for Claude or Pi CLI unless the CLI emits an explicit runtime
-effort field. Gemini remains supported for enterprise and paid API-key users after Google's
-June 18, 2026 consumer/free Gemini CLI transition to Antigravity CLI, but new runtime-metadata
-extraction work should not build additional Gemini-specific behavior. Antigravity accepts
-`--model` and `--effort low|medium|high`; other effort values are rejected. Diffwarden also
-passes `--disable-slash-commands`, which requires Antigravity 1.1.9 or newer. The updated
-invocation was checked against 1.1.26.
+effort field. Gemini remains supported for enterprise and paid API-key users. Google stopped serving
+Gemini CLI to free, Pro, and Ultra logins on June 18, 2026 in favor of Antigravity CLI, so a saved
+Google login does not prove that reviews work, and discovery reports it as unverified. New
+runtime-metadata extraction work should not build additional Gemini-specific behavior. Antigravity
+accepts `--model` and `--effort`. `low`, `medium`, and `high` work on every supported version; `max`
+needs 1.2.11, and `xhigh` and `off` (sent as `none`) need a newer build, which Diffwarden reads from
+`agy --help`. `minimal` is rejected.
+
+### Empty working directory
+
+Gemini, Grok, and OpenCode can run commands that the current directory configures: hooks, MCP
+servers, plugins, or tool-discovery commands. None of them has a flag that turns all of this off,
+and Grok and Gemini do it without asking in a folder the user has trusted before. Diffwarden starts
+these engines in an empty temporary directory and gives them the repository by absolute path, so
+the reviewed code is never loaded as engine config. The prompt names the repository root and tells
+the reviewer to read the applicable `AGENTS.md` files itself. A temp directory inside the reviewed
+repository would defeat this, so Diffwarden refuses to run these engines when `TMPDIR` points there.
 
 ### Stream-mode research caveats
 

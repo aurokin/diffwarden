@@ -9,6 +9,7 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -223,6 +224,50 @@ describe("diffwarden CLI e2e", () => {
       stderr: expect.stringContaining("--focus is only supported for diff-backed targets"),
     });
   });
+
+  it.each([{ dir: "out" }, { scope: "repo" }])(
+    "does not follow a repository link out of the project for reports: %j",
+    async (reporting) => {
+      const repo = createRepo();
+      const outside = mkdtemp("diffwarden-e2e-outside-");
+      symlinkSync(outside, path.join(repo, "out"));
+      symlinkSync(outside, path.join(repo, ".diffwarden"));
+      writeFileSync(
+        path.join(repo, "diffwarden.config.json"),
+        JSON.stringify({ reporting: { enabled: true, ...reporting } }),
+      );
+      const review = ["review", "--target", "uncommitted", "--reviewer", "fake", "--cwd", repo];
+
+      await expect(runDiffwarden(repo, review)).rejects.toMatchObject({
+        code: 2,
+        stderr: expect.stringContaining("leads outside the repository"),
+      });
+      expect(readdirSync(outside)).toEqual([]);
+
+      await runDiffwarden(repo, [...review, "--report-dir", "out"]);
+      expect(readdirSync(outside)).toHaveLength(1);
+
+      const year = String(new Date().getUTCFullYear());
+      mkdirSync(path.join(repo, "real"));
+      symlinkSync(outside, path.join(repo, "real", year));
+      writeFileSync(
+        path.join(repo, "diffwarden.config.json"),
+        JSON.stringify({ reporting: { enabled: true, dir: "real" } }),
+      );
+      await expect(runDiffwarden(repo, review)).rejects.toMatchObject({
+        stderr: expect.stringContaining("leads outside the repository"),
+      });
+
+      writeFileSync(
+        path.join(repo, "diffwarden.config.json"),
+        JSON.stringify({ reporting: { enabled: true, dir: ".git/refs/heads" } }),
+      );
+      await expect(runDiffwarden(repo, review)).rejects.toMatchObject({
+        code: 2,
+        stderr: expect.stringContaining("inside the .git directory"),
+      });
+    },
+  );
 
   it("applies reviewPlan.includeOverview and lets --overview override it", async () => {
     const repo = createRepo();

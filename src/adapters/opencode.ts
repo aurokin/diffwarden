@@ -1,7 +1,18 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { missingAuth } from "../core/errors.js";
 import { cliExecutable } from "./cli-helpers.js";
 import { execCliFile, resolveExecutable } from "./cli-process.js";
+import { createNeutralWorkspace, neutralWorkspaceEnv } from "./neutral-workspace.js";
+import {
+  detectOpencodeMajor,
+  opencodeConfigInsideRepositoryError,
+  opencodeConfigPathEnv,
+  opencodeProjectConfigOffEnv,
+} from "./opencode-policy.js";
 import type { ListModelsInput, ModelCatalogEntry } from "./types.js";
+import { pathIsInsideReviewWorkspace } from "./workspace-paths.js";
 
 /**
  * Opencode model listing: shell `opencode models` and take each plain `provider/model` line as
@@ -11,12 +22,29 @@ import type { ListModelsInput, ModelCatalogEntry } from "./types.js";
  */
 export async function opencodeListModels(input: ListModelsInput): Promise<ModelCatalogEntry[]> {
   const executable = await resolveExecutable(cliExecutable(input.reviewer, "opencode"), input.env);
+  const cwd = input.cwd ?? process.cwd();
+  const configPathEnv = opencodeConfigPathEnv(input.env, cwd);
+  for (const [key, configPath] of Object.entries(configPathEnv)) {
+    if (await pathIsInsideReviewWorkspace([cwd], configPath)) {
+      throw opencodeConfigInsideRepositoryError(key);
+    }
+  }
+  // `opencode models` loads the plugins and MCP servers of the directory it runs in.
+  const tempDir = await mkdtemp(path.join(tmpdir(), "diffwarden-opencode-models-"));
   try {
-    const { stdout } = await execCliFile(executable, ["models"], {
-      ...(input.env !== undefined ? { env: input.env } : {}),
+    const workspace = await createNeutralWorkspace(tempDir);
+    const options = {
+      cwd: workspace,
+      env: {
+        ...neutralWorkspaceEnv(input.env, workspace),
+        ...configPathEnv,
+        ...opencodeProjectConfigOffEnv,
+      },
       ...(input.signal !== undefined ? { signal: input.signal } : {}),
-      closeStdin: true,
-    });
+    };
+    const major = await detectOpencodeMajor(executable, options);
+    const args = major === 2 ? ["models", "--standalone"] : ["models"];
+    const { stdout } = await execCliFile(executable, args, { ...options, closeStdin: true });
     return parseOpencodeModels(stdout, input.reviewer.provider);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
@@ -24,6 +52,8 @@ export async function opencodeListModels(input: ListModelsInput): Promise<ModelC
       throw missingAuth('opencode is not authenticated — run "opencode auth login"');
     }
     throw error;
+  } finally {
+    await rm(tempDir, { force: true, recursive: true });
   }
 }
 

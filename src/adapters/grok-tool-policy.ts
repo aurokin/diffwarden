@@ -8,15 +8,23 @@ export const grokCliDisallowedTools = [
   "web_search",
   "web_fetch",
   "search_replace",
+  "write",
   "write_file",
   "run_terminal_cmd",
   "Agent",
+  // Grok adds these two to any allowlist so that MCP tools stay reachable.
+  "search_tool",
+  "use_tool",
 ] as const;
 
 export const grokCliAllowRules = ["Read", "Grep"] as const;
 
 export const grokCliDenyRules = ["Bash", "Edit", "Write", "WebFetch", "MCPTool"] as const;
 
+/**
+ * Flags the help text must list. `--no-memory` is passed too but not listed here: 1.0.13 through
+ * 1.0.89 accept it and leave it out of the help text.
+ */
 export const grokCliReviewPolicyCliFlags = [
   "--prompt-file",
   "--cwd",
@@ -28,7 +36,6 @@ export const grokCliReviewPolicyCliFlags = [
   "--disallowed-tools",
   "--sandbox",
   "--no-subagents",
-  "--no-memory",
   "--disable-web-search",
 ] as const;
 
@@ -51,5 +58,6 @@ export function grokCliReviewPolicyMetadata(): Record<string, unknown> {
     grokWebSearch: "disabled",
     grokSubagents: "disabled",
     grokMemory: "disabled",
+    grokWorkspace: "empty-temp-directory",
   };
 }

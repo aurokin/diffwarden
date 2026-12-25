@@ -11,7 +11,11 @@ export type CliInvocation = {
   env?: NodeJS.ProcessEnv;
   unsetEnv?: string[];
   stdin?: string;
+  /** Harmless stderr output to leave out of failure messages. */
+  stderrNotice?: RegExp;
   outputPath?: string;
+  /** End helper processes the CLI leaves running in its process group (POSIX only). */
+  terminateProcessGroupOnExit?: boolean;
   droidLogGroupId?: string | undefined;
   droidSessionDirectory?: string;
   claudeAuthMode?: "api-key" | "claude-code";
@@ -29,6 +33,16 @@ export type CliInvocation = {
    * this dialect whenever debug output is requested.
    */
   streamFormat?: CliStreamFormat;
+  /**
+   * Sees each stdout line as it arrives. A returned error stops the child and
+   * fails the run, for problems that must not wait for the process to finish.
+   */
+  inspectStdoutLine?: (line: string) => Error | undefined;
+  /**
+   * Set when the engine explains a failed run on stdout: a nonzero exit then
+   * reaches parseOutput, with CliRunResult.exitCode, instead of rejecting.
+   */
+  parsesNonzeroExit?: boolean;
   /** Invocation-level metadata merged into the run output metadata. */
   metadata?: Record<string, string>;
   captureMode: NonNullable<ReviewAdapterOutput["metadata"]>["captureMode"];
@@ -38,6 +52,8 @@ export type CliRunResult = {
   executable: string;
   stdout: string;
   stderr: string;
+  /** Present only for a failed run handed to parseOutput (parsesNonzeroExit). */
+  exitCode?: number | null;
 };
 
 export type CliSpec = {

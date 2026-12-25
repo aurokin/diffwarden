@@ -123,7 +123,7 @@ export async function* runReviewEvents(
 ): AsyncGenerator<ReviewEvent, ReviewArtifact | undefined, void> {
   const reviewers = resolveRunReviewers(options);
   const start = Date.now();
-  const changedLineRanges = parseChangedLineRanges(options.resolved.diff);
+  const changedLineRanges = findingLineRanges(options.resolved);
   const env = options.env ?? process.env;
 
   yield event({
@@ -227,7 +227,7 @@ export async function* runReviewBatchEvents(
     const artifact = finalizeBatchArtifact({
       laneArtifacts,
       options,
-      changedLineRanges: parseChangedLineRanges(options.resolved.diff),
+      changedLineRanges: findingLineRanges(options.resolved),
       start,
     });
     yield event({ type: "final_result", artifact });
@@ -382,7 +382,7 @@ function finalizeBatchArtifact(params: {
     enforceStrictValidation(validation);
   }
 
-  const warnings = batchWarnings(successfulLanes, failedLanes);
+  const warnings = batchWarnings(successfulLanes, failedLanes, options.resolved.warnings ?? []);
 
   return {
     schema_version: 2,
@@ -580,6 +580,10 @@ function finalizeArtifact(params: {
   }
 
   const timingMs = Date.now() - start;
+  const warnings = [
+    ...(options.resolved.warnings ?? []),
+    ...failedReviewerArtifacts.map(formatReviewerFailureWarning),
+  ];
   const result = buildTopLevelResult(successfulReviewerArtifacts, reviewerArtifacts.length);
 
   if (result === undefined) {
@@ -617,9 +621,7 @@ function finalizeArtifact(params: {
       ? { raw_text: successfulReviewerArtifacts[0].raw_text }
       : {}),
     validation,
-    ...(failedReviewerArtifacts.length > 0
-      ? { warnings: failedReviewerArtifacts.map(formatReviewerFailureWarning) }
-      : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
     timing_ms: timingMs,
   };
 }
@@ -906,10 +908,14 @@ async function runSingleReviewer(options: SingleReviewerOptions): Promise<Review
   }
 
   const failureReason = attemptFailureReason(first.output);
+  const followUp = withRemainingBudget(options, first.output.metadata);
+  if (followUp === undefined) {
+    return buildReviewerArtifact(options, first, Date.now() - start);
+  }
   const material = repairMaterial(first.output);
   if (material !== undefined && options.adapter.runStructured !== undefined) {
     const repaired = await tryStructuredRepair({
-      options,
+      options: followUp,
       material,
       remainingTimeoutMs: remainingAfter(options, start),
     });
@@ -924,17 +930,40 @@ async function runSingleReviewer(options: SingleReviewerOptions): Promise<Review
         timingMs: Date.now() - start,
       });
     }
+    if (options.reviewer.maxBudgetUsd !== undefined) {
+      // What the failed repair cost is unknown, so the rest of the budget is too.
+      return buildReviewerArtifact(options, first, Date.now() - start);
+    }
   }
 
   // Labeled full re-run: attempt 1 failed schema parsing and could not be repaired. The label
   // (attempts/firstAttemptFailureReason) is the signal that the engine/model is not reliably
   // producing valid output — a silent second run would hide exactly that.
-  const second = await runReviewerAttempt(options, remainingAfter(options, start));
+  const second = await runReviewerAttempt(followUp, remainingAfter(options, start));
   return buildReviewerArtifact(options, second, Date.now() - start, {
     ...summedInvocationMetadata(first.output.metadata, second.output.metadata),
     attempts: 2,
     firstAttemptFailureReason: failureReason,
   });
+}
+
+/**
+ * `maxBudgetUsd` caps the whole reviewer, but each invocation enforces only its own. Give a
+ * follow-up what is left, or return undefined when nothing is or the spend is unknown.
+ */
+function withRemainingBudget(
+  options: SingleReviewerOptions,
+  spent: Record<string, unknown> | undefined,
+): SingleReviewerOptions | undefined {
+  const cap = options.reviewer.maxBudgetUsd;
+  if (cap === undefined) {
+    return options;
+  }
+  const cost = spent?.totalCostUsd;
+  if (typeof cost !== "number" || cost >= cap) {
+    return undefined;
+  }
+  return { ...options, reviewer: { ...options.reviewer, maxBudgetUsd: cap - cost } };
 }
 
 type ReviewerAttempt = {
@@ -1074,6 +1103,10 @@ function summedInvocationMetadata(
     }
   }
   return summed;
+}
+
+function findingLineRanges(resolved: ResolvedDiff): ReturnType<typeof parseChangedLineRanges> {
+  return parseChangedLineRanges([resolved.diff, resolved.locationDiff ?? ""].join("\n"));
 }
 
 function remainingAfter(options: SingleReviewerOptions, start: number): number | undefined {
@@ -1471,11 +1504,16 @@ function aggregateLaneParseMode(lanes: SuccessfulLaneArtifact[]): ParseMode {
 function batchWarnings(
   successfulLanes: SuccessfulLaneArtifact[],
   failedLanes: FailedLaneArtifact[],
+  targetWarnings: readonly string[],
 ): string[] {
   return [
+    ...targetWarnings,
     ...failedLanes.map((lane) => `Lane ${lane.id} failed: ${lane.error.message}`),
     ...successfulLanes.flatMap((lane) =>
-      (lane.artifact.warnings ?? []).map((warning) => `Lane ${lane.id}: ${warning}`),
+      (lane.artifact.warnings ?? [])
+        // Every lane shares the target, so its warnings are reported once above.
+        .filter((warning) => !targetWarnings.includes(warning))
+        .map((warning) => `Lane ${lane.id}: ${warning}`),
     ),
   ];
 }

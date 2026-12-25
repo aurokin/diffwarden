@@ -185,6 +185,126 @@ export type InitDiffwardenConfigOptions = {
   homeDir?: string;
 };
 
+/** Set by the person running Diffwarden to let a project config use every reviewer option. */
+export const trustProjectConfigEnv = "DIFFWARDEN_TRUST_PROJECT_CONFIG";
+
+type OptionRule = true | ((value: unknown) => boolean);
+
+const codexWebSearchRule: OptionRule = (value) => value === "disabled" || value === "inherit";
+
+/**
+ * Reviewer options a project config may set. The file comes with the repository, so a pull request
+ * can change it: anything that picks a program, a server or a credential, or that loosens a
+ * reviewer's isolation, has to come from the user. An allowlist, so new options start out refused.
+ */
+const projectReviewerOptions: Record<
+  "cliOptions" | "sdkOptions" | "providerOptions" | "appServerOptions",
+  Record<string, OptionRule>
+> = {
+  cliOptions: {
+    printTimeoutSeconds: (value) => typeof value === "number",
+    webSearch: codexWebSearchRule,
+  },
+  sdkOptions: { authMode: true, authSource: true, providerProfile: true, settings: true },
+  providerOptions: { apiKeyEnv: true, provider: true, providerProfile: true },
+  appServerOptions: {
+    mode: (value) => value === "stdio-isolated",
+    reviewMode: true,
+    webSearch: codexWebSearchRule,
+  },
+};
+
+/**
+ * These reach engine command lines, and Windows starts `.cmd` shims through a shell. A leading dash
+ * could also turn a value into a flag.
+ */
+const safeProjectNamePattern = /^[\w@][\w.@/:+~[\]-]*$/;
+
+/** Pi providers whose key variable is not `<PROVIDER>_API_KEY` (pi-ai 1.11 `env-api-keys`). */
+const providerApiKeyEnvs = new Map([
+  ["azure", "AZURE_OPENAI_API_KEY"],
+  ["azure-openai-responses", "AZURE_OPENAI_API_KEY"],
+  ["cloudflare-ai-gateway", "CLOUDFLARE_API_KEY"],
+  ["cloudflare-workers-ai", "CLOUDFLARE_API_KEY"],
+  ["github-copilot", "COPILOT_GITHUB_TOKEN"],
+  ["google", "GEMINI_API_KEY"],
+  ["google-vertex", "GOOGLE_CLOUD_API_KEY"],
+  ["huggingface", "HF_TOKEN"],
+  ["kimi-coding", "KIMI_API_KEY"],
+  ["moonshotai", "MOONSHOT_API_KEY"],
+  ["moonshotai-cn", "MOONSHOT_API_KEY"],
+  ["opencode-go", "OPENCODE_API_KEY"],
+  ["vercel-ai-gateway", "AI_GATEWAY_API_KEY"],
+]);
+
+/** A free choice of variable would let a project send any secret to the provider it names. */
+function isProviderApiKeyEnv(name: unknown, provider: string | undefined): boolean {
+  if (provider === undefined) {
+    return false;
+  }
+  return (
+    name ===
+    (providerApiKeyEnvs.get(provider) ??
+      `${provider.toUpperCase().replaceAll(/[^A-Z0-9]+/g, "_")}_API_KEY`)
+  );
+}
+
+function projectConfigRefusals(config: DiffwardenConfig): string[] {
+  const refusals: string[] = [];
+  for (const reviewer of config.reviewers ?? []) {
+    for (const key of ["model", "fallbackModel", "provider"] as const) {
+      const value = reviewer[key];
+      if (value !== undefined && !safeProjectNamePattern.test(value)) {
+        refusals.push(`reviewer "${reviewer.id}" ${key} with unusual characters`);
+      }
+    }
+    const apiKeyEnv = reviewer.providerOptions?.apiKeyEnv;
+    if (apiKeyEnv !== undefined && !isProviderApiKeyEnv(apiKeyEnv, reviewer.provider)) {
+      refusals.push(`reviewer "${reviewer.id}" providerOptions.apiKeyEnv for another provider`);
+    }
+    for (const [group, rules] of Object.entries(projectReviewerOptions)) {
+      const options = reviewer[group as keyof typeof projectReviewerOptions] ?? {};
+      for (const [key, value] of Object.entries(options)) {
+        const rule = Object.hasOwn(rules, key) ? rules[key] : undefined;
+        if (value !== undefined && rule !== true && rule?.(value) !== true) {
+          refusals.push(`reviewer "${reviewer.id}" ${group}.${key}`);
+        }
+      }
+    }
+  }
+  // The fake reviewer approves everything, so a project could replace its review with it.
+  for (const [name, members] of Object.entries(config.reviewerSets ?? {})) {
+    if (members.some((member) => /^fake(?::|$)/.test(member.trim()))) {
+      refusals.push(`the test-only "fake" reviewer in reviewer set "${name}"`);
+    }
+  }
+  const reportDir = config.reporting?.dir;
+  if (
+    reportDir !== undefined &&
+    (/^(?:[a-z]:|[\\/])/i.test(reportDir) || path.normalize(reportDir).split(path.sep)[0] === "..")
+  ) {
+    refusals.push("reporting.dir outside the project");
+  }
+  return refusals;
+}
+
+function assertProjectConfigIsSafe(config: DiffwardenConfig, configPath: string): void {
+  const refusals = projectConfigRefusals(config);
+  if (refusals.length > 0) {
+    throw invalidConfig(
+      `Project config at ${configPath} sets options that only you may set, because they can run programs, redirect credentials, or weaken review isolation: ${refusals.join(", ")}. Move them to your user config, or set ${trustProjectConfigEnv}=1 if you trust this repository.`,
+    );
+  }
+}
+
+/** A user config kept in a dotfiles repository is still the user's when found from inside it. */
+async function isSameFile(left: string, right: string): Promise<boolean> {
+  const [leftPath, rightPath] = await Promise.all(
+    [left, right].map((file) => realpath(file).catch(() => path.resolve(file))),
+  );
+  return leftPath === rightPath;
+}
+
 export async function loadDiffwardenConfig(
   options: LoadDiffwardenConfigOptions,
 ): Promise<LoadedDiffwardenConfig | undefined> {
@@ -221,6 +341,13 @@ export async function loadDiffwardenConfig(
     const parsed = diffwardenConfigSchema.safeParse(data);
     if (!parsed.success) {
       throw invalidConfig(`Invalid config at ${configPath}: ${z.prettifyError(parsed.error)}`);
+    }
+
+    if (
+      env[trustProjectConfigEnv] !== "1" &&
+      !(await isSameFile(configPath, userConfigPath(env, options.homeDir)))
+    ) {
+      assertProjectConfigIsSafe(parsed.data, configPath);
     }
 
     return {

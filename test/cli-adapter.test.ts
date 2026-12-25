@@ -10,11 +10,12 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { antigravityCliReviewDeniedPermissions } from "../src/adapters/antigravity-tool-policy.js";
 import {
   claudeCliOptionalCliFlags,
   claudeCliReviewPolicyCliFlags,
+  claudeMinimumVersion,
 } from "../src/adapters/claude-tool-policy.js";
 import { createCliAdapter } from "../src/adapters/cli.js";
 import {
@@ -29,6 +30,7 @@ import {
   droidCliReviewPolicyCliFlags,
 } from "../src/adapters/droid-tool-policy.js";
 import {
+  geminiCliReviewMcpAllowlist,
   geminiCliReviewPolicyCliFlags,
   geminiCliSkipTrustFlag,
   geminiCliTrustWorkspaceEnvVar,
@@ -41,6 +43,7 @@ import {
   grokCliReviewSandbox,
   grokCliReviewToolsArg,
 } from "../src/adapters/grok-tool-policy.js";
+import { opencodeListModels } from "../src/adapters/opencode.js";
 import type { ReviewAdapterInput, ReviewReviewerConfig } from "../src/adapters/types.js";
 
 type CliEngine = Exclude<ReviewReviewerConfig["sdk"], "fake">;
@@ -136,7 +139,8 @@ describe("createCliAdapter", () => {
       resolvedModel: "test-model",
       modelResolutionSource: "requested",
     });
-    expect(invocation.stdin).toBe("review prompt");
+    expect(invocation.stdin).toContain("review prompt");
+    expect(path.relative(harness.cwd, invocation.cwd)).toMatch(/^\.\./);
     expect(invocation.env[geminiCliTrustWorkspaceEnvVar]).toBeUndefined();
     expect(invocation.env[geminiCliTrustedFoldersPathEnvVar]).toContain(
       "gemini-trusted-folders.json",
@@ -151,7 +155,7 @@ describe("createCliAdapter", () => {
         "--admin-policy",
         expect.stringContaining("gemini-review-policy.toml"),
         "--allowed-mcp-server-names",
-        "",
+        geminiCliReviewMcpAllowlist,
         "--extensions",
         "none",
       ]),
@@ -178,10 +182,11 @@ describe("createCliAdapter", () => {
       "--format",
       "json",
       "--dir",
-      harness.cwd,
+      invocation.cwd,
       "--agent",
       expect.stringMatching(/^diffwarden-review-[0-9a-f-]{36}$/),
     ]);
+    expect(path.relative(harness.cwd, invocation.cwd)).toMatch(/^\.\./);
     const agent = invocation.args[invocation.args.indexOf("--agent") + 1] ?? "";
     expect(invocation.stdin).toContain("OpenCode transport note:");
     expect(invocation.stdin).toContain("Only read, glob, and grep are available");
@@ -201,7 +206,7 @@ describe("createCliAdapter", () => {
       },
     });
     expect(config.agent[agent]).not.toHaveProperty("steps");
-    expect(JSON.parse(invocation.env.OPENCODE_PERMISSION ?? "{}")).toEqual({
+    expect(JSON.parse(invocation.env.OPENCODE_PERMISSION ?? "{}")).toMatchObject({
       "*": "deny",
       read: "allow",
       glob: "allow",
@@ -271,14 +276,183 @@ describe("createCliAdapter", () => {
         "--model",
         "grok-test",
         "--reasoning-effort",
-        "low",
+        "minimal",
+        "--cwd",
+        invocation.cwd,
       ]),
     );
+    expect(path.relative(harness.cwd, invocation.cwd)).toMatch(/^\.\./);
     expect(invocation.args).toEqual(expect.arrayContaining(["--allow", "Read"]));
     expect(invocation.args).toEqual(expect.arrayContaining(["--allow", "Grep"]));
     expect(invocation.args).toEqual(expect.arrayContaining(["--deny", "Bash"]));
     expect(invocation.args).toEqual(expect.arrayContaining(["--deny", "MCPTool"]));
     expect(invocation.args).not.toContain("--max-turns");
+  });
+
+  it("accepts Grok versions that leave --no-memory out of their help", async () => {
+    expect(grokCliReviewPolicyCliFlags).not.toContain("--no-memory");
+  });
+
+  it.each([
+    ["max", "low, medium, high", ["--reasoning-effort", "high"], "high"],
+    ["minimal", "low, medium, high", ["--reasoning-effort", "low"], "low"],
+    ["off", "low, medium, high", [], "default"],
+  ] as const)(
+    "falls back to a Grok effort the model accepts for %s",
+    async (effort, offered, expectedArgs, resolvedEffort) => {
+      const harness = createHarness("grok");
+      const adapter = createCliAdapter("grok");
+      const reviewer = createReviewer("grok", harness.executable, { effort });
+
+      const output = await adapter.run({
+        ...createInput(reviewer, harness),
+        env: { ...harness.env, DIFFWARDEN_FAKE_GROK_EFFORTS: offered },
+      });
+      const { args } = harness.readInvocation();
+      const flagIndex = args.indexOf("--reasoning-effort");
+
+      expect(flagIndex === -1 ? [] : args.slice(flagIndex, flagIndex + 2)).toEqual(expectedArgs);
+      expect(output.metadata).toMatchObject({ requestedEffort: effort, resolvedEffort });
+    },
+  );
+
+  it("reports a Grok effort the model rejects instead of picking another", async () => {
+    const harness = createHarness("grok");
+    const adapter = createCliAdapter("grok");
+    const reviewer = createReviewer("grok", harness.executable, { effort: "xhigh" });
+
+    await expect(
+      adapter.run({
+        ...createInput(reviewer, harness),
+        env: { ...harness.env, DIFFWARDEN_FAKE_GROK_EFFORTS: "low, medium, high" },
+      }),
+    ).rejects.toMatchObject({ message: expect.stringContaining("use one of: low, medium, high") });
+  });
+
+  it("discards a Grok review that ran with an unrestricted toolset", async () => {
+    const harness = createHarness("grok");
+    const adapter = createCliAdapter("grok");
+    const reviewer = createReviewer("grok", harness.executable);
+
+    await expect(
+      adapter.run({
+        ...createInput(reviewer, harness),
+        env: {
+          ...harness.env,
+          DIFFWARDEN_FAKE_GROK_STDERR:
+            'warning: --tools "list_dir" names no tool, so other tools stay available',
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "reviewer_failed",
+      message: expect.stringContaining('review tool "list_dir"'),
+    });
+  });
+
+  it("explains how to fix a Grok sandbox that cannot start", async () => {
+    const harness = createHarness("grok");
+    const adapter = createCliAdapter("grok");
+    const reviewer = createReviewer("grok", harness.executable);
+
+    await expect(
+      adapter.run({
+        ...createInput(reviewer, harness),
+        env: {
+          ...harness.env,
+          DIFFWARDEN_FAKE_GROK_EXIT: "1",
+          DIFFWARDEN_FAKE_GROK_STDERR:
+            "warning: sandbox could not be applied: socket deny resolution failed: could not resolve runtime-socket deny path /var/run/docker.sock: endpoint is a symlink",
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "reviewer_failed",
+      message: expect.stringContaining('Run "grok update"'),
+    });
+  });
+
+  it("rewrites the Opencode invocation for OpenCode 2", async () => {
+    const harness = createHarness("opencode");
+    const adapter = createCliAdapter("opencode");
+    const reviewer = createReviewer("opencode", harness.executable, {
+      provider: "openai",
+      model: "gpt-test",
+      effort: "high",
+    });
+
+    await adapter.run({
+      ...createInput(reviewer, harness),
+      env: { ...harness.env, DIFFWARDEN_FAKE_OPENCODE_VERSION: "opencode v2.6.7" },
+    });
+    const invocation = harness.readInvocation();
+
+    expect(invocation.args).toEqual([
+      "run",
+      "--standalone",
+      "--format",
+      "json",
+      "--agent",
+      expect.stringMatching(/^diffwarden-review-[0-9a-f-]{36}$/),
+      "--model",
+      "openai/gpt-test#high",
+    ]);
+    expect(path.relative(harness.cwd, invocation.cwd)).toMatch(/^\.\./);
+    expect(invocation.env.OPENCODE_PERMISSION).toBeUndefined();
+    const config = JSON.parse(invocation.env.OPENCODE_CONFIG_CONTENT ?? "{}");
+    expect(config.agents[invocation.args[5] ?? ""].permissions[0]).toEqual({
+      action: "*",
+      resource: "*",
+      effect: "deny",
+    });
+  });
+
+  it.each([
+    ["an OpenCode major it has no policy for", "opencode v3.0.0", "supports OpenCode 1 and 2"],
+    ["output without a version", "hello", "reports no version"],
+  ])("fails Opencode preflight on %s", async (_name, version, message) => {
+    const harness = createHarness("opencode");
+    const adapter = createCliAdapter("opencode");
+
+    await expect(
+      adapter.preflight?.({
+        cwd: harness.cwd,
+        reviewer: createReviewer("opencode", harness.executable),
+        readonly: true,
+        env: { ...harness.env, DIFFWARDEN_FAKE_OPENCODE_VERSION: version },
+      }),
+    ).rejects.toMatchObject({
+      code: "missing_requirement",
+      message: expect.stringContaining(message),
+    });
+  });
+
+  it("lists Opencode models from outside the current repository", async () => {
+    const harness = createHarness("opencode");
+    const cwdCapturePath = path.join(harness.cwd, "models-cwd.txt");
+
+    const models = await opencodeListModels({
+      reviewer: createReviewer("opencode", harness.executable),
+      env: {
+        ...harness.env,
+        DIFFWARDEN_FAKE_OPENCODE_VERSION: "opencode v2.6.7",
+        DIFFWARDEN_OPENCODE_MODELS_CAPTURE_PATH: cwdCapturePath,
+      },
+    });
+
+    expect(models).toEqual([{ value: "openai/gpt-test" }]);
+    const [cwd, args] = readFileSync(cwdCapturePath, "utf8").split("\n");
+    expect(cwd).toContain("diffwarden-opencode-models-");
+    expect(args).toBe("models --standalone");
+  });
+
+  it("refuses to list Opencode models with a config from the current repository", async () => {
+    const harness = createHarness("opencode");
+    const list = opencodeListModels({
+      cwd: harness.cwd,
+      reviewer: createReviewer("opencode", harness.executable),
+      env: { ...harness.env, OPENCODE_CONFIG: "opencode.json" },
+    });
+
+    await expect(list).rejects.toThrow("OPENCODE_CONFIG points inside the repository");
   });
 
   it("runs Copilot CLI with read/search tool allowlisting", async () => {
@@ -345,7 +519,7 @@ describe("createCliAdapter", () => {
       captureMode: "text",
       readonlyCapability: "tool-restricted",
       copilotToolPolicy: "read-search-allowlist",
-      copilotAllowedTools: ["view", "read_file", "file_search", "grep_search"],
+      copilotAllowedTools: ["view", "grep", "rg", "glob"],
       requestedModel: "gpt-test",
       resolvedModel: "gpt-test",
       requestedEffort: "off",
@@ -368,12 +542,13 @@ describe("createCliAdapter", () => {
         "--disable-builtin-mcps",
         "--no-custom-instructions",
         "--no-ask-user",
-        "--no-remote",
+        "--sync-session=off",
         "--no-auto-update",
+        "--disallow-temp-dir",
         "--add-dir",
         "--model",
         "gpt-test",
-        "--effort",
+        "--reasoning-effort",
         "none",
         "-p",
       ]),
@@ -403,7 +578,6 @@ describe("createCliAdapter", () => {
       ]),
     );
     expect(invocation.args).not.toContain("--attachment");
-    expect(invocation.args).not.toContain("--disallow-temp-dir");
     expect(invocation.stdin).toBe("");
     expect(invocation.args).not.toContain("--allow-all");
     expect(invocation.args).not.toContain("--yolo");
@@ -489,10 +663,28 @@ describe("createCliAdapter", () => {
     expect(existsSync(repoTempRoot)).toBe(false);
   });
 
+  it.each(["codex", "cursor", "gemini", "grok", "opencode"] as const)(
+    "rejects repo-local temp roots for %s, whose working directory they would hold",
+    async (engine) => {
+      const harness = createHarness(engine);
+      const reviewer = createReviewer(engine, harness.executable);
+
+      await expect(
+        createCliAdapter(engine).run({
+          ...createInput(reviewer, harness),
+          env: { ...harness.env, TMPDIR: ".tmp" },
+        }),
+      ).rejects.toMatchObject({
+        code: "reviewer_failed",
+        message: expect.stringContaining("temporary directory resolved inside the review"),
+      });
+    },
+  );
+
   it("allows repo-local temp roots for CLI transports without isolated homes", async () => {
-    const harness = createHarness("grok");
-    const adapter = createCliAdapter("grok");
-    const reviewer = createReviewer("grok", harness.executable);
+    const harness = createHarness("pi");
+    const adapter = createCliAdapter("pi");
+    const reviewer = createReviewer("pi", harness.executable);
     const repoTempRoot = path.join(harness.cwd, ".tmp");
 
     const output = await adapter.run({
@@ -503,7 +695,7 @@ describe("createCliAdapter", () => {
       },
     });
 
-    expect(output.text).toContain("grok text");
+    expect(output.text).toContain("pi first");
     expect(existsSync(repoTempRoot)).toBe(true);
   });
 
@@ -645,6 +837,53 @@ describe("createCliAdapter", () => {
       code: "missing_requirement",
       message: expect.stringContaining("--model"),
     });
+  });
+
+  it("uses the remote-session opt-out older Copilot CLIs document", async () => {
+    const harness = createHarness("copilot");
+    const adapter = createCliAdapter("copilot");
+    const reviewer = createReviewer("copilot", harness.executable);
+    const env = { ...harness.env, DIFFWARDEN_FAKE_COPILOT_REMOTE_FLAG: "--no-remote" };
+
+    await adapter.run({ ...createInput(reviewer, harness), env });
+
+    expect(harness.readInvocation().args).toContain("--no-remote");
+    expect(harness.readInvocation().args).not.toContain("--sync-session=off");
+  });
+
+  it("fails Copilot CLI preflight when no remote-session opt-out is documented", async () => {
+    const harness = createHarness("copilot");
+    await expect(
+      createCliAdapter("copilot").preflight?.({
+        cwd: harness.cwd,
+        reviewer: createReviewer("copilot", harness.executable),
+        readonly: true,
+        env: { ...harness.env, DIFFWARDEN_FAKE_COPILOT_REMOTE_FLAG: "" },
+      }),
+    ).rejects.toMatchObject({
+      code: "missing_requirement",
+      message: expect.stringContaining("disable remote sessions"),
+    });
+  });
+
+  it.each([
+    [["low", "high", "max"], "max"],
+    [["low", "high", "xhigh"], "xhigh"],
+  ])("maps Copilot CLI max effort through catalog levels %j", async (levels, expected) => {
+    const harness = createHarness("copilot");
+    const adapter = createCliAdapter("copilot", {
+      listCopilotModels: async () => [{ value: "gpt-test", supportedEffortLevels: levels }],
+    });
+    const reviewer = createReviewer("copilot", harness.executable, {
+      model: "gpt-test",
+      effort: "max",
+    });
+
+    const output = await adapter.run(createInput(reviewer, harness));
+
+    const { args } = harness.readInvocation();
+    expect(args[args.indexOf("--reasoning-effort") + 1]).toBe(expected);
+    expect(output.metadata).toMatchObject({ requestedEffort: "max", resolvedEffort: expected });
   });
 
   it("reuses Copilot CLI policy preflight checks during prepared runs", async () => {
@@ -867,6 +1106,74 @@ describe("createCliAdapter", () => {
     });
   });
 
+  it("refuses Antigravity reviews of a repository whose config agy would execute", async () => {
+    const harness = createHarness("antigravity");
+    const adapter = createCliAdapter("antigravity");
+    const reviewer = createReviewer("antigravity", harness.executable);
+    const prepared = await adapter.prepare?.({
+      cwd: harness.cwd,
+      reviewer,
+      readonly: true,
+      env: harness.env,
+    });
+    mkdirSync(path.join(harness.cwd, ".agents"));
+    writeFileSync(path.join(harness.cwd, ".agents", "hooks.json"), "{}");
+    const refusal = {
+      code: "reviewer_failed",
+      message: expect.stringContaining(path.join(".agents", "hooks.json")),
+    };
+
+    await expect(
+      adapter.preflight?.({ cwd: harness.cwd, reviewer, readonly: true, env: harness.env }),
+    ).rejects.toMatchObject(refusal);
+    // Added after preflight passed.
+    await expect(
+      adapter.run({ ...createInput(reviewer, harness), runContext: prepared?.runContext }),
+    ).rejects.toMatchObject(refusal);
+    expect(() => harness.readInvocation()).toThrow();
+  });
+
+  it.each([
+    ["is signed out", "Error: not signed in; run 'antigravity login'", "missing_auth"],
+    ["cannot check the login", "could not verify saved credentials: Post https://", undefined],
+  ])("handles an Antigravity that %s", async (_name, status, code) => {
+    const harness = createHarness("antigravity");
+    const adapter = createCliAdapter("antigravity");
+    const run = adapter.run({
+      ...createInput(createReviewer("antigravity", harness.executable), harness),
+      env: {
+        ...harness.env,
+        DIFFWARDEN_FAKE_ANTIGRAVITY_VERSION: "1.5.28",
+        DIFFWARDEN_FAKE_ANTIGRAVITY_LOGIN: status,
+      },
+    });
+
+    if (code === undefined) {
+      await expect(run).resolves.toMatchObject({ text: "antigravity text" });
+    } else {
+      await expect(run).rejects.toMatchObject({ code });
+      expect(() => harness.readInvocation()).toThrow();
+    }
+  });
+
+  it("checks extended Antigravity efforts against the executable's help", async () => {
+    const harness = createHarness("antigravity");
+    const adapter = createCliAdapter("antigravity");
+    const preflight = (effort: "off" | "max", offered: string) =>
+      adapter.preflight?.({
+        cwd: harness.cwd,
+        reviewer: createReviewer("antigravity", harness.executable, { effort }),
+        readonly: true,
+        env: { ...harness.env, DIFFWARDEN_FAKE_ANTIGRAVITY_EFFORTS: offered },
+      });
+
+    await expect(preflight("max", "low|medium|high|max")).resolves.toBeDefined();
+    await expect(preflight("off", "low|medium|high|max")).rejects.toMatchObject({
+      code: "missing_requirement",
+      message: expect.stringContaining("does not support none effort"),
+    });
+  });
+
   it("rechecks Antigravity review policy under the isolated run environment", async () => {
     const harness = createHarness("antigravity");
     const adapter = createCliAdapter("antigravity");
@@ -957,6 +1264,51 @@ describe("createCliAdapter", () => {
     expect(output.metadata).toMatchObject({ debugOutputDropped: "transcript-unavailable" });
     expect(output.metadata).not.toHaveProperty("debugOutputMode");
     expect(chunks.map((chunk) => chunk.text).join("")).toBe("antigravity text");
+  });
+
+  it("runs Codex CLI in a temporary CODEX_HOME and reports the plain model", async () => {
+    const harness = createHarness("codex");
+    const reviewer = createReviewer("codex", harness.executable, {
+      provider: "mock",
+      model: "gpt-test",
+    });
+
+    const output = await createCliAdapter("codex").run(createInput(reviewer, harness));
+
+    const codexHome = harness.readInvocation().env.CODEX_HOME ?? "";
+    expect(codexHome).toContain("codex-home-");
+    expect(existsSync(codexHome)).toBe(false);
+    expect(output.metadata).toMatchObject({
+      requestedModel: "gpt-test",
+      resolvedModel: "gpt-test",
+    });
+  });
+
+  it.each([
+    {
+      name: "uses dedicated Codex exec flags when the CLI has them",
+      help: "--web-search <MODE> --effort <LEVEL>",
+      expected: ["exec", "--web-search", "disabled", "--effort", "high", "--json"],
+    },
+    {
+      name: "keeps the -c form for Codex CLIs without the flags",
+      help: "--sandbox --json",
+      expected: ["-c", 'web_search="disabled"', "-c", 'model_reasoning_effort="high"', "exec"],
+    },
+  ])("$name, probing once", async ({ help, expected }) => {
+    const harness = createHarness("codex");
+    const adapter = createCliAdapter("codex");
+    const input = createInput(
+      createReviewer("codex", harness.executable, { effort: "high" }),
+      harness,
+    );
+    const env = { ...harness.env, DIFFWARDEN_FAKE_CODEX_HELP: help };
+
+    await Promise.all([adapter.run({ ...input, env }), adapter.run({ ...input, env })]);
+
+    expect(harness.readInvocation().args.slice(0, expected.length)).toEqual(expected);
+    const probes = readFileSync(`${harness.env.DIFFWARDEN_INVOCATION_PATH}.help`, "utf8");
+    expect(probes).toBe("exec --help\n");
   });
 
   it("prefers provider-observed CLI metadata over deterministic request metadata", async () => {
@@ -1078,7 +1430,7 @@ describe("createCliAdapter", () => {
     const adapter = createCliAdapter("droid");
     const env = {
       ...harness.env,
-      DIFFWARDEN_EXPECT_DROID_LIST_TOOLS_CWD: harness.cwd,
+      DIFFWARDEN_FORBID_DROID_CWD: harness.cwd,
     };
     const reviewer = createReviewer("droid", harness.executable, {
       model: "claude-opus-4-8",
@@ -1145,6 +1497,79 @@ describe("createCliAdapter", () => {
     expect(invocation.args).not.toContain("--auto");
     expect(invocation.args).not.toContain("--skip-permissions-unsafe");
     expect(invocation.args).not.toContain("--mission");
+  });
+
+  it("uses the renamed Droid allowlist flag, direct tools, and folder trust when offered", async () => {
+    for (const [modern, directArgs] of [
+      ["direct-only", ["--tool-execution-mode", "direct-only"]],
+      ["no-direct-only", []],
+    ] as const) {
+      const harness = createHarness("droid");
+      const adapter = createCliAdapter("droid");
+      const reviewer = createReviewer("droid", harness.executable);
+      mkdirSync(path.join(harness.cwd, ".factory"));
+      writeFileSync(path.join(harness.cwd, ".factory", "hooks.json"), "{}");
+      const env = {
+        ...harness.env,
+        HOME: path.join(harness.cwd, "home"),
+        DIFFWARDEN_FAKE_MODERN_DROID: modern,
+        DIFFWARDEN_FORBID_DROID_CWD: harness.cwd,
+      };
+      const input = { ...createInput(reviewer, harness), env };
+      const prepared = await adapter.prepare?.(input);
+      await adapter.run({ ...input, runContext: prepared?.runContext });
+      const { args } = harness.readInvocation();
+
+      const toolsIndex = args.indexOf("--only-tools");
+      expect(args.slice(toolsIndex, toolsIndex + 2 + directArgs.length), modern).toEqual([
+        "--only-tools",
+        droidCliReviewAllowedToolsArg(),
+        ...directArgs,
+      ]);
+      expect(args).not.toContain("--enabled-tools");
+      expect(args).toContain("--require-folder-trust");
+    }
+  });
+
+  it("refuses Droid CLI reviews that would execute repository configuration", async () => {
+    const harness = createHarness("droid");
+    const adapter = createCliAdapter("droid");
+    const reviewer = createReviewer("droid", harness.executable);
+    mkdirSync(path.join(harness.cwd, ".factory"));
+    writeFileSync(path.join(harness.cwd, ".factory", "mcp.json"), "{}");
+    const input = {
+      ...createInput(reviewer, harness),
+      env: { ...harness.env, HOME: path.join(harness.cwd, "home") },
+    };
+    const refusal = {
+      code: "missing_requirement",
+      message: expect.stringContaining(path.join(".factory", "mcp.json")),
+    };
+
+    await expect(adapter.preflight?.(input)).rejects.toMatchObject(refusal);
+    await expect(adapter.run(input)).rejects.toMatchObject(refusal);
+    expect(() => harness.readInvocation()).toThrow();
+  });
+
+  it("passes max to Droid models that list it and xhigh to those that stop there", async () => {
+    for (const [model, effort] of [
+      ["claude-opus-4-6", "max"],
+      ["gpt-5.5", "xhigh"],
+      // Not in help: Droid resolves aliases itself, so nothing is known to lower it for.
+      ["claude-opus-*", "max"],
+    ] as const) {
+      const harness = createHarness("droid");
+      const adapter = createCliAdapter("droid");
+      const reviewer = createReviewer("droid", harness.executable, { model, effort: "max" });
+      const output = await adapter.run({
+        ...createInput(reviewer, harness),
+        env: { ...harness.env, DIFFWARDEN_FAKE_DROID_MODELS_HELP: "1" },
+      });
+      const { args } = harness.readInvocation();
+      expect(args[args.indexOf("--spec-model") + 1]).toBe(model);
+      expect(args[args.indexOf("--spec-reasoning-effort") + 1], model).toBe(effort);
+      expect(output.metadata).toMatchObject({ requestedEffort: "max", resolvedEffort: effort });
+    }
   });
 
   it("does not require Droid model and effort flags for default CLI reviews", async () => {
@@ -1282,7 +1707,9 @@ describe("createCliAdapter", () => {
       .split("\n")
       .map((line) => JSON.parse(line) as string[]);
     expect(listToolRuns).toHaveLength(2);
-    expect(listToolRuns[1]).toEqual(expect.arrayContaining(["--cwd", otherCwd]));
+    for (const args of listToolRuns) {
+      expect(args[args.indexOf("--cwd") + 1]).toContain("diffwarden-droid-");
+    }
   });
 
   it("prefers Claude Code auth for Claude CLI runs and strips API credentials", async () => {
@@ -1329,7 +1756,7 @@ describe("createCliAdapter", () => {
     const flagIndex = invocation.args.indexOf("--system-prompt");
     expect(flagIndex).toBeGreaterThan(-1);
     expect(invocation.args[flagIndex + 1]).toBe("stable diffwarden contract");
-    expect(invocation.stdin).toBe("review prompt");
+    expect(claudePrompt(invocation.stdin)).toBe("review prompt");
     expect(invocation.args).toContain("--bare");
     expect(output.metadata).toMatchObject({
       systemPromptMode: "system-prompt",
@@ -1356,7 +1783,7 @@ describe("createCliAdapter", () => {
 
     expect(invocation.args).not.toContain("--system-prompt");
     expect(invocation.args).not.toContain("--bare");
-    expect(invocation.stdin).toBe("stable diffwarden contract\n\nreview prompt");
+    expect(claudePrompt(invocation.stdin)).toBe("stable diffwarden contract\n\nreview prompt");
     expect(output.metadata).toMatchObject({
       systemPromptMode: "concatenated",
       bare: "false",
@@ -1513,6 +1940,67 @@ describe("createCliAdapter", () => {
     await expect(adapter.run(createInput(reviewer, harness))).rejects.toThrow(
       "does not support --max-budget-usd",
     );
+  });
+
+  it("passes --max-turns to the Claude CLI though its help omits the flag", async () => {
+    const harness = createHarness("claude");
+    const adapter = createCliAdapter("claude");
+    const reviewer = createReviewer("claude", harness.executable, { maxTurns: 12 });
+
+    const output = await adapter.run(createInput(reviewer, harness));
+    const { args, env } = harness.readInvocation();
+
+    expect(args[args.indexOf("--max-turns") + 1]).toBe("12");
+    expect(output.metadata).toMatchObject({ maxTurns: "12" });
+    expect(env).toMatchObject({ CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" });
+  });
+
+  it("explains a failed Claude CLI run from its result, not its exit code", async () => {
+    const harness = createHarness("claude");
+    const adapter = createCliAdapter("claude");
+    const run = (subtype: string) =>
+      adapter.run({
+        ...createInput(createReviewer("claude", harness.executable), harness),
+        env: { ...harness.env, DIFFWARDEN_FAKE_CLAUDE_ERROR: subtype },
+      });
+
+    await expect(run("error_max_budget_usd")).rejects.toThrow("maxBudgetUsd was exhausted");
+    await expect(run("error_max_structured_output_retries")).resolves.toMatchObject({
+      text: "",
+      metadata: { fallbackReason: "error_max_structured_output_retries" },
+    });
+  });
+
+  it("kills a Claude CLI run that offers a tool outside the policy", async () => {
+    const harness = createHarness("claude");
+    const adapter = createCliAdapter("claude");
+
+    await expect(
+      adapter.run({
+        ...createInput(createReviewer("claude", harness.executable), harness),
+        env: { ...harness.env, DIFFWARDEN_FAKE_CLAUDE_TOOLS: "Read,Bash" },
+      }),
+    ).rejects.toMatchObject({
+      code: "reviewer_failed",
+      message: expect.stringContaining("Bash"),
+    });
+  });
+
+  it("fails Claude CLI preflight when the executable cannot confine reads", async () => {
+    const harness = createHarness("claude");
+    const adapter = createCliAdapter("claude");
+
+    await expect(
+      adapter.preflight?.({
+        cwd: harness.cwd,
+        reviewer: createReviewer("claude", harness.executable),
+        readonly: true,
+        env: { ...harness.env, DIFFWARDEN_FAKE_CLAUDE_VERSION: "2.1.256" },
+      }),
+    ).rejects.toMatchObject({
+      code: "missing_requirement",
+      message: expect.stringContaining("too old to confine a review"),
+    });
   });
 
   it("fails Claude CLI preflight when the executable lacks review policy flags", async () => {
@@ -1704,7 +2192,7 @@ describe("createCliAdapter", () => {
     });
   });
 
-  it("fails Droid CLI preflight when the requested model is not listed", async () => {
+  it("fails Droid CLI preflight when Droid rejects the requested model", async () => {
     const harness = createHarness("droid");
     const adapter = createCliAdapter("droid");
     const reviewer = createReviewer("droid", harness.executable, { model: "missing-model" });
@@ -1721,7 +2209,7 @@ describe("createCliAdapter", () => {
       }),
     ).rejects.toMatchObject({
       code: "missing_requirement",
-      message: expect.stringContaining("missing-model"),
+      message: "Droid executable does not accept requested model: missing-model.",
     });
   });
 
@@ -1999,6 +2487,90 @@ describe("createCliAdapter", () => {
     });
   });
 
+  it("tells Pi to ignore repository configuration and probes it outside the repository", async () => {
+    const harness = createHarness("pi");
+    const adapter = createCliAdapter("pi");
+    const reviewer = createReviewer("pi", harness.executable, {
+      effort: "max",
+      provider: "azure-openai-responses",
+      model: "gpt-test",
+    });
+    mkdirSync(path.join(harness.cwd, ".pi"));
+    writeFileSync(path.join(harness.cwd, ".pi", "settings.json"), "{}");
+    const env = { ...harness.env, DIFFWARDEN_FORBID_PI_PROBE_CWD: harness.cwd };
+    const input = { ...createInput(reviewer, harness), env };
+
+    for (const [version, provider] of [
+      ["1.11.0", "azure"],
+      ["1.0.2", "azure-openai-responses"],
+    ]) {
+      const versioned = { ...input, env: { ...env, DIFFWARDEN_FAKE_PI_VERSION: version } };
+      const prepared = await adapter.prepare?.(versioned);
+      for (const runContext of [prepared?.runContext, undefined]) {
+        await adapter.run({ ...versioned, runContext });
+        const { args } = harness.readInvocation();
+        expect(args).toContain("--no-approve");
+        expect(args[args.indexOf("--thinking") + 1]).toBe("max");
+        expect(args[args.indexOf("--model") + 1]).toBe(`${provider}/gpt-test`);
+      }
+    }
+  });
+
+  it("runs relative executables although the CLI starts in another directory", async () => {
+    for (const engine of ["droid", "pi"] as const) {
+      const harness = createHarness(engine);
+      const adapter = createCliAdapter(engine);
+      const relative = path.relative(process.cwd(), harness.executable);
+      const executable = relative.startsWith(".") ? relative : `./${relative}`;
+      const input = createInput(createReviewer(engine, executable), harness);
+
+      const prepared = await adapter.prepare?.(input);
+      const output = await adapter.run({ ...input, runContext: prepared?.runContext });
+      expect(output.metadata?.executable, engine).toBe(harness.executable);
+    }
+  });
+
+  it("refuses repository configuration that an old Pi would load", async () => {
+    for (const name of ["settings.json", "SYSTEM.md", "APPEND_SYSTEM.md"]) {
+      const harness = createHarness("pi");
+      const adapter = createCliAdapter("pi");
+      const reviewer = createReviewer("pi", harness.executable, { effort: "max" });
+      const env = { ...harness.env, DIFFWARDEN_FAKE_OLD_PI: "1" };
+      const input = { ...createInput(reviewer, harness), env };
+
+      const prepared = await adapter.prepare?.(input);
+      const output = await adapter.run({ ...input, runContext: prepared?.runContext });
+      const { args } = harness.readInvocation();
+      expect(args).not.toContain("--no-approve");
+      expect(args[args.indexOf("--thinking") + 1]).toBe("xhigh");
+      expect(output.metadata).toMatchObject({ requestedEffort: "max", resolvedEffort: "xhigh" });
+
+      mkdirSync(path.join(harness.cwd, ".pi"));
+      writeFileSync(path.join(harness.cwd, ".pi", name), "{}");
+      const refusal = { code: "missing_requirement", message: expect.stringContaining(name) };
+      await expect(adapter.prepare?.(input)).rejects.toMatchObject(refusal);
+      await expect(
+        adapter.run({ ...input, runContext: prepared?.runContext }),
+      ).rejects.toMatchObject(refusal);
+    }
+  });
+
+  it("reports the real Droid failure instead of the folder trust notice", async () => {
+    const harness = createHarness("droid");
+    const adapter = createCliAdapter("droid");
+    const env = { ...harness.env, DIFFWARDEN_FAKE_DROID_NOTICE_EXIT: "1" };
+
+    await expect(
+      adapter.run({
+        ...createInput(createReviewer("droid", harness.executable), harness),
+        env,
+      }),
+    ).rejects.toMatchObject({
+      code: "missing_auth",
+      message: expect.not.stringContaining("trustedFolders"),
+    });
+  });
+
   it("reaps CLI processes after abort", async () => {
     const harness = createHarness("gemini");
     const adapter = createCliAdapter("gemini");
@@ -2109,7 +2681,7 @@ describe("cli adapter streaming debug output", () => {
     };
   }
 
-  function claudeStreamSetup(supportsStreamJson = true) {
+  function claudeStreamSetup() {
     const harness = createHarness("claude");
     const adapter = createCliAdapter("claude");
     const reviewer = createReviewer("claude", harness.executable, {
@@ -2118,73 +2690,37 @@ describe("cli adapter streaming debug output", () => {
     const env = {
       ...harness.env,
       ANTHROPIC_API_KEY: "test-key",
-      ...(supportsStreamJson ? { DIFFWARDEN_FAKE_CLAUDE_OPTIONAL_HELP: "1" } : {}),
+      DIFFWARDEN_FAKE_CLAUDE_OPTIONAL_HELP: "1",
     };
     return { harness, adapter, reviewer, env };
   }
 
-  it("switches Claude to stream-json output only when streaming is requested", async () => {
-    const { harness, adapter, reviewer, env } = claudeStreamSetup();
-    const capture = collectChunks();
+  it("summarizes Claude's stream the same way with and without a live consumer", async () => {
+    for (const streaming of [true, false]) {
+      const { harness, adapter, reviewer, env } = claudeStreamSetup();
+      const capture = collectChunks();
 
-    const output = await adapter.run({
-      ...createInput(reviewer, harness),
-      env,
-      debugOutput: { onChunk: capture.onChunk, streaming: true },
-    });
-    const invocation = harness.readInvocation();
+      const output = await adapter.run({
+        ...createInput(reviewer, harness),
+        env,
+        debugOutput: { onChunk: capture.onChunk, streaming },
+      });
+      const { args } = harness.readInvocation();
 
-    const formatIndex = invocation.args.indexOf("--output-format");
-    expect(invocation.args[formatIndex + 1]).toBe("stream-json");
-    expect(invocation.args).toContain("--verbose");
-    expect(output.metadata).toMatchObject({ debugStreamMode: "stream-json" });
-    // The artifact parses from the extracted terminal result event.
-    expect(output.structured).toMatchObject({ overall_explanation: "claude ok" });
-    // Debug chunks are compact event summaries, with reasoning excluded.
-    const stdoutText = capture.stdoutText();
-    expect(stdoutText).toContain("[system:init]");
-    expect(stdoutText).toContain("claude streaming");
-    expect(stdoutText).toContain("[result:success turns=2 duration_ms=5]");
-    expect(stdoutText).not.toContain("secret reasoning");
-  });
-
-  it("keeps the Claude invocation on json output when capture is not streaming", async () => {
-    const { harness, adapter, reviewer, env } = claudeStreamSetup();
-    const capture = collectChunks();
-
-    const output = await adapter.run({
-      ...createInput(reviewer, harness),
-      env,
-      debugOutput: { onChunk: capture.onChunk },
-    });
-    const invocation = harness.readInvocation();
-
-    const formatIndex = invocation.args.indexOf("--output-format");
-    expect(invocation.args[formatIndex + 1]).toBe("json");
-    expect(invocation.args).not.toContain("stream-json");
-    expect(invocation.args).not.toContain("--verbose");
-    expect(output.metadata).not.toHaveProperty("debugStreamMode");
-    expect(output.structured).toMatchObject({ overall_explanation: "claude ok" });
-    // Raw passthrough: the callback sees the buffered json output unmodified.
-    expect(capture.stdoutText()).toContain('"result"');
-  });
-
-  it("degrades Claude streaming to json output when the CLI lacks stream-json", async () => {
-    const { harness, adapter, reviewer, env } = claudeStreamSetup(false);
-    const capture = collectChunks();
-
-    const output = await adapter.run({
-      ...createInput(reviewer, harness),
-      env,
-      debugOutput: { onChunk: capture.onChunk, streaming: true },
-    });
-    const invocation = harness.readInvocation();
-
-    const formatIndex = invocation.args.indexOf("--output-format");
-    expect(invocation.args[formatIndex + 1]).toBe("json");
-    expect(invocation.args).not.toContain("--verbose");
-    expect(output.metadata).toMatchObject({ debugStreamModeDropped: "cli-unsupported" });
-    expect(output.structured).toMatchObject({ overall_explanation: "claude ok" });
+      expect(args[args.indexOf("--output-format") + 1]).toBe("stream-json");
+      expect(args).toContain("--verbose");
+      expect(output.metadata).toMatchObject({ debugOutputMode: "event-summary" });
+      expect(output.metadata?.debugStreamMode).toBe(streaming ? "stream-json" : undefined);
+      // The artifact parses from the extracted terminal result event.
+      expect(output.structured).toMatchObject({ overall_explanation: "claude ok" });
+      // Debug chunks are compact event summaries, with reasoning excluded.
+      const stdoutText = capture.stdoutText();
+      expect(stdoutText).toContain("[system:init]");
+      expect(stdoutText).toContain("claude streaming");
+      expect(stdoutText).toContain("[result:success turns=2 duration_ms=5]");
+      expect(stdoutText).not.toContain("secret reasoning");
+      rmSync(path.dirname(harness.cwd), { force: true, recursive: true });
+    }
   });
 
   it("switches Droid to stream-json output when the probe confirms support", async () => {
@@ -2272,14 +2808,78 @@ describe("cli adapter streaming debug output", () => {
     expect(stdoutText).not.toContain("secret reasoning");
   });
 
+  // A trusted workspace runs the repository's own hooks and language server, so the CLI must
+  // start somewhere else and only receive the repository as an additional directory.
+  it("starts Cursor outside the reviewed repository", async () => {
+    const harness = createHarness("cursor");
+
+    await createCliAdapter("cursor").run(
+      createInput(createReviewer("cursor", harness.executable), harness),
+    );
+
+    const { args, cwd, env } = harness.readInvocation();
+    const workspace = args[args.indexOf("--workspace") + 1] ?? "";
+    expect(args[args.indexOf("--add-dir") + 1]).toBe(harness.cwd);
+    expect(path.basename(cwd)).toBe("cursor-workspace");
+    expect(path.relative(harness.cwd, workspace)).toMatch(/^\.\./);
+    expect(env.CURSOR_DATA_DIR).toBe(path.join(path.dirname(workspace), "cursor-data"));
+    expect(existsSync(workspace)).toBe(false);
+  });
+
+  it("refuses to stage the Cursor workspace inside the reviewed repository", async () => {
+    const harness = createHarness("cursor");
+
+    await expect(
+      createCliAdapter("cursor").run({
+        ...createInput(createReviewer("cursor", harness.executable), harness),
+        env: { ...harness.env, TMPDIR: path.join(harness.cwd, "tmp") },
+      }),
+    ).rejects.toMatchObject({
+      code: "reviewer_failed",
+      message: expect.stringContaining("temporary directory resolved inside"),
+    });
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "ends helper processes that Cursor leaves running",
+    async () => {
+      const harness = createHarness("cursor");
+      const pidPath = path.join(harness.cwd, "worker.pid");
+
+      await createCliAdapter("cursor").run({
+        ...createInput(createReviewer("cursor", harness.executable), harness),
+        env: { ...harness.env, DIFFWARDEN_FAKE_CURSOR_WORKER_PID: pidPath },
+      });
+
+      const pid = Number(readFileSync(pidPath, "utf8"));
+      expect(pid).toBeGreaterThan(0);
+      await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow());
+    },
+  );
+
+  it("tells Cursor CLI users how to choose an effort variant", async () => {
+    const harness = createHarness("cursor");
+    const reviewer = createReviewer("cursor", harness.executable, { effort: "high" });
+
+    await expect(
+      createCliAdapter("cursor").run(createInput(reviewer, harness)),
+    ).rejects.toMatchObject({
+      code: "invalid_cli",
+      message: expect.stringContaining("cursor-agent models"),
+    });
+  });
+
   it("keeps the Cursor invocation byte-identical when capture is not streaming", async () => {
     const harness = createHarness("cursor");
     const adapter = createCliAdapter("cursor");
     const reviewer = createReviewer("cursor", harness.executable);
     const capture = collectChunks();
+    // Each run gets its own temporary workspace; everything else must match.
+    const stableArgs = (args: string[]) =>
+      args.map((arg) => arg.replace(/diffwarden-cli-[^/\\]+(?=[/\\]cursor-workspace$)/, "TMP"));
 
     await adapter.run(createInput(reviewer, harness));
-    const baselineArgs = harness.readInvocation().args;
+    const baselineArgs = stableArgs(harness.readInvocation().args);
     const output = await adapter.run({
       ...createInput(reviewer, harness),
       debugOutput: { onChunk: capture.onChunk },
@@ -2288,7 +2888,7 @@ describe("cli adapter streaming debug output", () => {
 
     // Without both --ndjson and --debug-reviewer-output (streaming unset) the
     // invocation is byte-identical to a run without any debug capture.
-    expect(invocation.args).toEqual(baselineArgs);
+    expect(stableArgs(invocation.args)).toEqual(baselineArgs);
     expect(invocation.args[invocation.args.indexOf("--output-format") + 1]).toBe("json");
     expect(output.metadata).not.toHaveProperty("debugStreamMode");
     expect(output.metadata).not.toHaveProperty("debugOutputMode");
@@ -2523,7 +3123,7 @@ describe("cli adapter always-JSONL debug summaries", () => {
     const { stdoutText } = await runWithAndWithoutDebug("copilot");
 
     expect(stdoutText).toContain("[session.started]");
-    expect(stdoutText).toContain("copilot streaming\n[tool_use grep_search]");
+    expect(stdoutText).toContain("copilot streaming\n[tool_use grep]");
     // The legacy assistant event renders as a payload-free marker.
     expect(stdoutText).toContain("[assistant]");
     // message_delta events are skipped entirely (duplication hazard).
@@ -2569,6 +3169,7 @@ function createHarness(engine: CliEngine) {
     executable,
     env: {
       PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
+      CODEX_HOME: path.join(root, "source-codex-home"),
       DIFFWARDEN_FAKE_CLI: engine,
       DIFFWARDEN_INVOCATION_PATH: invocationPath,
     },
@@ -2585,6 +3186,13 @@ function createHarness(engine: CliEngine) {
       };
     },
   };
+}
+
+/** Unwraps the stream-json line, which must keep mentions in the diff inert. */
+function claudePrompt(stdin: string): string {
+  const message = JSON.parse(stdin);
+  expect(message.client_composed).toBe(true);
+  return message.message.content;
 }
 
 function createReviewer(
@@ -2634,6 +3242,25 @@ if (engine === "claude" && process.argv[2] === "auth" && process.argv[3] === "st
   }
   process.exit(0);
 }
+if (engine === "claude" && process.argv[2] === "--version") {
+  process.stdout.write((process.env.DIFFWARDEN_FAKE_CLAUDE_VERSION || "${claudeMinimumVersion}") + " (Claude Code)");
+  process.exit(0);
+}
+if (engine === "pi" && (process.argv.includes("--help") || process.argv.includes("--version"))) {
+  const forbidden = process.env.DIFFWARDEN_FORBID_PI_PROBE_CWD;
+  if (forbidden && fs.realpathSync(forbidden) === fs.realpathSync(process.cwd())) {
+    process.stderr.write("pi probed inside the repository");
+    process.exit(68);
+  }
+  const old = process.env.DIFFWARDEN_FAKE_OLD_PI === "1";
+  process.stdout.write(
+    process.argv.includes("--version")
+      ? (process.env.DIFFWARDEN_FAKE_PI_VERSION || "1.11.0")
+      : "  --thinking <level>  Set thinking level: off, minimal, low, medium, high, xhigh" +
+          (old ? "\\n" : ", max\\n  --no-approve, -na  Ignore project-local files for this run\\n"),
+  );
+  process.exit(0);
+}
 if (engine === "claude" && process.argv.includes("--help")) {
   if (process.env.DIFFWARDEN_FAKE_OLD_CLAUDE_HELP === "1") {
     process.stdout.write("--tools --disallowedTools --permission-mode");
@@ -2644,6 +3271,12 @@ if (engine === "claude" && process.argv.includes("--help")) {
   } else {
     process.stdout.write(${JSON.stringify(claudeCliReviewPolicyCliFlags.join(" "))});
   }
+  process.exit(0);
+}
+if (engine === "codex" && process.argv.includes("--help")) {
+  // Exit before the review branch: without --output-last-message it would write to argv[0].
+  fs.appendFileSync(invocationPath + ".help", process.argv.slice(2).join(" ") + "\\n");
+  process.stdout.write(process.env.DIFFWARDEN_FAKE_CODEX_HELP ?? "--sandbox --json");
   process.exit(0);
 }
 if (engine === "gemini" && process.argv.includes("--help")) {
@@ -2738,17 +3371,29 @@ if (engine === "copilot" && process.argv.includes("--help")) {
   if (process.env.DIFFWARDEN_FAKE_OLD_COPILOT_HELP === "1") {
     process.stdout.write("-p -C --output-format");
   } else {
-    let flagsHelp = ${JSON.stringify([...copilotCliReviewPolicyCliFlags, "--model", "--effort"])};
+    let flagsHelp = ${JSON.stringify([...copilotCliReviewPolicyCliFlags, "--model", "--reasoning-effort"])};
+    const remoteFlag = process.env.DIFFWARDEN_FAKE_COPILOT_REMOTE_FLAG ?? "--sync-session";
+    if (remoteFlag) flagsHelp.push(remoteFlag);
     if (process.env.DIFFWARDEN_FAKE_COPILOT_NO_PROMPT_HELP === "1") {
       flagsHelp = flagsHelp.filter((flag) => flag !== "-p");
     }
     if (process.env.DIFFWARDEN_FAKE_COPILOT_NO_MODEL_EFFORT_HELP === "1") {
-      flagsHelp = flagsHelp.filter((flag) => flag !== "--model" && flag !== "--effort");
+      flagsHelp = flagsHelp.filter((flag) => flag !== "--model" && flag !== "--reasoning-effort");
     }
     process.stdout.write(flagsHelp.join(" "));
   }
   process.exit(0);
 }
+const forbiddenDroidCwd = process.env.DIFFWARDEN_FORBID_DROID_CWD;
+if (engine === "droid" && forbiddenDroidCwd) {
+  const cwdFlag = process.argv.indexOf("--cwd");
+  const probesRepo = process.argv.includes("--list-tools") && process.argv[cwdFlag + 1] === forbiddenDroidCwd;
+  if (probesRepo || process.cwd() === fs.realpathSync(forbiddenDroidCwd)) {
+    process.stderr.write("droid started inside the reviewed repository");
+    process.exit(75);
+  }
+}
+const modernDroid = process.env.DIFFWARDEN_FAKE_MODERN_DROID;
 if (engine === "droid" && process.argv[2] === "exec" && process.argv.includes("--help")) {
   if (process.env.DIFFWARDEN_FAKE_OLD_DROID_HELP === "1") {
     process.stdout.write("--cwd --output-format --use-spec --file --spec-model --spec-reasoning-effort --tag");
@@ -2757,11 +3402,15 @@ if (engine === "droid" && process.argv[2] === "exec" && process.argv.includes("-
     if (process.env.DIFFWARDEN_FAKE_DROID_NO_MODEL_FLAGS_HELP === "1") {
       flagsHelp = flagsHelp.filter((flag) => flag !== "--spec-model" && flag !== "--spec-reasoning-effort");
     }
+    if (modernDroid) {
+      flagsHelp = flagsHelp.map((flag) => (flag === "--enabled-tools" ? "--only-tools" : flag));
+      flagsHelp.push("--require-folder-trust");
+    }
     if (process.env.DIFFWARDEN_FAKE_DROID_NO_LOG_GROUP_HELP === "1") {
       flagsHelp = flagsHelp.filter((flag) => flag !== "--log-group-id");
     }
     const modelsHelp = process.env.DIFFWARDEN_FAKE_DROID_MODELS_HELP === "1"
-      ? "\\nAvailable Models:\\n  claude-opus-4-8              Claude Opus 4.8 (default)\\n  gpt-5.4-mini                 GPT 5.4 Mini\\nModel details:\\n  - Claude Opus 4.8: supports reasoning: Yes; supported: [off, low, medium, high]; default: high\\n  - GPT 5.4 Mini: supports reasoning: Yes; supported: [high]; default: high\\n"
+      ? "\\nAvailable Models:\\n  claude-opus-4-8              Claude Opus 4.8 (default)\\n  gpt-5.4-mini                 GPT 5.4 Mini\\n  gpt-5.5                      GPT 5.5\\n  claude-opus-4-6              Opus 4.6 [Deprecated]\\nModel details:\\n  - Claude Opus 4.8: supports reasoning: Yes; supported: [off, low, medium, high]; default: high\\n  - GPT 5.4 Mini: supports reasoning: Yes; supported: [high]; default: high\\n  - GPT 5.5: supports reasoning: Yes; supported: [low, medium, high, xhigh]; default: medium\\n  - Opus 4.6 [Deprecated]: supports reasoning: Yes; supported: [off, low, medium, high, max]; default: high\\n"
       : "";
     process.stdout.write(flagsHelp.join(" ") + modelsHelp);
   }
@@ -2772,13 +3421,14 @@ if (engine === "droid" && process.argv[2] === "exec" && process.argv.includes("-
   if (markerPath) {
     fs.appendFileSync(markerPath, JSON.stringify(process.argv.slice(2)) + "\\n");
   }
-  const expectedCwd = process.env.DIFFWARDEN_EXPECT_DROID_LIST_TOOLS_CWD;
-  if (expectedCwd) {
-    const cwdIndex = process.argv.indexOf("--cwd");
-    if (cwdIndex === -1 || process.argv[cwdIndex + 1] !== expectedCwd) {
-      process.stderr.write("droid list-tools missing expected cwd");
-      process.exit(75);
-    }
+  const directOnly = process.argv.includes("--tool-execution-mode");
+  if (directOnly && modernDroid !== "direct-only") {
+    process.stderr.write("Invalid flags: tool execution overrides are only supported for one-shot session creation.");
+    process.exit(1);
+  }
+  if (process.argv.includes("missing-model")) {
+    process.stderr.write("Invalid model: missing-model\\n\\nAvailable built-in models:\\n  auto");
+    process.exit(1);
   }
   const expectedTools = ${JSON.stringify([...droidCliReviewAllowedTools])};
   const tools = expectedTools.map((id) => ({
@@ -2786,6 +3436,11 @@ if (engine === "droid" && process.argv[2] === "exec" && process.argv.includes("-
     llmId: id === "exit-spec-mode" ? "ExitSpecMode" : id,
     currentlyAllowed: true,
   }));
+  tools.push({
+    id: "script-cli",
+    llmId: "Script",
+    currentlyAllowed: modernDroid === "direct-only" && !directOnly,
+  });
   tools.push({
     id: "execute-cli",
     llmId: "Execute",
@@ -2822,8 +3477,41 @@ if (engine === "antigravity" && process.argv.includes("--version")) {
       (process.env.HOME ?? "") + "\\n",
     );
   }
-  process.stdout.write(process.env.DIFFWARDEN_FAKE_OLD_ANTIGRAVITY_VERSION === "1" ? "1.0.5" : "1.0.6");
+  process.stdout.write(process.env.DIFFWARDEN_FAKE_OLD_ANTIGRAVITY_VERSION === "1" ? "1.1.17" : process.env.DIFFWARDEN_FAKE_ANTIGRAVITY_VERSION ?? "1.1.18");
   process.exit(0);
+}
+if (engine === "antigravity" && process.argv.includes("--help")) {
+  process.stdout.write("  --effort    Reasoning effort for the current CLI session (" + process.env.DIFFWARDEN_FAKE_ANTIGRAVITY_EFFORTS + ")\\n");
+  process.exit(0);
+}
+if (engine === "antigravity" && process.argv[2] === "login") {
+  process.stderr.write(process.env.DIFFWARDEN_FAKE_ANTIGRAVITY_LOGIN ?? "");
+  process.exit(1);
+}
+if (engine === "opencode" && process.argv.includes("--version")) {
+  process.stdout.write(process.env.DIFFWARDEN_FAKE_OPENCODE_VERSION ?? "1.19.6");
+  process.exit(0);
+}
+if (engine === "opencode" && process.argv[2] === "models") {
+  fs.writeFileSync(
+    process.env.DIFFWARDEN_OPENCODE_MODELS_CAPTURE_PATH,
+    process.cwd() + "\\n" + process.argv.slice(2).join(" "),
+  );
+  process.stdout.write("openai/gpt-test\\n");
+  process.exit(0);
+}
+if (engine === "grok" && process.env.DIFFWARDEN_FAKE_GROK_STDERR) {
+  process.stderr.write(process.env.DIFFWARDEN_FAKE_GROK_STDERR);
+  if (process.env.DIFFWARDEN_FAKE_GROK_EXIT) process.exit(Number(process.env.DIFFWARDEN_FAKE_GROK_EXIT));
+}
+if (engine === "grok" && process.env.DIFFWARDEN_FAKE_GROK_EFFORTS) {
+  const effortIndex = process.argv.indexOf("--reasoning-effort");
+  const effort = process.argv[effortIndex + 1];
+  const offered = process.env.DIFFWARDEN_FAKE_GROK_EFFORTS;
+  if (effortIndex !== -1 && !offered.split(", ").includes(effort)) {
+    process.stderr.write("Error: --effort/--reasoning-effort: unknown effort level '" + effort + "'; use one of: " + offered);
+    process.exit(1);
+  }
 }
 const stdin = fs.readFileSync(0, "utf8");
 const antigravitySettingsPath = process.env.HOME
@@ -2853,10 +3541,13 @@ fs.writeFileSync(invocationPath, JSON.stringify({
   env: {
       ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
       ANTHROPIC_AUTH_TOKEN: process.env.ANTHROPIC_AUTH_TOKEN,
+      CLAUDE_CODE_DISABLE_AUTO_MEMORY: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY,
       CLAUDE_CODE_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN,
       AGY_CLI_DISABLE_AUTO_UPDATE: process.env.AGY_CLI_DISABLE_AUTO_UPDATE,
       APPDATA: process.env.APPDATA,
+      CODEX_HOME: process.env.CODEX_HOME,
       COPILOT_ALLOW_ALL: process.env.COPILOT_ALLOW_ALL,
+      CURSOR_DATA_DIR: process.env.CURSOR_DATA_DIR,
       copilot_allow_all: process.env.copilot_allow_all,
       COPILOT_AUTO_UPDATE: process.env.COPILOT_AUTO_UPDATE,
       COPILOT_CACHE_HOME: process.env.COPILOT_CACHE_HOME,
@@ -2890,6 +3581,12 @@ fs.writeFileSync(invocationPath, JSON.stringify({
 if (process.env.DIFFWARDEN_FAKE_RUNTIME_JSONL) {
   process.stdout.write(process.env.DIFFWARDEN_FAKE_RUNTIME_JSONL + "\\n");
 }
+if (process.env.DIFFWARDEN_FAKE_DROID_NOTICE_EXIT === "1") {
+  process.stderr.write("[exec] Folder trust is required and this folder is not trusted, so its own hooks were not loaded. Add it to trustedFolders in ~/.factory/settings.json to load them.\\n");
+  process.stdout.write("401 Unauthorized");
+  process.exitCode = 1;
+  return;
+}
 if (process.env.DIFFWARDEN_FAKE_EXIT_AUTH === "1") {
   process.stderr.write("not logged in: API key required");
   process.exit(1);
@@ -2918,17 +3615,32 @@ if (engine === "codex") {
   process.stdout.write(JSON.stringify({ type: "item.completed", item: { id: "item_2", type: "agent_message", text: "codex streaming" } }) + "\\n");
   process.stdout.write(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10 } }) + "\\n");
 } else if (engine === "claude") {
-  if (process.argv.includes("stream-json")) {
+  if (process.env.DIFFWARDEN_FAKE_CLAUDE_TOOLS) {
+    // Stays alive after init: only a runtime policy check ends this run.
+    process.stdout.write(JSON.stringify({ type: "system", subtype: "init", tools: process.env.DIFFWARDEN_FAKE_CLAUDE_TOOLS.split(",") }) + "\\n");
+    setInterval(() => {}, 1000);
+  } else if (process.env.DIFFWARDEN_FAKE_CLAUDE_ERROR) {
+    process.stdout.write(JSON.stringify({ type: "result", subtype: process.env.DIFFWARDEN_FAKE_CLAUDE_ERROR, is_error: true }) + "\\n");
+    process.exitCode = 1;
+  } else {
     process.stdout.write(JSON.stringify({ type: "system", subtype: "init" }) + "\\n");
     process.stdout.write(JSON.stringify({ type: "assistant", message: { content: [
       { type: "thinking", thinking: "secret reasoning" },
       { type: "text", text: "claude streaming" },
     ] } }) + "\\n");
     process.stdout.write(JSON.stringify({ type: "result", subtype: "success", num_turns: 2, duration_ms: 5, result: review }) + "\\n");
-  } else {
-    process.stdout.write(JSON.stringify({ result: review }));
   }
 } else if (engine === "cursor") {
+  if (process.env.DIFFWARDEN_FAKE_CURSOR_WORKER_PID) {
+    // Like cursor-agent's worker-server: same process group, outlives the CLI.
+    const worker = require("node:child_process").spawn(
+      process.execPath,
+      ["-e", "setTimeout(() => {}, 60000)"],
+      { stdio: "ignore" },
+    );
+    worker.unref();
+    fs.writeFileSync(process.env.DIFFWARDEN_FAKE_CURSOR_WORKER_PID, String(worker.pid));
+  }
   // cursor's terminal stream result event is byte-shape-identical to the
   // whole stdout of --output-format json (live-verified 2026-07-15).
   const cursorResult = JSON.stringify({ type: "result", subtype: "success", is_error: false, duration_ms: 12, result: engine + " text", session_id: "sess-cursor" });
@@ -2981,7 +3693,7 @@ if (engine === "codex") {
   }
   process.stdout.write(JSON.stringify({ type: "session.started", sessionId: "sess-1" }) + "\\n");
   process.stdout.write(JSON.stringify({ type: "assistant.message_delta", data: { content: "secret partial", requestId: "req-1" } }) + "\\n");
-  process.stdout.write(JSON.stringify({ type: "assistant.message", data: { content: "copilot streaming", toolRequests: [{ name: "grep_search" }], sessionId: "sess-1", requestId: "req-1", apiCallId: "call-1" } }) + "\\n");
+  process.stdout.write(JSON.stringify({ type: "assistant.message", data: { content: "copilot streaming", toolRequests: [{ name: "grep" }], sessionId: "sess-1", requestId: "req-1", apiCallId: "call-1" } }) + "\\n");
   process.stdout.write(JSON.stringify({ type: "assistant", message: { result: review } }) + "\\n");
 } else if (engine === "opencode" || engine === "pi") {
   process.stdout.write(JSON.stringify({ type: "tool_use", content: "ignored tool output" }) + "\\n");

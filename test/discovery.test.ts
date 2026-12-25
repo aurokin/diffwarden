@@ -325,13 +325,14 @@ describe("discoverReviewers (shallow)", () => {
       cwd: "/repo",
       env: {},
       homeDir: HOME,
-      // codex/gemini/opencode/antigravity have readable credential files (verified); grok is
-      // present but login-delegated with no positive signal (available, but unverified).
+      // codex/opencode/antigravity have readable credential files (verified). grok has no positive
+      // signal, and gemini's oauth_creds.json is not one (available, but unverified).
       probes: fakeProbes({
         execs: ["codex", "gemini", "opencode", "grok", "agy"],
         files: [
           `${HOME}/.codex/auth.json`,
           `${HOME}/.gemini/oauth_creds.json`,
+          `${HOME}/.gemini/antigravity-cli/antigravity-oauth-token`,
           `${HOME}/.local/share/opencode/auth.json`,
         ],
       }),
@@ -341,13 +342,13 @@ describe("discoverReviewers (shallow)", () => {
       .filter((c) => c.status === "available")
       .map((c) => `${c.engine}:${c.transport}`);
 
-    // Verified engines first (alphabetical, codex cli before app-server), then the unverified grok.
+    // Verified engines first (alphabetical, codex cli before app-server), then the unverified.
     expect(available).toEqual([
       "antigravity:cli",
       "codex:cli",
       "codex:app-server",
-      "gemini:cli",
       "opencode:cli",
+      "gemini:cli",
       "grok:cli",
     ]);
     // The JSON summary derives from the same sorted candidates.

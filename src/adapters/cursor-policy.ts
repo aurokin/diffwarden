@@ -20,6 +20,32 @@ export const cursorReviewMcpServers = {} satisfies NonNullable<AgentOptions["mcp
 export const cursorCliReviewMode = "plan";
 export const cursorCliSandboxMode = "enabled";
 
+// Headless cursor-agent requires --trust, and a trusted workspace runs the repo's own code before
+// the model answers: .cursor/hooks.json, .claude/settings.json hooks, and a repo-local
+// node_modules/.bin/typescript-language-server (reproduced 2026-12-24 on 2026.08.04 and the
+// current bundle; no documented flag turns this off). The review therefore starts in an empty
+// temporary workspace and adds the repository with --add-dir, which loads none of them.
+export const cursorCliWorkspaceDirectoryName = "cursor-workspace";
+// --trust also records trust per workspace under $CURSOR_DATA_DIR/projects (default ~/.cursor).
+// A temporary data directory keeps a review from trusting the repository for later sessions.
+// Login and user configuration live elsewhere and are unaffected.
+export const cursorCliDataDirEnvVar = "CURSOR_DATA_DIR";
+export const cursorCliDataDirectoryName = "cursor-data";
+
+export function cursorCliReviewPrompt(prompt: string, repositoryPath: string): string {
+  return [
+    `The repository under review is ${repositoryPath}; resolve relative paths in this prompt against it.`,
+    "",
+    prompt,
+  ].join("\n");
+}
+
+// cursor-agent only accepts a --model value that exactly matches a listed id or a complete variant
+// string. A partial override such as `id[effort=high]` exits with "Cannot use this model" when the
+// model has other parameters, and the CLI's listing does not expose parameters to complete it.
+export const cursorCliEffortAlternative =
+  "set model to the variant you want instead, either an id from `cursor-agent models` or a complete variant such as 'claude-opus-4-8[context=1m,effort=high,fast=false]', or use the sdk transport";
+
 /**
  * Help-text support probe for cursor-agent's native stream output mode. The
  * help output enumerates the --output-format values (live capture 2026-07-15:

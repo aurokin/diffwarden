@@ -14,7 +14,7 @@ Current reviewer SDK versions and migration notes are in [adapters.md](docs/adap
 - NPM package: https://www.npmjs.com/package/@cursor/sdk
 - Local package inspection on 2026-05-14: `@cursor/sdk@1.0.13`.
 - Updated package inspection on 2026-06-06: `@cursor/sdk@1.0.18` exposes local `mode`, `autoReview`, `sandboxOptions`, `settingSources`, `store`, `customTools`, MCP config, and stream tool-call types, but not native JSON-schema output.
-- Implemented adapter dependency on 2026-06-06: `@cursor/sdk@1.0.18`; local live tests require pnpm to build the SDK's `sqlite3` dependency.
+- Implemented adapter dependency on 2026-12-24: `@cursor/sdk@1.7.0`, which no longer depends on `sqlite3`.
 - Cursor SDK June 2026 update: https://cursor.com/changelog/sdk-updates-jun-2026
 - Cursor model docs: https://docs.cursor.com/models
 - Cursor model-list API docs: https://docs.cursor.com/en/background-agent/api/list-models
@@ -31,6 +31,9 @@ Use the official docs and cookbook examples for current SDK usage, authenticatio
 - Claude native structured output implemented on 2026-05-19 through `options.outputFormat: { type: "json_schema", schema }`; live smoke required `maxTurns` above `1` for the SDK's schema-validation flow.
 - Local inspection on 2026-07-10: Claude Code `2.1.206` `auth status --json` emits `loggedIn`, `authMethod`, `apiProvider`, `email`, `orgId`, `orgName`, and `subscriptionType`; the previously parsed `tokenSource` field is gone and `apiKeySource` appears only under api-key auth, which the claude-code status path never exercises. `--effort` accepts `low, medium, high, xhigh, max`.
 - Live `query.supportedModels()` catalog on 2026-07-10 (SDK `0.3.167`): `haiku` reports no effort support, and the `supportedEffortLevels` composition for `sonnet` varied between probes on the same day (`low, medium, high, max` in one, all five levels including `xhigh` in another). Because the catalog's top-tier composition is not stable, the adapter resolves `xhigh`/`max` against the live catalog at preflight and substitutes within the top tier when only one of the two is listed.
+
+- Dependency and live inspection on 2026-12-24: `@anthropic-ai/claude-agent-sdk@0.3.357` (bundles Claude Code `2.1.357`) and Claude Code `2.1.358`. `query()` yields an error result and then throws; the CLI prints the same result and exits `1`. `permissions.blockReadsOutsideWorkingDirectories` first shipped in `2.1.257` and `client_composed` in `2.1.248`; neither is in `claude --help`, nor is the working `--max-turns` flag. Catalog rows carry `resolvedModel`, and an untyped `supportsThinkingOff`.
+- Claude Code changelog: https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md
 
 Use upstream docs for current `query()` options, structured output support, tool permissions, authentication behavior, and SDK version notes.
 
@@ -67,6 +70,11 @@ Use official Factory docs over local source when CLI or SDK behavior differs.
   a schema-constrained turn with developer-level review rules. The rubric's July 21
   repository-rule attribution is included. See [the integration decision](docs/adr/0003-codex-review-process.md).
 
+- Isolation refresh on 2026-12-24: codex-cli `0.177.3` and `0.180.0`, with upstream source at
+  `c17c32572f`. The rubric and `review-agent` skill are unchanged since `rust-v0.153.4`.
+  Detached review delivery was removed upstream in `26ad281fd1`. Project trust and config
+  layering live in `codex-rs/config/src/loader/mod.rs`; the tools a turn exposes are chosen in
+  `codex-rs/core/src/tools/spec_plan.rs`.
 - OpenAI Codex repository: https://github.com/openai/codex
 - Local reference inspected on 2026-05-14: `/Users/auro/code/upstream/codex` at commit `02a7205250`.
 - Local CLI/source refreshed on 2026-05-23: `/Users/auro/code/upstream/codex` at commit `7d47056ea4`; `codex exec` is the CLI transport path because `codex review` is a specialized wrapper and does not expose the same JSON-schema contract used by Diffwarden's shared parser.

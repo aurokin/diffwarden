@@ -1,6 +1,8 @@
+import { examplePath } from "./prompt.js";
 import {
   type ParseMode,
   type ReviewArtifactResult,
+  type ReviewResult,
   type ReviewValidation,
   createFallbackReviewResult,
   reviewResultSchema,
@@ -41,20 +43,15 @@ export function parseReviewOutput(input: ParseReviewOutputInput): ParseReviewOut
     }
   }
 
-  const candidates = extractJsonObjectCandidates(input.text);
-  for (let index = candidates.length - 1; index >= 0; index -= 1) {
-    const candidate = candidates[index];
-    if (candidate === undefined) {
-      continue;
-    }
-    const extracted = parseJsonObject(candidate);
-    if (extracted === undefined) {
-      continue;
-    }
-    const parsed = reviewResultSchema.safeParse(extracted);
-    if (parsed.success) {
-      return buildParsedResult(parsed.data, "extracted-json", input.text);
-    }
+  const reviews = extractJsonObjects(input.text, reviewKeys).flatMap((candidate) => {
+    const parsed = reviewResultSchema.safeParse(candidate);
+    return parsed.success && !isPromptExample(parsed.data) ? [parsed.data] : [];
+  });
+  const review = reviews.at(-1);
+  // Reviews that disagree mean one of them is a draft or a fixture quoted from the repository.
+  // Guessing could drop real findings or invent some, so leave it to the repair and re-run steps.
+  if (review !== undefined && reviews.every((other) => hasSameOutcome(other, review))) {
+    return buildParsedResult(review, "extracted-json", input.text);
   }
 
   return buildFallbackResult(input.text);
@@ -113,24 +110,64 @@ function stringifyFallback(value: unknown): string {
   }
 }
 
-export function extractJsonObjectCandidates(text: string): string[] {
-  const candidates: string[] = [];
-  let start = -1;
+const reviewKeys = Object.keys(reviewResultSchema.shape);
+
+function isPromptExample(review: ReviewResult): boolean {
+  return (
+    review.findings.length > 0 &&
+    review.findings.every(({ code_location }) => code_location.absolute_file_path === examplePath)
+  );
+}
+
+function hasSameOutcome(left: ReviewResult, right: ReviewResult): boolean {
+  return (
+    left.overall_correctness === right.overall_correctness &&
+    JSON.stringify(left.findings) === JSON.stringify(right.findings)
+  );
+}
+
+/** Bounds the scans that text full of unclosed objects would otherwise cause. */
+const maxScannedCharacters = 50_000_000;
+const maxObjects = 200;
+
+/**
+ * Parse the outermost JSON objects in a text that have one of `keys`, in order. An object nested in
+ * another one is data its author quoted, not an answer. Returns nothing when the text exceeds the
+ * limits, because the part that was not read could hold the actual answer.
+ */
+export function extractJsonObjects(text: string, keys: readonly string[]): unknown[] {
+  const objects: unknown[] = [];
+  // Prose and code such as "if (x) {" never open a JSON object.
+  const objectStart = /\{\s*["}]/g;
+  let scanned = 0;
+  for (let match = objectStart.exec(text); match !== null; match = objectStart.exec(text)) {
+    if (scanned > maxScannedCharacters || objects.length > maxObjects) {
+      return [];
+    }
+    const start = match.index;
+    const end = jsonObjectEnd(text, start);
+    scanned += (end ?? text.length) - start;
+    const object = end === undefined ? undefined : parseJsonObject(text.slice(start, end));
+    if (end === undefined || object === undefined) {
+      objectStart.lastIndex = start + 1;
+      continue;
+    }
+    if (keys.some((key) => Object.hasOwn(object as object, key))) {
+      objects.push(object);
+    }
+    objectStart.lastIndex = end;
+  }
+  return objects;
+}
+
+/** Index after the brace that closes the object at `start`, or undefined when none does. */
+function jsonObjectEnd(text: string, start: number): number | undefined {
   let depth = 0;
   let inString = false;
   let escaped = false;
 
-  for (let index = 0; index < text.length; index += 1) {
+  for (let index = start; index < text.length; index += 1) {
     const character = text[index];
-
-    if (depth === 0) {
-      if (character === "{") {
-        start = index;
-        depth = 1;
-      }
-      continue;
-    }
-
     if (inString) {
       if (escaped) {
         escaped = false;
@@ -139,29 +176,16 @@ export function extractJsonObjectCandidates(text: string): string[] {
       } else if (character === '"') {
         inString = false;
       }
-      continue;
-    }
-
-    if (character === '"') {
+    } else if (character === '"') {
       inString = true;
-      continue;
-    }
-
-    if (character === "{") {
+    } else if (character === "{") {
       depth += 1;
-      continue;
-    }
-
-    if (character !== "}") {
-      continue;
-    }
-
-    depth -= 1;
-    if (depth === 0 && start !== -1) {
-      candidates.push(text.slice(start, index + 1));
-      start = -1;
+    } else if (character === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return index + 1;
+      }
     }
   }
-
-  return candidates;
+  return undefined;
 }

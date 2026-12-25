@@ -72,6 +72,7 @@ import { type MacosDoctorReport, runMacosDoctor } from "./core/macos.js";
 import { renderJson } from "./core/render.js";
 import {
   type ReviewReportOutputFormat,
+  assertReportDirStaysInRepo,
   resolveReportingOptions,
   writeReviewReport,
 } from "./core/reporting.js";
@@ -1013,6 +1014,14 @@ async function runReviewCli(options: ReviewCliOptions): Promise<void> {
     },
     ...(loadedConfig !== undefined ? { config: loadedConfig.config } : {}),
   });
+  const confineReportsTo =
+    options.reportDir === undefined
+      ? { cwd: options.cwd, repoRoot: resolved.target.repo_root }
+      : undefined;
+  if (reportingOptions.enabled && confineReportsTo !== undefined) {
+    // Fail before spending on a review whose report could not be written.
+    await assertReportDirStaysInRepo({ ...confineReportsTo, reportsDir: reportingOptions.dir });
+  }
   const ndjson = options.mode === "ndjson";
   const human = options.mode === "human";
   const agent = options.mode === "agent";
@@ -1137,6 +1146,7 @@ async function runReviewCli(options: ReviewCliOptions): Promise<void> {
   await writeReviewReport({
     artifact,
     reporting: reportingOptions,
+    ...(confineReportsTo !== undefined ? { confineTo: confineReportsTo } : {}),
     provenance: {
       diffwardenVersion: version,
       targetSpec: options.target,

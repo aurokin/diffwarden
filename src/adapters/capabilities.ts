@@ -1,5 +1,6 @@
 import { invalidCli } from "../core/errors.js";
 import { claudeReviewTools } from "./claude-tool-policy.js";
+import { cursorCliEffortAlternative } from "./cursor-policy.js";
 import type { ReviewAdapterOutput, ReviewReviewerConfig } from "./types.js";
 
 export const reviewerSdkValues = [
@@ -31,6 +32,8 @@ export type ReviewerTransportCapability = {
   sdkPackage?: string;
   supportsModel: boolean;
   supportsEffort: boolean;
+  /** What to do instead when effort is unsupported; appended to the rejection. */
+  effortAlternative?: string;
   /** Effort diffwarden passes when the reviewer configuration leaves effort unset. */
   defaultEffort?: string;
   /** Whether diffwarden can deliver its stable review contract as the engine's system prompt. */
@@ -110,7 +113,7 @@ const reviewerCapabilityDefinitions = {
         supported: true,
         sdkPackage: "@cursor/sdk",
         supportsModel: true,
-        supportsEffort: false,
+        supportsEffort: true,
         // Via Cursor.models.list with CURSOR_API_KEY.
         supportsModelCatalog: true,
         captureMode: "text",
@@ -122,6 +125,7 @@ const reviewerCapabilityDefinitions = {
         defaultExecutable: "cursor-agent",
         supportsModel: true,
         supportsEffort: false,
+        effortAlternative: cursorCliEffortAlternative,
         // Via `cursor-agent models` under the CLI's own delegated login.
         supportsModelCatalog: true,
         captureMode: "text",
@@ -133,7 +137,8 @@ const reviewerCapabilityDefinitions = {
     sdk: "claude",
     defaultModel: "sonnet",
     auth: {
-      envVars: ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
+      // The two resolveClaudeRuntime accepts; it strips ANTHROPIC_AUTH_TOKEN.
+      envVars: ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
       loginDelegated: true,
     },
     transports: {
@@ -165,7 +170,8 @@ const reviewerCapabilityDefinitions = {
         supportsSystemPrompt: true,
         systemPromptTools: claudeReviewTools,
         supportsFallbackModel: true,
-        // The Claude CLI exposes --max-budget-usd but no --max-turns flag.
+        // --max-turns works but is missing from `claude --help`.
+        supportsMaxTurns: true,
         supportsMaxBudgetUsd: true,
         captureMode: "native-structured",
         readonlyCapability: "tool-restricted",
@@ -298,7 +304,8 @@ const reviewerCapabilityDefinitions = {
     sdk: "gemini",
     defaultTransport: "cli",
     auth: {
-      credentialFile: { homeSubdir: ".gemini", file: "oauth_creds.json" },
+      // oauth_creds.json is no proof of access: Google stopped serving free, Pro, and Ultra
+      // logins on 2026-06-18, and the file does not say which kind it holds.
       loginDelegated: true,
     },
     transports: {
@@ -361,7 +368,9 @@ const reviewerCapabilityDefinitions = {
     sdk: "antigravity",
     defaultTransport: "cli",
     auth: {
-      credentialFile: { homeSubdir: ".gemini", file: "oauth_creds.json" },
+      // Written where there is no system keychain. With a keychain (macOS, most Linux desktops)
+      // there is no file to check, so those logins stay unverified.
+      credentialFile: { homeSubdir: ".gemini/antigravity-cli", file: "antigravity-oauth-token" },
       loginDelegated: true,
     },
     transports: {
@@ -484,6 +493,14 @@ export function reviewerLimitCapabilityErrors(reviewer: {
   return errors;
 }
 
+export function unsupportedCliEffortMessage(
+  engine: ReviewerSdk,
+  capability: ReviewerTransportCapability,
+): string {
+  const hint = capability.effortAlternative;
+  return `${engine} CLI transport does not support per-run effort overrides${hint === undefined ? "" : `; ${hint}`}`;
+}
+
 export function validateReviewerCapabilityOverrides(
   reviewer: ReviewReviewerConfig,
 ): ReviewReviewerConfig {
@@ -508,15 +525,15 @@ export function validateReviewerCapabilityOverrides(
   }
 
   if (capability.supportsEffort !== true && reviewer.effort !== undefined) {
-    throw invalidCli(`${reviewer.sdk} CLI transport does not support per-run effort overrides`);
+    throw invalidCli(unsupportedCliEffortMessage(reviewer.sdk, capability));
   }
 
   if (
     reviewer.sdk === "antigravity" &&
     reviewer.effort !== undefined &&
-    !["low", "medium", "high"].includes(reviewer.effort)
+    reviewer.effort === "minimal"
   ) {
-    throw invalidCli("Antigravity CLI effort must be low, medium, or high");
+    throw invalidCli("Antigravity CLI does not support minimal effort");
   }
 
   return reviewer;

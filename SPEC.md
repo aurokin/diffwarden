@@ -305,12 +305,12 @@ Rules:
 
 Pi effort handling is the reference implementation:
 
-- Pi exposes `ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh"` in `/Users/auro/code/upstream/pi-mono/packages/agent/src/types.ts`.
+- Pi exposes `ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"` in `/Users/auro/code/upstream/pi-mono/packages/agent/src/types.ts`.
 - Pi model metadata includes `reasoning` and optional `thinkingLevelMap` values.
 - Pi's `getSupportedThinkingLevels()` and `clampThinkingLevel()` in `/Users/auro/code/upstream/pi-mono/packages/ai/src/models.ts` compute model-supported levels and map unsupported requests to a nearby supported value.
 - `diffwarden` passes Pi profiles a requested thinking level, clamps it through model metadata, sends the effective `thinkingLevel`, and records requested/effective/supported effort metadata. Provider-specific effort tables must stay inside the adapter/SDK metadata path.
-- Claude maps `off` to disabled thinking and `minimal` to native `low`; `low`, `medium`, `high`, `xhigh`, and `max` pass through natively. SDK preflight resolves `xhigh`/`max` against the model catalog's `supportedEffortLevels` and substitutes within the top tier when the model exposes only one of the two (for example `xhigh` resolves to `max` on models that list only `max`); the CLI transport has no catalog access and passes the requested level through, leaving unsupported-level resolution to the platform. Adapter metadata records both requested and effective values.
-- Cursor reports effort as `ignored` with the requested value because the current Cursor SDK path does not expose a concrete reasoning-control option.
+- Claude maps `off` to disabled thinking, or to `low` (recorded as `thinkingOff: "model-unsupported"`) on models that always think, and `minimal` to native `low`; `low`, `medium`, `high`, `xhigh`, and `max` pass through natively. SDK preflight resolves `xhigh`/`max` against the model catalog's `supportedEffortLevels` and substitutes within the top tier when the model exposes only one of the two (for example `xhigh` resolves to `max` on models that list only `max`); the CLI transport has no catalog access and passes the requested level through, leaving unsupported-level resolution to the platform. Adapter metadata records both requested and effective values.
+- Cursor SDK sends effort through the model's catalog parameter and rejects levels the parameter does not list. Models without one report effort as `ignored`.
 
 ### 5.4 Fallback model and run limits (Claude)
 
@@ -328,8 +328,8 @@ ignoring them:
   prove whether the fallback family served the run. The CLI transport probes
   `--fallback-model` against `--help`: explicit-but-unsupported degrades with
   `fallbackModelDropped: "cli-unsupported"`, a default is silently skipped.
-- `maxTurns`: agentic turn cap, SDK transport only (the Claude CLI has no `--max-turns`
-  flag, so CLI-transport configs with `maxTurns` are rejected).
+- `maxTurns`: agentic turn cap on both transports. Reaching it (`error_max_turns`) fails the
+  reviewer with an error that names the limit.
 - `maxBudgetUsd`: hard spend cap. An exhausted budget (`error_max_budget_usd`) fails the
   reviewer with a budget-specific error rather than returning a partial review, and a Claude
   CLI executable lacking `--max-budget-usd` fails the run — a spend cap is never silently
@@ -913,8 +913,10 @@ Initial behavior:
 - Implement adapter preflight for SDK availability, auth, model, effort, and read-only capability reporting.
 - Use native JSON schema output.
 - Restrict built-in tools to `Read`, `Grep`, and `Glob`; mirror those into `allowedTools`; use `permissionMode: "dontAsk"`; deny write, shell, web, skill, agent, and workflow tools; disable settings, use strict empty MCP config, and disable session persistence.
-- Do not set a Diffwarden-owned Claude review turn cap. Reviewer timeout is the run-level limiter.
-- Check local Claude Code executables for required review policy flags before using local auth; `auto` mode may fall back to API-key auth, while forced local auth fails preflight when the executable is too old.
+- Confine file tools to the repository, send prompts verbatim so `@path` in a diff is never expanded, and disable auto memory.
+- Check the tool list in the init message and fail the review if it holds anything outside the read-only policy.
+- Do not set a default Claude review turn cap. Reviewer timeout is the run-level limiter unless `maxTurns` is configured.
+- Check local Claude Code executables for the minimum version (2.1.257) and required review policy flags before using local auth; `auto` mode may fall back to API-key auth, while forced local auth fails preflight when the executable is too old.
 - Return `{ structured }`.
 
 Important caveat:
@@ -940,21 +942,23 @@ Implemented CLI families:
 
 - Codex CLI uses `codex exec` with a read-only sandbox, JSON schema, and `--output-last-message`.
 - Codex CLI sets `web_search = "disabled"` by default, with `cliOptions.webSearch` allowing `"enabled"`, `"disabled"`, or `"inherit"`.
-- Claude CLI uses `claude -p` with JSON output, JSON schema, `--tools Read,Grep,Glob`, matching `--allowedTools`, deny rules for write/shell/web/broad-agent tools, `--permission-mode dontAsk`, no session persistence, empty setting sources, strict empty MCP config, disabled slash commands, and disabled Chrome.
-- Cursor CLI uses `cursor-agent -p` with JSON output, plan mode, sandbox enabled, and workspace scoping.
+- Claude CLI uses `claude -p` with stream-json input and output, JSON schema, `--tools Read,Grep,Glob`, matching `--allowedTools`, deny rules for write/shell/web/broad-agent tools, `--permission-mode dontAsk`, no session persistence, empty setting sources, strict empty MCP config, disabled slash commands, and disabled Chrome.
+- Cursor CLI uses `cursor-agent -p` with JSON output, plan mode, sandbox enabled, and an empty temporary workspace with the repository added as a second root.
 - Droid CLI uses `droid exec --use-spec`, default read-only autonomy with no mission/unsafe
   autonomy flags, an explicit `read-cli`/`glob-search-cli`/`grep_tool_cli`/`ls-cli`/
   `exit-spec-mode` tool allowlist verified with `--list-tools`, JSON output, Diffwarden session
-  tags/log group IDs, model/effort help validation where Droid exposes it, and no
+  tags/log group IDs, model validation by Droid itself, effort help validation, and no
   Diffwarden-owned tool-call, turn, step, retry, or equivalent cap.
+- Both Droid transports start Droid outside the repository and require its folder trust. They
+  refuse the review when Droid would still load hooks, MCP servers, or plugins from the repository.
 - Droid CLI streamed capture (`stream-json` / raw JSON-RPC) is not part of the current review
   contract; reviewer debug streaming should be designed as an explicit opt-in cross-adapter
   feature if needed.
-- Gemini CLI uses JSON output, plan approval mode, a generated all-modes Policy Engine policy/admin policy that allows only `read_file`, `list_directory`, `glob`, and Gemini grep names (`grep_search` plus legacy alias `search_file_content`), an empty MCP allowlist, disabled extensions, and isolated session trust for headless startup. Diffwarden does not add Gemini-specific tool-call, turn, step, or retry caps; reviewer timeout is the run-level limiter. Gemini remains supported for enterprise and paid API-key users after Google's June 18, 2026 consumer/free Gemini CLI transition to Antigravity CLI.
-- OpenCode CLI uses JSONL output and `--pure`; its read-only capability is prompt-only until a supported per-run permission-deny path is proven.
+- Gemini CLI uses JSON output, plan approval mode, a generated all-modes Policy Engine policy/admin policy that allows only `read_file`, `list_directory`, `glob`, and Gemini grep names (`grep_search` plus legacy alias `search_file_content`), an MCP allowlist that matches no server, disabled extensions, isolated session trust for headless startup, and an empty working directory with the repository as an include directory. Diffwarden does not add Gemini-specific tool-call, turn, step, or retry caps; reviewer timeout is the run-level limiter. Gemini remains supported for enterprise and paid API-key users after Google's June 18, 2026 consumer/free Gemini CLI transition to Antigravity CLI.
+- OpenCode CLI uses JSONL output from an empty working directory, with `--pure` on version 1 and `--standalone` plus a deny-by-default generated agent on version 2; its read-only capability is prompt-only until a supported per-run permission-deny path is proven.
 - Pi CLI uses JSON mode, no session, explicit read/list/search tools, and extension/skill/template/theme disabling.
-- Grok CLI uses JSON output, `--permission-mode dontAsk`, `--tools read_file,grep,list_dir`, explicit read/search allow rules, explicit shell/edit/write/web/MCP deny rules, `--sandbox read-only`, disabled web search/subagents/memory, and no Diffwarden-owned turn/tool-call/step cap.
-- Antigravity CLI uses prompt-bearing print mode with a temp prompt file, sandbox mode, and an isolated temporary Antigravity CLI settings profile. The profile preserves valid non-policy user settings after filtering policy/control keys, then overrides the review policy to set strict tool permission, enable terminal sandboxing, use an empty MCP config, deny write, command, unsandboxed, web, and MCP actions, and allow file reads only inside run-scoped trusted roots for the repository and prompt directory. `agy` runs from the prompt directory with `HOME`/`USERPROFILE` pointed at the isolated profile and Windows drive/path home variables removed; copied auth identity files stay outside that cwd and outside trusted roots, temp homes or source `.gemini` directories inside the reviewed repository fail closed before credential copying, and explicit child environments without a home path are respected instead of copying host credentials. Preflight requires `agy` `1.0.6` or newer before reporting the path as tool-restricted because enforcement depends on Antigravity's settings and permission engine.
+- Grok CLI uses JSON output, `--permission-mode dontAsk`, `--tools read_file,grep,list_dir`, explicit read/search allow rules, explicit shell/edit/write/web/MCP deny rules, `--sandbox read-only`, disabled web search/subagents/memory, an empty working directory, and no Diffwarden-owned turn/tool-call/step cap.
+- Antigravity CLI uses prompt-bearing print mode with a temp prompt file, sandbox mode, and an isolated temporary Antigravity CLI settings profile. The profile keeps only the user settings that select the model and account, then writes the review policy to set strict tool permission, enable terminal sandboxing, use an empty MCP config, deny write, command, unsandboxed, web, and MCP actions, and allow file reads only inside run-scoped trusted roots for the repository and prompt directory. `agy` runs from the prompt directory with `HOME`/`USERPROFILE` pointed at the isolated profile and Windows drive/path home variables removed; copied auth identity files stay outside that cwd and outside trusted roots, temp homes or source `.gemini` directories inside the reviewed repository fail closed before credential copying, and explicit child environments without a home path are respected instead of copying host credentials. Preflight requires `agy` `1.1.18` or newer before reporting the path as tool-restricted because enforcement depends on Antigravity's settings and permission engine. Repository hooks, plugins, and MCP servers run outside that engine, so repositories that ship them are refused.
 
 Each CLI adapter must run executable preflight, report `readonlyCapability`, pass `model` and `effort` only where the executable supports them, and return either `{ structured }` or `{ text }` to the common parser.
 
@@ -1027,8 +1031,8 @@ Findings:
 - Model selection uses `getModel(...)` and `ModelRegistry`; `modelRegistry.find(...)` can include custom models, and `modelRegistry.getAvailable()` filters to models with valid credentials.
 - Auth resolution flows through `AuthStorage`: runtime overrides, stored `auth.json`, environment variables, then custom provider fallback.
 - `AuthStorage` offers `inMemory()` (isolated, env-only) and `create(authPath?)` (file-backed, reads the CLI's `auth.json`, auto-refreshes OAuth with file locking). The Pi adapter defaults to `inMemory()` and switches to `create(authPath?)` when a reviewer sets `sdkOptions.authSource: "shared"`, with optional `sdkOptions.authPath`. This shares the CLI login (including OAuth providers like `openai-codex`) without spawning the executable; the isolated default keeps tests credential-free.
-- Pi supports `thinkingLevel`: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`.
-- Pi computes supported thinking levels from model metadata. Non-reasoning models support only `off`; models with `thinkingLevelMap` can disable levels with `null` or map `xhigh` to provider-specific values such as `max`.
+- Pi supports `thinkingLevel`: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
+- Pi computes supported thinking levels from model metadata. Non-reasoning models support only `off`; models with `thinkingLevelMap` can disable levels with `null` and must map `xhigh` and `max` to offer them.
 - Pi exposes `clampThinkingLevel(model, level)`, which maps unsupported requested levels to the nearest supported level. `diffwarden` mirrors that behavior through the Pi adapter and records requested/effective effort values.
 - The lower-level agent package supports TypeBox-schema tools, validated tool arguments, `beforeToolCall`, `afterToolCall`, and tool results with `terminate: true`.
 - A typed terminating `review_output` tool is the preferred structured-output path for Pi.
@@ -1256,6 +1260,10 @@ Config file is required for real SDK runs. Discover config in this order:
 2. `$XDG_CONFIG_HOME/diffwarden/diffwarden.config.json`.
 3. `~/.config/diffwarden/diffwarden.config.json` when `XDG_CONFIG_HOME` is unset.
 
+A project config is untrusted input: it may only set the reviewer options listed in
+[`docs/configuration.md`](./docs/configuration.md#what-a-project-config-may-set). Any other option
+exits `2` unless the user sets `DIFFWARDEN_TRUST_PROJECT_CONFIG=1`.
+
 If no config exists, exit `2` with a message explaining where to create one. The CLI can still run credential-free unit tests and fake-adapter tests without a user config.
 
 `diffwarden init` should create a starter config at `$XDG_CONFIG_HOME/diffwarden/diffwarden.config.json`, or `~/.config/diffwarden/diffwarden.config.json` when `XDG_CONFIG_HOME` is unset. It should create parent directories as needed, refuse to overwrite an existing config unless a future explicit force flag is added, and print the created path.
@@ -1326,12 +1334,12 @@ Rules:
 - Secrets in config must be env var references only. Do not support literal API keys in committed or user config.
 - Pi is the recommended default reviewer profile because it supports the broadest provider surface. Claude subscription users should configure a Claude profile, Cursor subscription users should configure a Cursor profile, and other provider routes should generally use Pi profiles.
 
-The public `effort` vocabulary follows Pi thinking levels plus Claude's top tier: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. Engines without a distinct `max` level treat `max` as `xhigh` (OpenCode passes it through verbatim because its effort values are model variant names). Adapter mappings are:
+The public `effort` vocabulary follows Pi thinking levels plus Claude's top tier: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. Engines without a distinct `max` level treat `max` as `xhigh`; Copilot, Droid, and Pi do so only for models that do not advertise `max` (OpenCode passes it through verbatim because its effort values are model variant names; Grok and Antigravity have their own `max` level). Adapter mappings are:
 
-- Pi: treat `max` as `xhigh`, clamp the requested level through model metadata, send the effective `thinkingLevel`, and record requested/effective/supported effort metadata.
-- Claude: `off` disables thinking; `minimal` maps to `low`; `low` through `max` pass through natively, with SDK preflight substituting within the top tier (`xhigh`/`max`) when the model catalog exposes only one of the two.
-- Cursor: record the requested value as ignored until the SDK exposes an effort control.
-- Droid: omit `off`, map `minimal` to `low`, and pass other supported values through as `specModeReasoningEffort` for spec-mode reviews.
+- Pi: clamp the requested level through model metadata, send the effective `thinkingLevel`, and record requested/effective/supported effort metadata.
+- Claude: `off` disables thinking where the model allows it and otherwise runs as `low`; `minimal` maps to `low`; `low` through `max` pass through natively, with SDK preflight substituting within the top tier (`xhigh`/`max`) when the model catalog exposes only one of the two.
+- Cursor: match the requested level to the model's effort parameter; reject unlisted levels, and record the value as ignored for models without the parameter.
+- Droid: omit `off`, map `minimal` to `low`, lower `max` to `xhigh` on the CLI when the model does not list `max`, and pass other supported values through as `specModeReasoningEffort` for spec-mode reviews.
 
 ## 16. Security and side effects
 
@@ -1379,7 +1387,7 @@ Each adapter must document its read-only capability level:
 
 The CLI should surface this in verbose output and ReviewArtifact metadata once adapter capability reporting exists.
 
-Cursor SDK local mode is `tool-restricted` with SDK 1.0.31. Diffwarden uses Cursor plan
+Cursor SDK local mode is `tool-restricted`. Diffwarden uses Cursor plan
 mode, sandbox options, auto-review, empty setting sources, no MCP servers, an ephemeral
 local store, and a `read`/`grep`/`glob`/`ls` tool allowlist. Cursor CLI remains `prompt-only`.
 
@@ -1545,7 +1553,7 @@ Deliverables:
 Resolved design decisions:
 
 - Reviewer spec grammar: use `engine[:profile]` for v1. Inline model/provider expressions are deferred.
-- Public effort mappings: Pi clamps through model metadata, Claude maps to native effort/thinking controls, and Cursor records effort as ignored until the SDK exposes a concrete control.
+- Public effort mappings: Pi clamps through model metadata, Claude maps to native effort/thinking controls, and Cursor uses the model's catalog effort parameter.
 - Multi-reviewer deduplication: exact file, exact line range, exact priority, and normalized-title match only. Do not fuzzy-merge findings in v1.
 - Adapter shape: adapters run SDKs and capture output; core code owns prompt assembly, parsing, validation, rendering, and aggregation.
 - Cursor sequencing: prove local SDK execution and terminal text capture first; then add a local `review_output` custom tool with streamed `tool_call` capture as the preferred structured-output upgrade, based on `@cursor/sdk@1.0.18` exposing custom tools, MCP config, and tool-call events but no native JSON-schema output option.

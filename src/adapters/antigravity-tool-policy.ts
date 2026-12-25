@@ -12,6 +12,7 @@ export const antigravityCliReviewDeniedPermissions = [
   "unsandboxed(*)",
   "read_url(*)",
   "execute_url(*)",
+  "download_url(*)",
   "mcp(*)",
 ] as const;
 

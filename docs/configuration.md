@@ -26,6 +26,29 @@ flow. Pass `--json`, or run in a non-TTY (CI, piped), to write the static starte
 instead. `init` and `reviewers add` always write to the user config path above, never to a
 project `diffwarden.config.json`. See [Discovery & Setup](#discovery--setup).
 
+### What a project config may set
+
+A project config comes with the repository, so a pull request can change it. It may choose
+reviewers, sets, models, efforts, limits, focus defaults, and reporting inside the project. These
+reviewer options are the only ones it may set:
+
+| Options | Keys |
+| --- | --- |
+| `cliOptions` | `printTimeoutSeconds`, `webSearch` (not `enabled`) |
+| `sdkOptions` | `authMode`, `authSource`, `providerProfile`, `settings` |
+| `providerOptions` | `apiKeyEnv` (only the provider's own, such as `OPENROUTER_API_KEY` for `openrouter`), `provider`, `providerProfile` |
+| `appServerOptions` | `mode` (only `stdio-isolated`), `reviewMode`, `webSearch` (not `enabled`) |
+
+Its reviewer sets may not use the test-only `fake` reviewer, which approves everything. Model and
+provider names may contain only letters, digits, and `_ . @ / : + ~ [ ] -`. Reports stay
+inside the repository, even when a directory in it is a symbolic link.
+
+Anything else, such as `executable`, `agent`, `codexHome`, `authPath`, or `baseUrlEnv`, stops the
+run with exit code `2` and names the option. Those settings can start a program, redirect a
+credential, or weaken a reviewer's isolation, so they belong in your user config. If you trust the
+repository and everyone who can change it, set `DIFFWARDEN_TRUST_PROJECT_CONFIG=1` to lift the
+limit. Do not set it in CI that reviews outside contributions.
+
 ## Host-Local Overlay
 
 The user config can be split into a fleet-portable base and a host-owned overlay:
@@ -213,8 +236,8 @@ keeps the full free-text escape hatch. A failed fetch (no auth, offline, timeout
 text with a one-line notice naming the engine and its login command, and logging in then
 re-entering the field recovers without restarting. When the fetched catalog lists a model's
 supported effort levels, the effort menu narrows to exactly the efforts diffwarden can deliver to
-that model over the configured transport, plus `default`. Gemini, grok, and antigravity have no
-listing surface and keep plain free text. A bare `reviewers edit` (or `edit <id>` with no field flags) opens
+that model over the configured transport, plus `default`. Diffwarden does not list models for gemini,
+grok, or antigravity, so they keep plain free text. A bare `reviewers edit` (or `edit <id>` with no field flags) opens
 a field editor for an existing reviewer's transport, model, effort, and enabled state, and a bare
 `reviewers remove` lets you pick a reviewer and confirm (default No). In any menu, Esc or Ctrl-C steps back one level and cancels at the top, while
 a `✕ quit` choice exits immediately. In the field editor, submitting a blank model clears the model
@@ -390,9 +413,9 @@ is useful provenance but lower confidence than provider-observed runtime metadat
 the value came from `DIFFWARDEN_MODEL` or `DIFFWARDEN_EFFORT`. SDK adapters prefer
 provider-observed values where available. CLI adapters report deterministic values that
 Diffwarden passes on the command line, but provider-observed values from stable runtime
-JSON/JSONL metadata take precedence when available. Claude CLI's single-model `modelUsage`
-result is used only when no explicit runtime model field is present, and is normalized to remove
-display-only formatting such as a trailing context-window suffix. Droid CLI stdout currently
+JSON/JSONL metadata take precedence when available. Claude reviewers report the model that
+answered, without display-only formatting such as a trailing context-window suffix, and add
+`modelSwitchReason`, `modelSwitchedFrom`, and `modelSwitchedTo` when it changed during the run. Droid CLI stdout currently
 omits model and effort fields, but Diffwarden can read Droid's local session settings file from
 the returned `session_id` and report those values as provider-local metadata when the file is
 available and Diffwarden did not already select model or effort from config, env, or per-run
@@ -451,11 +474,14 @@ the run. The Claude CLI transport has no model catalog access, so it passes `--e
 through and leaves unsupported-level resolution to the platform, matching how it already
 handles explicit efforts.
 
+Newer Claude models (Opus and Sonnet 5.5 and later, Haiku 5.5, and Fable) cannot turn thinking
+off. With those, effort `off` runs as `low` and metadata reports `resolvedEffort: "low"` and
+`thinkingOff: "model-unsupported"`.
+
 ## Fallback Model And Run Limits (Claude)
 
 Claude reviewers support a fallback model plus optional run limits. Other engines reject
-these fields at config load time, and `maxTurns` is rejected for the Claude CLI transport
-because the Claude CLI exposes no `--max-turns` flag.
+these fields at config load time.
 
 ```json
 {
@@ -482,7 +508,8 @@ because the Claude CLI exposes no `--max-turns` flag.
   an explicit fallback on an older CLI is dropped with
   `fallbackModelDropped: "cli-unsupported"` metadata, while the diffwarden default is
   silently skipped.
-- `maxTurns` — hard cap on agentic turns (SDK transport only).
+- `maxTurns` — hard cap on agentic turns, on both transports. Reaching it fails the reviewer
+  with an error that names the limit.
 - `maxBudgetUsd` — hard spend cap for the run. Exhausting it fails the reviewer with a
   budget-specific error instead of returning a partial review. A Claude CLI executable that
   lacks `--max-budget-usd` fails the run rather than silently dropping a spend cap.
@@ -618,12 +645,15 @@ SDK-backed families can be configured to use a CLI transport.
 Droid users should prefer the CLI profile for routine reviews when Factory UI session
 history matters. Droid CLI uses `droid exec --use-spec`, keeps Droid's default read-only
 autonomy by leaving mission/unsafe autonomy flags unset, uses an explicit read/spec-control
-tool allowlist, verifies that allowlist with `--list-tools`, adds a Diffwarden log group ID,
+tool allowlist, verifies that allowlist with `--list-tools`, never runs hooks or MCP servers from
+the repository's `.factory` directory (see [Droid](adapters.md#droid)), adds a Diffwarden log group ID,
 and relies only on an explicitly configured reviewer timeout rather than tool-call, turn, step,
 or retry caps.
 Codex CLI disables Codex web search by default with
 `web_search = "disabled"`; set `cliOptions.webSearch` to `"enabled"` or `"inherit"` when a
-reviewer should use a different policy.
+reviewer should use a different policy. Set `provider` to a Codex `model_provider` id to use a
+provider from your Codex config. Codex reviews run with a temporary `CODEX_HOME`; see
+[Isolated Codex home](adapters.md#isolated-codex-home) for the settings that carry over.
 
 Copilot defaults to SDK transport. Set `sdkOptions.baseDirectory` to use a dedicated Copilot
 home, or `sdkOptions.executable` to force a Copilot-named runtime binary or readable `.js`
@@ -651,6 +681,11 @@ run. Set `cliOptions.agent` to select an existing primary OpenCode agent. If
 `cliOptions.agent` is set, or if `OPENCODE_CONFIG_CONTENT`, `OPENCODE_CONFIG`, or
 `OPENCODE_CONFIG_DIR` is already present in the effective environment passed to OpenCode,
 Diffwarden does not inject the generated agent config.
+
+OpenCode runs from an empty directory, so agents defined in the reviewed repository are not
+available, and `OPENCODE_CONFIG` or `OPENCODE_CONFIG_DIR` must point outside it. OpenCode 2 reviews
+always use the generated agent: Diffwarden refuses `cliOptions.agent`, an inherited
+`OPENCODE_CONFIG_CONTENT`, and `effort` without a `model` there.
 
 ```json
 {
@@ -697,10 +732,9 @@ Diffwarden does not inject the generated agent config.
 
 ## Codex App-Server Example
 
-Codex can opt into an app-server transport. By default this path uses the
-existing shared Codex home, connects to its app-server socket when one is already running,
-and launches `codex app-server --listen unix://` only when no socket is available. Reviews
-still start ephemeral read-only threads and record `execEnabled: true` because command
+Codex can opt into an app-server transport. By default each review starts its own app-server
+with a temporary `CODEX_HOME`, so a repository's `.codex` MCP servers and hooks never run.
+Reviews start ephemeral read-only threads and record `execEnabled: true` because command
 execution remains available as Codex-native model tool behavior; approval escalations are
 denied. Diffwarden sets Codex `web_search` to `"disabled"` by default.
 
@@ -745,16 +779,13 @@ the requested parent-thread setting as `requestedWebSearchMode` when one was con
 Configured effort overrides still apply; Diffwarden passes them through thread config as
 `model_reasoning_effort` because `review/start` has no per-request effort field.
 
-The shared Codex home resolves from `appServerOptions.codexHome`, then
-`DIFFWARDEN_CODEX_HOME`, then `DIFFWARDEN_CODEX_AUTH_HOME`, then `$CODEX_HOME`, then
-`$HOME/.codex`. Shared mode intentionally uses that Codex home's auth, config, plugins,
-apps, and daemon state. Diffwarden still sets approval policy `never`, uses a read-only
-sandbox policy with network disabled, and denies approval escalations.
-
-`appServerOptions.codexHome` applies to shared socket modes. In `stdio-isolated` mode,
-Diffwarden creates a temporary `CODEX_HOME` for the app-server process and sources auth and
-model-provider config from `DIFFWARDEN_CODEX_AUTH_HOME`, then `$CODEX_HOME`, then
-`$HOME/.codex`.
+The Codex home resolves from `appServerOptions.codexHome`, then `DIFFWARDEN_CODEX_HOME`, then
+`DIFFWARDEN_CODEX_AUTH_HOME`, then `$CODEX_HOME`, then `$HOME/.codex`. In the default
+`stdio-isolated` mode, `DIFFWARDEN_CODEX_AUTH_HOME` comes first, and Diffwarden only reads auth
+plus [model and provider settings](adapters.md#isolated-codex-home) from that home. The shared
+modes use the whole home: auth, config, plugins, apps, and daemon state. In every mode
+Diffwarden sets approval policy `never`, uses a read-only sandbox policy with network
+disabled, and denies approval escalations.
 
 Use a stable alternate Codex home when you want a reusable server without sharing the
 primary Codex config:
@@ -777,10 +808,15 @@ primary Codex config:
 
 `appServerOptions.mode` accepts:
 
+- `stdio-isolated`: use a temporary `CODEX_HOME` and stdio app-server process for each review.
+  This is the default.
 - `auto`: attach to an existing socket and launch only if none exists.
 - `attach`: attach only and fail if the socket is unavailable.
 - `launch`: reuse an existing socket or launch the shared server.
-- `stdio-isolated`: use a temporary `CODEX_HOME` and stdio app-server process for each review.
+
+`auto`, `attach`, and `launch` are for repositories you trust. When the shared home marks the
+reviewed repository trusted, the repository's `.codex/config.toml` applies to the review.
+Diffwarden still disables the MCP servers it adds and all hooks, but not its other settings.
 
 Run the configured Droid CLI profile through the normal CLI:
 
@@ -834,7 +870,12 @@ that list into `allowedTools`, uses `permissionMode: "dontAsk"` so anything outs
 approved read tools is denied instead of prompting, and sets `strictMcpConfig: true` with an
 empty MCP server map. It also sends explicit deny rules for high risk surfaces such as `Bash`,
 `PowerShell`, `Monitor`, `Edit`, `Write`, `NotebookEdit`, `WebFetch`, `WebSearch`, `Agent`,
-`Skill`, and `Workflow`.
+`Skill`, and `Workflow`. When a run starts, Diffwarden checks the tools Claude Code really
+offers and fails the reviewer if there is anything beyond the read-only set.
+
+File tools can read only the repository under review. Files elsewhere on the machine are refused,
+including through a symlink inside the repository. Text such as `@path/to/file` in a diff is not
+expanded into file contents, and Claude Code's auto memory is off.
 
 Claude CLI reviews mirror the same policy with `--tools`, `--allowedTools`,
 `--disallowedTools`, and `--permission-mode dontAsk`. The CLI path also disables session
@@ -843,13 +884,13 @@ the review invocation.
 
 `LS` is not included. The current Claude tools reference no longer lists an `LS` built-in tool,
 and `Glob` is sufficient for path discovery inside Diffwarden's restricted review surface.
-Diffwarden does not add Claude tool-call, turn, step, or retry caps around normal reviews; the
+Diffwarden does not add Claude tool-call, turn, step, or retry caps unless you configure them; the
 configured reviewer timeout, when set, is the run-level circuit breaker. Claude-native limits
 may still apply,
 including model context limits, structured-output retry behavior, provider output limits, and
 built-in tool result limits.
 
-Diffwarden checks local Claude Code executables for the required review policy flags before
-using them. In `sdkOptions.authMode: "auto"`, an outdated local Claude Code install falls back
+Diffwarden requires Claude Code 2.1.257 or newer, the first version that can confine reads, and
+checks local executables for the required review policy flags before using them. In `sdkOptions.authMode: "auto"`, an outdated local Claude Code install falls back
 to `ANTHROPIC_API_KEY` when an API key is available. In forced `claude-code` mode or CLI
 transport, unsupported executables fail preflight with a missing-requirement error.

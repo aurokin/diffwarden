@@ -2,17 +2,23 @@ import { describe, expect, it } from "vitest";
 import { type GitRunner, resolveGitTarget } from "../src/core/git.js";
 import { parseTargetSpec } from "../src/core/target.js";
 
+const patch =
+  "-c core.quotePath=false diff --no-ext-diff --no-textconv --no-color --submodule=short --src-prefix=a/ --dst-prefix=b/ --unified=3 --find-renames --ignore-submodules=untracked";
+const names = "diff --name-only -z --find-renames --ignore-submodules=untracked";
+
 describe("resolveGitTarget with a fake git runner", () => {
   it("resolves uncommitted tracked and untracked changes without launching git", async () => {
     const calls: Array<{ cwd: string; args: string[]; allowedExitCodes?: number[] }> = [];
     const git = fakeGit(calls, {
       "/repo/subdir\0rev-parse --show-toplevel": "/repo",
       "/repo\0rev-parse HEAD": "head-sha",
-      "/repo\0diff --staged": "",
-      "/repo\0diff": "tracked diff",
-      "/repo\0ls-files --others --exclude-standard --exclude=.diffwarden/reports/**": "new.txt",
-      "/repo\0diff --name-only HEAD": "tracked.txt",
-      "/repo\0diff --no-index -- /dev/null /repo/new.txt": "untracked diff",
+      [`/repo\0${patch} --staged --`]: "",
+      [`/repo\0${patch} --`]: "tracked diff",
+      "/repo\0-c core.quotePath=false ls-files -z --others --exclude-standard --exclude=.diffwarden/reports/**":
+        "new.txt\0",
+      [`/repo\0${names} --staged --`]: "",
+      [`/repo\0${names} --`]: "tracked.txt\0",
+      [`/repo\0${patch} --no-index -- /dev/null new.txt`]: "untracked diff",
     });
 
     const resolved = await resolveGitTarget("/repo/subdir", parseTargetSpec("uncommitted"), {
@@ -28,7 +34,7 @@ describe("resolveGitTarget with a fake git runner", () => {
     expect(resolved.diff).toBe("tracked diff\nuntracked diff");
     expect(calls).toContainEqual({
       cwd: "/repo",
-      args: ["diff", "--no-index", "--", "/dev/null", "/repo/new.txt"],
+      args: [...patch.split(" "), "--no-index", "--", "/dev/null", "new.txt"],
       allowedExitCodes: [0, 1],
     });
     expect(resolved.target.diff_command).toContain("--exclude='.diffwarden/reports/**'");
@@ -39,9 +45,10 @@ describe("resolveGitTarget with a fake git runner", () => {
     const git = fakeGit(calls, {
       "/repo\0rev-parse --show-toplevel": "/repo",
       "/repo\0rev-parse HEAD": "head-sha",
+      "/repo\0rev-parse --verify --quiet main^{commit}": "main-sha",
       "/repo\0merge-base HEAD main": "merge-base-sha",
-      "/repo\0diff merge-base-sha HEAD": "feature diff",
-      "/repo\0diff --name-only merge-base-sha HEAD": "tracked.txt",
+      [`/repo\0${patch} merge-base-sha HEAD --`]: "feature diff",
+      [`/repo\0${names} merge-base-sha HEAD --`]: "tracked.txt\0",
     });
 
     const resolved = await resolveGitTarget("/repo", parseTargetSpec("base:main"), {
@@ -61,6 +68,7 @@ describe("resolveGitTarget with a fake git runner", () => {
     expect(calls).toContainEqual({
       cwd: "/repo",
       args: ["merge-base", "HEAD", "main"],
+      allowedExitCodes: [0, 1],
     });
   });
 
@@ -69,10 +77,10 @@ describe("resolveGitTarget with a fake git runner", () => {
     const git = fakeGit(calls, {
       "/repo\0rev-parse --show-toplevel": "/repo",
       "/repo\0rev-parse HEAD": "head-sha",
-      "/repo\0rev-parse feature-sha": "commit-sha",
+      "/repo\0rev-parse --verify feature-sha^{commit}": "commit-sha",
       "/repo\0rev-list --parents -n 1 commit-sha": "commit-sha parent-sha",
-      "/repo\0diff parent-sha commit-sha": "commit diff",
-      "/repo\0diff --name-only parent-sha commit-sha": "tracked.txt",
+      [`/repo\0${patch} parent-sha commit-sha --`]: "commit diff",
+      [`/repo\0${names} parent-sha commit-sha --`]: "tracked.txt\0",
     });
 
     const resolved = await resolveGitTarget("/repo", parseTargetSpec("commit:feature-sha"), {
@@ -94,10 +102,10 @@ describe("resolveGitTarget with a fake git runner", () => {
     const git = fakeGit(calls, {
       "/repo\0rev-parse --show-toplevel": "/repo",
       "/repo\0rev-parse HEAD": "head-sha",
-      "/repo\0rev-parse feature-sha": "commit-sha",
+      "/repo\0rev-parse --verify feature-sha^{commit}": "commit-sha",
       "/repo\0rev-list --parents -n 1 commit-sha": "commit-sha parent-sha",
-      "/repo\0diff parent-sha commit-sha": "nested diff",
-      "/repo\0diff --name-only parent-sha commit-sha": "src/nested/file.txt",
+      [`/repo\0${patch} parent-sha commit-sha --`]: "nested diff",
+      [`/repo\0${names} parent-sha commit-sha --`]: "src/nested/file.txt\0",
     });
 
     const resolved = await resolveGitTarget("/repo", parseTargetSpec("commit:feature-sha"), {
@@ -113,11 +121,11 @@ describe("resolveGitTarget with a fake git runner", () => {
     const git = fakeGit(calls, {
       "/repo\0rev-parse --show-toplevel": "/repo",
       "/repo\0rev-parse HEAD": "head-sha",
-      "/repo\0rev-parse merge-sha": "merge-commit-sha",
+      "/repo\0rev-parse --verify merge-sha^{commit}": "merge-commit-sha",
       "/repo\0rev-list --parents -n 1 merge-commit-sha":
         "merge-commit-sha first-parent second-parent",
-      "/repo\0diff first-parent merge-commit-sha": "feature diff",
-      "/repo\0diff --name-only first-parent merge-commit-sha": "feature.txt",
+      [`/repo\0${patch} first-parent merge-commit-sha --`]: "feature diff",
+      [`/repo\0${names} first-parent merge-commit-sha --`]: "feature.txt\0",
     });
 
     const resolved = await resolveGitTarget("/repo", parseTargetSpec("commit:merge-sha"), {
@@ -142,10 +150,13 @@ describe("resolveGitTarget with a fake git runner", () => {
     const git = fakeGit(calls, {
       "/repo\0rev-parse --show-toplevel": "/repo",
       "/repo\0rev-parse HEAD": "head-sha",
-      "/repo\0rev-parse root-sha": "root-commit-sha",
+      "/repo\0rev-parse --verify root-sha^{commit}": "root-commit-sha",
       "/repo\0rev-list --parents -n 1 root-commit-sha": "root-commit-sha",
-      "/repo\0diff-tree --root --patch --no-commit-id root-commit-sha": "root diff",
-      "/repo\0diff-tree --root -r --name-only --no-commit-id root-commit-sha": "tracked.txt",
+      "/repo\0cat-file commit root-commit-sha": "tree abc\n\nparent of nothing",
+      "/repo\0-c core.quotePath=false diff-tree --patch --no-ext-diff --no-textconv --no-color --submodule=short --src-prefix=a/ --dst-prefix=b/ --unified=3 --find-renames --ignore-submodules=untracked --root --no-commit-id -r root-commit-sha --":
+        "root diff",
+      "/repo\0diff-tree --root --no-commit-id -r --name-only -z --find-renames --ignore-submodules=untracked root-commit-sha --":
+        "tracked.txt\0",
     });
 
     const resolved = await resolveGitTarget("/repo", parseTargetSpec("commit:root-sha"), {

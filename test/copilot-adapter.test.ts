@@ -16,10 +16,15 @@ import {
   copilotReviewAvailableTools,
   copilotReviewExcludedTools,
   copilotReviewPolicyMetadata,
+  copilotReviewToolGap,
   copilotSdkReviewAvailableTools,
   createCopilotSdkPermissionHandler,
 } from "../src/adapters/copilot-tool-policy.js";
-import { copilotModelCatalogEntries, createCopilotAdapter } from "../src/adapters/copilot.js";
+import {
+  copilotCliRemoteOptOutArg,
+  copilotModelCatalogEntries,
+  createCopilotAdapter,
+} from "../src/adapters/copilot.js";
 import type { ReviewAdapterInput, ReviewReviewerConfig } from "../src/adapters/types.js";
 import { isIntegrationDisabled } from "./integration.js";
 import {
@@ -721,6 +726,181 @@ describe("createCopilotAdapter", () => {
     );
   });
 
+  // Credential-free: asks the real bundled runtime which tools a review session gets, so a tool
+  // rename upstream fails here instead of leaving reviews without search.
+  it.each([
+    ["gpt-5.4", ["view", "rg", "glob"]],
+    ["claude-opus-4.8", ["view", "grep", "glob"]],
+  ])("resolves the review tools from the bundled runtime for %s", async (model, expected) => {
+    const preflight = await createCopilotAdapter().preflight?.({
+      cwd: "/repo",
+      reviewer: createReviewer({ model }),
+      readonly: true,
+      env: { HOME: "/home/test", PATH: process.env.PATH },
+    });
+
+    const detail = preflight?.checks?.find((check) => check.name === "tools")?.detail ?? "";
+    const tools = detail.replace(/^.*restricted to |\.$/g, "").split("/");
+    expect(tools.sort()).toEqual([...expected].sort());
+  });
+
+  it.each([
+    [[], "missing view, grep/rg, glob (resolved: none)"],
+    [["view"], "missing grep/rg, glob (resolved: view)"],
+    [["view", "rg"], "missing glob (resolved: view, rg)"],
+  ])("fails preflight when the runtime resolves only %j", async (tools, message) => {
+    const tempRoot = mkdtempSync(path.join(tmpdir(), "diffwarden-copilot-probe-test-"));
+    const { adapter, calls } = createMockCopilotAdapter({ tools });
+
+    await expect(
+      adapter.preflight?.({
+        cwd: "/repo",
+        reviewer: createReviewer({ sdkOptions: { executable: createCopilotRuntimeFixture() } }),
+        readonly: true,
+        env: { HOME: "/home/test", TMPDIR: tempRoot },
+      }),
+    ).rejects.toMatchObject({
+      code: "missing_requirement",
+      message: expect.stringContaining(message),
+    });
+    expect(calls.stopped).toBe(true);
+    expect(readdirSync(tempRoot)).toEqual([]);
+  });
+
+  it("probes review tools without credentials or a reachable provider", async () => {
+    const { adapter, calls } = createMockCopilotAdapter();
+
+    await adapter.preflight?.({
+      cwd: "/repo",
+      reviewer: createReviewer({ sdkOptions: { executable: createCopilotRuntimeFixture() } }),
+      readonly: true,
+      env: {
+        HOME: "/home/test",
+        GH_TOKEN: "gh-secret",
+        GITHUB_TOKEN: "github-secret",
+        COPILOT_GITHUB_TOKEN: "copilot-secret",
+        COPILOT_PROVIDER_BASE_URL: "https://models.example.com/v1",
+        COPILOT_PROVIDER_API_KEY: "provider-secret",
+      },
+    });
+
+    expect(JSON.stringify(calls.clientOptions?.env)).not.toMatch(/secret|example\.com/);
+    expect(calls.clientOptions?.env).toMatchObject({ COPILOT_OFFLINE: "true" });
+    expect(calls.sessionConfig).toMatchObject({
+      provider: { baseUrl: expect.stringContaining("http://127.0.0.1:") },
+    });
+    expect(calls.sendOptions).toBeUndefined();
+  });
+
+  it("does not send the review prompt when the session lacks review tools", async () => {
+    const { adapter, calls } = createMockCopilotAdapter({ tools: ["view"] });
+
+    await expect(adapter.run(input())).rejects.toMatchObject({
+      code: "missing_requirement",
+      message: expect.stringContaining("missing grep/rg, glob"),
+    });
+    expect(calls.sendOptions).toBeUndefined();
+  });
+
+  it.each([
+    [true, "Remove sdkOptions.executable"],
+    [false, "Reinstall Diffwarden"],
+  ])("explains protocol mismatches (configured executable: %s)", async (configured, recovery) => {
+    const executable = createCopilotRuntimeFixture();
+    const { adapter } = createMockCopilotAdapter({
+      bundledRuntimeExecutable: executable,
+      createSessionError:
+        "SDK protocol version mismatch: SDK supports versions 3-3, but server reports version 4",
+    });
+    const reviewer = createReviewer(configured ? { sdkOptions: { executable } } : {});
+    const env = { HOME: "/home/test" };
+    const mismatch = {
+      code: "missing_requirement",
+      message: expect.stringMatching(
+        new RegExp(`${executable} is not compatible .*${recovery}.*server reports version 4`),
+      ),
+    };
+
+    await expect(
+      adapter.preflight?.({ cwd: "/repo", reviewer, readonly: true, env }),
+    ).rejects.toMatchObject(mismatch);
+    await expect(adapter.run(input({ reviewer, env }))).rejects.toMatchObject(mismatch);
+  });
+
+  it("sums usage across every model call in a review", async () => {
+    const usage = (data: Record<string, unknown>) => ({
+      type: "assistant.usage",
+      id: "usage",
+      parentId: null,
+      timestamp: new Date().toISOString(),
+      data: { model: "gpt-test", ...data },
+    });
+    const { adapter } = createMockCopilotAdapter({
+      model: "gpt-test",
+      preReviewEvents: [
+        usage({ inputTokens: 100, outputTokens: 10, cacheReadTokens: 5, cost: 1, duration: 20 }),
+        usage({ inputTokens: 200, outputTokens: 30, reasoningTokens: 7, cost: 1, duration: 30 }),
+      ],
+    });
+
+    const output = await adapter.run(input());
+
+    // The mock's final call reports a model but no token counts.
+    expect(output.usage).toEqual({
+      model: "gpt-test",
+      modelCalls: 3,
+      inputTokens: 300,
+      outputTokens: 40,
+      cacheReadTokens: 5,
+      reasoningTokens: 7,
+      cost: 2,
+      duration: 50,
+    });
+  });
+
+  it.each([
+    ["advertises max", { supportedReasoningEfforts: ["low", "high", "max"] }, "max"],
+    ["lacks max", { supportedReasoningEfforts: ["low", "high", "xhigh"] }, "xhigh"],
+    ["cannot be looked up", undefined, "xhigh"],
+  ])("sends %s models the right effort for max", async (_name, model, expected) => {
+    const { adapter, calls } = createMockCopilotAdapter(
+      model === undefined
+        ? { listModelsError: "catalog offline" }
+        : {
+            models: [
+              {
+                id: "gpt-test",
+                name: "GPT Test",
+                capabilities: { supports: { reasoningEffort: true }, limits: {} },
+                ...model,
+              },
+            ],
+          },
+    );
+
+    const output = await adapter.run(
+      input({ reviewer: createReviewer({ model: "gpt-test", effort: "max" }) }),
+    );
+
+    expect(calls.sessionConfig).toMatchObject({ reasoningEffort: expected });
+    expect(output.metadata).toMatchObject({ requestedEffort: "max", resolvedEffort: expected });
+  });
+
+  it("picks the remote-session opt-out that the CLI help documents", () => {
+    expect(copilotCliRemoteOptOutArg("  --no-remote   Disable remote")).toBe("--no-remote");
+    expect(copilotCliRemoteOptOutArg("  --sync-session <mode>  Sync")).toBe("--sync-session=off");
+    expect(copilotCliRemoteOptOutArg("--sync-session --no-remote")).toBe("--sync-session=off");
+    expect(() => copilotCliRemoteOptOutArg("  --no-remote-export  Skip export")).toThrow(
+      /does not document a flag to disable remote sessions/,
+    );
+  });
+
+  it("accepts either content search name but requires every tool group", () => {
+    expect(copilotReviewToolGap(["view", "rg", "glob"])).toBeUndefined();
+    expect(copilotReviewToolGap(["view", "grep", "glob"])).toBeUndefined();
+    expect(copilotReviewToolGap(["grep", "glob"])).toContain("missing view");
+  });
+
   it("runs Copilot SDK sessions in empty mode with read/search tool allowlisting", async () => {
     const home = mkdtempSync(path.join(tmpdir(), "diffwarden-copilot-sdk-home-"));
     const sourceCopilotHome = path.join(home, ".copilot");
@@ -790,7 +970,10 @@ describe("createCopilotAdapter", () => {
           COPILOT_ALLOW_ALL: "true",
           COPILOT_CACHE_HOME: path.join("/repo", ".cache"),
           COPILOT_CUSTOM_INSTRUCTIONS_DIRS: "/unsafe",
+          COPILOT_SKILLS_DIRS: "/unsafe",
+          GITHUB_COPILOT_PROMPT_MODE_EXTENSIONS: "true",
           GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS: "true",
+          GITHUB_COPILOT_PROMPT_MODE_WORKSPACE_MCP: "true",
           HOMEDRIVE: "C:",
           HOMEPATH: "\\Users\\unsafe",
           NODE_OPTIONS: "--require /repo/hook.js",
@@ -1729,7 +1912,7 @@ describe("copilotAdapter SDK debug output", () => {
         overall_explanation: "copilot ok",
         overall_confidence_score: 1,
       },
-      usage: { model: "model" },
+      usage: { model: "model", modelCalls: 1 },
       metadata: {
         captureMode: "text",
         readonlyCapability: "tool-restricted",
@@ -1892,9 +2075,7 @@ describe("copilot model catalog", () => {
       {
         value: "claude-sonnet-4.6",
         displayName: "Claude Sonnet 4.6",
-        // Native max drops: both delivery paths collapse diffwarden max to native xhigh,
-        // which this model does not advertise.
-        supportedEffortLevels: ["minimal", "low", "medium", "high"],
+        supportedEffortLevels: ["minimal", "low", "medium", "high", "max"],
       },
       // Non-reasoning models narrow to off only: SDK omission genuinely runs no reasoning.
       {
@@ -1915,7 +2096,7 @@ describe("copilot model catalog", () => {
     expect(copilotModelCatalogEntries([sonnet46, haiku45, gpt54], "cli")).toEqual([
       // sonnet-4.6 does not advertise native none, so cli off (--effort none) stays off the menu.
       expect.objectContaining({
-        supportedEffortLevels: ["minimal", "low", "medium", "high"],
+        supportedEffortLevels: ["minimal", "low", "medium", "high", "max"],
       }),
       expect.objectContaining({ supportedEffortLevels: ["off"] }),
       expect.objectContaining({
@@ -2073,6 +2254,9 @@ function mockCopilotSdk(
 
     async createSession(config: unknown) {
       calls.sessionConfig = config as NonNullable<MockCopilotCalls["sessionConfig"]>;
+      if (result.createSessionError !== undefined) {
+        throw new Error(result.createSessionError);
+      }
       if (result.createSession === "never") {
         return await new Promise<MockCopilotSession>(() => undefined);
       }
@@ -2146,7 +2330,7 @@ function mockCopilotSdk(
           ? { preReviewEvents: result.preReviewEvents }
           : {}),
       };
-      const session = new MockCopilotSession(calls, sessionResult);
+      const session = new MockCopilotSession(calls, sessionResult, result.tools);
       calls.session = session;
       result.afterCreateSession?.();
       return session;
@@ -2195,7 +2379,15 @@ class MockCopilotSession {
   constructor(
     private readonly calls: MockCopilotCalls,
     private readonly result: MockCopilotResult,
+    private readonly tools: readonly string[] = ["view", "grep", "glob"],
   ) {}
+
+  readonly rpc = {
+    tools: {
+      initializeAndValidate: async () => ({}),
+      getCurrentMetadata: async () => ({ tools: this.tools.map((name) => ({ name })) }),
+    },
+  };
 
   on(handler: (event: MockCopilotEvent) => void): () => void {
     this.handlers.add(handler);
@@ -2554,6 +2746,9 @@ type MockCopilotResult = {
   model?: string;
   effort?: string;
   createSession?: "never";
+  createSessionError?: string;
+  /** Tool names the runtime reports for a session. */
+  tools?: string[];
   afterCreateSession?: () => void;
   emitInitialIdle?: boolean;
   emitRecoverableModelCallError?: boolean;
